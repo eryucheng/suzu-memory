@@ -1,4 +1,4 @@
-import { readReportedStateDraft } from "@suzu-memory/core";
+import { isProvisionalMemory, memoryWorldsCompatible, readReportedStateDraft } from "@suzu-memory/core";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -43,13 +43,18 @@ function emotionMatches(stored, current, matchMode) {
   return normalizedLabel(stored?.label) === normalizedLabel(current.label);
 }
 
-function resolveTriggerEntity(entities, trigger) {
+function resolveTriggerEntity(repository, agentId, entities, trigger) {
   const key = clean(trigger?.key);
   const label = normalizedLabel(trigger?.label);
-  if (!key || !label) return null;
-  const byId = entities.filter((entity) => clean(entity.id) === key);
-  if (byId.length === 1) return byId[0];
-  if (byId.length > 1) return null;
+  if (key) {
+    const entityId = key.startsWith('entity:') ? key.slice('entity:'.length) : key;
+    const direct = entities.find(entity => entity.id === entityId);
+    if (direct || key.startsWith('entity:')) return direct || null;
+    const binding = repository.getActorEntityBinding?.({ agentId, actorRole: trigger.role, actorKey: key });
+    const bound = binding && entities.find(entity => entity.id === binding.entity_id);
+    if (bound) return bound;
+  } else if (trigger?.role !== 'world') return null;
+  if (!label) return null;
   const byLabel = entities.filter((entity) => (
     [entity.canonical_name, ...(entity.aliases || [])]
       .some((value) => normalizedLabel(value) === label)
@@ -118,6 +123,7 @@ export function buildAffectiveCandidateAdjustments({
   repository,
   agentId,
   policy,
+  eligibleMemoryIds = null,
 } = {}) {
   const adjustments = new Map();
   if (!policy?.enabled) {
@@ -133,32 +139,32 @@ export function buildAffectiveCandidateAdjustments({
     representationLayers: policy.allowedRepresentationLayers,
     subjectRole: policy.subjectRole,
     subjectKey: policy.subjectKey,
-  });
+  }).filter(activation => !eligibleMemoryIds || eligibleMemoryIds.has(activation.memory.id));
   const entities = repository.listEntities(agentId);
   const matchedActivationIds = [];
   const matchedEntityIds = new Set();
   for (const activation of activations) {
     const claim = affectiveClaim(activation.memory);
     if (!emotionMatches(claim?.emotion, policy.currentEmotion, policy.matchMode)) continue;
-    const entity = resolveTriggerEntity(entities, claim?.trigger);
+    const activationMemoryId = clean(activation.memory?.id);
+    const entity = resolveTriggerEntity(repository, agentId, entities, claim?.trigger);
     if (!entity) continue;
     const storedIntensity = clean(claim?.emotion?.intensity);
     if (!Object.hasOwn(INTENSITY_FACTOR, storedIntensity)) continue;
     const scoreAdjustment = policy.maximumScoreAdjustment
       * INTENSITY_FACTOR[policy.currentEmotion.intensity]
       * INTENSITY_FACTOR[storedIntensity];
-    const activationMemoryId = clean(activation.memory?.id);
     const decisionId = clean(activation.decision?.id);
     matchedActivationIds.push(activationMemoryId);
     matchedEntityIds.add(entity.id);
-    for (const memory of repository.listEntityMemories({
-      agentId,
-      entityId: entity.id,
-      statuses: ["active"],
-    })) {
-      const previous = adjustments.get(memory.id);
+    const linked = repository.listEntityMemoryReferences({ agentId, entityIds: [entity.id], statuses: ['active'] });
+    for (const id of new Set(linked.map(reference => reference.memoryId))) {
+      if (eligibleMemoryIds && !eligibleMemoryIds.has(id)) continue;
+      const memory = repository.getMemory(id);
+      if (memory?.status !== 'active' || isProvisionalMemory(memory) || !memoryWorldsCompatible(activation.memory, memory)) continue;
+      const previous = adjustments.get(id);
       const nextScore = Math.max(Number(previous?.scoreAdjustment || 0), scoreAdjustment);
-      adjustments.set(memory.id, Object.freeze({
+      adjustments.set(id, Object.freeze({
         scoreAdjustment: nextScore,
         configurationVersion: policy.configurationVersion,
         activationMemoryIds: Object.freeze([...new Set([

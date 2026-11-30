@@ -68,18 +68,27 @@ test("structure generation receives selected confirmed event continuations and d
   assert.deepEqual(refreshed.eventContinuity?.groups || [], []);
 });
 
-test("structure continuation evidence includes visible existing container members without expanding hidden intermediates", (t) => {
+test("structure continuation evidence only links events supplied with their text", async (t) => {
   const { repository, agentId, memoryIds } = fixture(t, { count: 4 });
   repository.bindEventContinuity({ agentId, memoryId: memoryIds[1], resolution: "matched", candidateId: memoryIds[0],
-    relation: "same_thread", contentHash: "same-event", rationale: "同一具体经历。" });
+    relation: "completes", contentHash: "same-event", rationale: "同一具体经历。" });
   repository.bindEventContinuity({ agentId, memoryId: memoryIds[2], resolution: "matched", candidateId: memoryIds[1],
     relation: "same_thread", contentHash: "later-part", rationale: "同一经历的后续。" });
   const topic = repository.upsertTopic({ agentId, title: "相关经历", content: "这组经历的共同主题。" });
   repository.linkMemoryToTopic({ agentId, memoryId: memoryIds[0], topicId: topic.id });
-  const visible = buildStructureSnapshot({ repository, agentId, memoryIds: [memoryIds[1], memoryIds[3]], nearbyContainerIds: [topic.id] });
-  assert.deepEqual(visible.eventContinuity.groups, [[memoryIds[0], memoryIds[1]]]);
-  assert.deepEqual(visible.candidateContainers[0].memberIds, [memoryIds[0]]);
-  assert.ok(!JSON.stringify(visible).includes(memoryIds[2]));
+  const hidden = buildStructureSnapshot({ repository, agentId, memoryIds: [memoryIds[1], memoryIds[3]], nearbyContainerIds: [topic.id] });
+  assert.equal(hidden.eventContinuity, undefined);
+  assert.deepEqual(hidden.candidateContainers[0].memberIds, [memoryIds[0]]);
+  assert.ok(!JSON.stringify(hidden).includes(memoryIds[2]));
+
+  let input;
+  await proposeStructuresForBatch({ repository, agentId, memoryIds: [memoryIds[1], memoryIds[0]], nearbyContainerIds: [topic.id],
+    snapshotOptions: { retrospective: { triggerMemoryIds: [memoryIds[1]], historicalMemoryIds: [memoryIds[0]] } },
+    generator: async request => { input = JSON.parse(request.modelInput); return { output: { proposals: [] } }; } });
+  const [current] = input.memories, [historical] = input.historicalMaterial.memories;
+  assert.ok(current.content && historical.content);
+  assert.deepEqual(input.eventContinuity.groups, [[historical.id, current.id]]);
+  assert.deepEqual(input.eventContinuity.transitions, [{ fromMemoryId: current.id, toMemoryId: historical.id, relation: "completes" }]);
 
   const disconnected = buildStructureSnapshot({ repository, agentId, memoryIds: [memoryIds[0], memoryIds[2]], maxContainers: 0 });
   assert.deepEqual(disconnected.eventContinuity?.groups || [], []);
@@ -126,6 +135,12 @@ test('organization snapshots suppress synthetic source dates while retaining exp
   const dated = buildStructureSnapshot(args).currentMemories.find(memory => memory.id === args.memoryIds[0]);
   assert.equal(dated.eventDate, '2025-12-25');
   assert.equal(dated.knownAt, null);
+  const eventTimeRange = { startDate: '2025-12-22', endDate: '2025-12-28', precision: 'week' };
+  args.repository.database.prepare('UPDATE memory_nodes SET event_date=NULL, metadata_json=? WHERE id=?')
+    .run(JSON.stringify({ eventTimeRange }), args.memoryIds[0]);
+  const ranged = buildRelationSnapshot(args).memories.find(memory => memory.id === args.memoryIds[0]);
+  assert.deepEqual(ranged.eventTimeRange, eventTimeRange);
+  assert.equal(ranged.knownAt, null);
 });
 
 test("selected memory and container member lists are complete or explicitly rejected", (t) => {
@@ -142,18 +157,19 @@ test("selected memory and container member lists are complete or explicitly reje
   assert.throws(() => buildRelationSnapshot({ ...args, maxMemories: 32 }), /complete 32-memory budget/);
 });
 
-test("all selected sources are retained and aggregate excess stops before generation", async (t) => {
+test("all selected sources are retained and an explicit context limit stops generation", async (t) => {
   const args = fixture(t, { sources: 7 });
   const snapshot = buildRelationSnapshot(args);
   assert.equal(snapshot.sourceRecords.length, 14);
   assert.equal(snapshot.memories[0].sourceIds.length, 7);
-  assert.equal(snapshot.memories[0].sourcesTruncated, false);
+  assert.ok(!Object.hasOwn(snapshot.memories[0], 'sourcesTruncated'));
   assert.throws(() => buildRelationSnapshot({ ...args, maxSourcesPerMemory: 6 }), /complete 6-source budget/);
   let calls = 0;
   const large = fixture(t, { content: "长材料".repeat(20_000) });
   const generator = async () => { calls += 1; return { output: { proposals: [] } }; };
-  await assert.rejects(proposeStructuresForBatch({ ...large, generator }), /32000-character budget/);
-  await assert.rejects(proposeRelationsForBatch({ ...large, generator }), /48000-character budget/);
+  generator.maximumContextTokens = 24_000;
+  await assert.rejects(proposeStructuresForBatch({ ...large, generator }), /tokens including output reserve/);
+  await assert.rejects(proposeRelationsForBatch({ ...large, generator }), /tokens including output reserve/);
   assert.equal(calls, 0);
 });
 

@@ -6,16 +6,20 @@ import {
   buildLongTermExtractionRequest,
   DIRECT_USER_AGENT_DM_TOPOLOGY,
   loadLongTermExtractionSystemPrompt,
-  inspectGeneratedLongTermExtraction,
+  inspectGeneratedLongTermExtraction, mapExtractionDraft,
   normalizeGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor,
 } from "@suzu-memory/extraction";
-import { ensureCompanionRelationshipStructure, locateCausalExcerpt } from "@suzu-memory/core";
+import { ensureCompanionRelationshipStructure, locateCausalExcerpt, prepareModelRequest } from "@suzu-memory/core";
 import { currentEventSourceExecution, eventSourceMaterial, assertEventSourceExecutionCurrent, executionEventSourceView } from '@suzu-memory/core';
 import { runImmediateMemoryMaintenance } from "@suzu-memory/maintenance";
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 
 function clean(value) {
   return String(value ?? "").trim();
+}
+
+function extractionReceipt(generation) {
+  return { model: generation?.model, requestId: generation?.requestId, metadata: { provider: generation?.metadata?.provider } };
 }
 
 function combinedNumericUsage(...records) {
@@ -191,10 +195,10 @@ function companionArchiveWindows(events, archiveWindows, identity) {
   const assignedWindowByEventId = new Map();
   const observedWindowIds = new Set();
   const windows = archiveWindows.map((window, index) => {
-    const id = clean(window?.id) || `window-${index + 1}`;
+    const coreEventIds = [...new Set((window?.coreEventIds || []).map(clean).filter(Boolean))];
+    const id = clean(window?.id) || `window:${coreEventIds[0] || index + 1}`;
     if (observedWindowIds.has(id)) throw new Error(`Duplicate archive window id: ${id}.`);
     observedWindowIds.add(id);
-    const coreEventIds = [...new Set((window?.coreEventIds || []).map(clean).filter(Boolean))];
     if (!coreEventIds.length) {
       throw new Error(`Archive window ${id} does not contain coreEventIds.`);
     }
@@ -257,6 +261,7 @@ export function buildCompanionExtractionRequest({
   identity,
   systemPrompt = "",
   timeZone,
+  readEntityHints,
 }) {
   const semanticWindows = companionArchiveWindows(events, archiveWindows, identity);
   const previousContextMessages = semanticWindows.length
@@ -275,24 +280,29 @@ export function buildCompanionExtractionRequest({
     userName: identity.primaryUserName,
     identity,
     timeZone,
+    readEntityHints,
     systemPrompt: clean(systemPrompt) || loadLongTermExtractionSystemPrompt(),
   });
 }
 
-export function measureCompanionExtractionRequest(options) {
-  // English has the longest language label and fallback speaker labels.
-  // Measure the request envelope before classifying the selected window.
+export function measureCompanionExtractionRequest({ budget, useCharacters = false, ...options }) {
+  if (!useCharacters) return prepareCompanionExtractionPacket({ budget, ...options }).totalTokens;
   const { request } = buildCompanionExtractionRequest({ ...options, outputLanguage: 'en' });
   return (request.modelInput ?? request.input).length + request.systemPrompt.length
     + JSON.stringify(request.modelSchema ?? request.schema).length + 100;
 }
 
+export function prepareCompanionExtractionPacket({ budget, ...options }) {
+  const { built, request } = buildCompanionExtractionRequest(options);
+  return { built, ...prepareModelRequest(request, budget) };
+}
+
 export async function generateCompanionEventBatch({ events, previousContextEvents = [],
   continuationGuidanceEvents = [], archiveWindows = [], identity, generator,
-  memoriesOverride = null, systemPrompt = '', timeZone, sourceIsCurrent, contextIsCurrent }) {
-  const { built, request: generationRequest } = buildCompanionExtractionRequest({ events,
-    previousContextEvents, continuationGuidanceEvents, archiveWindows, identity, systemPrompt, timeZone });
-  const timeContext = built;
+  memoriesOverride = null, systemPrompt = '', timeZone, sourceIsCurrent, contextIsCurrent, packet, readEntityHints }) {
+  const { built, request: generationRequest } = packet ?? buildCompanionExtractionRequest({ events,
+    previousContextEvents, continuationGuidanceEvents, archiveWindows, identity, systemPrompt, timeZone, readEntityHints });
+  const timeContext = { ...built, requireRelationshipJudgment: !Array.isArray(memoriesOverride) };
   if (Array.isArray(memoriesOverride)) {
     return {
       timeZone: built.timeZone,
@@ -316,44 +326,58 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
     throw new Error("Processing pending events requires a generation provider.");
   }
   const execution = currentEventSourceExecution();
-  const scopedMaterial = (messages) => eventSourceMaterial(execution.repository,
-    identity.agentId || identity.companionId, [], [], messages.flatMap(messageInputIds));
+  const scopedMaterial = (messages, memoryIds = []) => eventSourceMaterial(execution.repository,
+    identity.agentId || identity.companionId, memoryIds, [], messages.flatMap(messageInputIds));
   if (execution?.sourceScope) {
     // built contains precisely the messages serialized by the existing input
     // builder, including archive-window context and fragmented input IDs.
     const messages = [...built.messages, ...built.previousContextMessages, ...built.continuationGuidanceMessages];
-    generationRequest.sourceMaterial = scopedMaterial(messages);
+    generationRequest.sourceMaterial = scopedMaterial(messages, built.entityHintMemoryIds);
   }
   const { generation, decodeError } = await requestExtractionOutput(generator, generationRequest);
   assertEventSourceExecutionCurrent();
-  const inspected = decodeError ? { validationError: decodeError }
-    : inspectGeneratedLongTermExtraction(generation.output, timeContext);
+  if (!built.personModel.isCurrent()) throw Object.assign(new Error('Person evidence changed during extraction.'),
+    { code: 'EVENT_SOURCE_MATERIAL_INELIGIBLE' });
+  const inspected = inspectGeneratedLongTermExtraction(generation.output, timeContext);
   const messages = annotateCausalSources(built.messages, inspected.causalExcerpts);
-  const { validationError, failures = [] } = inspected;
+  const { failures = [] } = inspected;
   let parsedOutput = inspected.output;
+  const validationError = !parsedOutput && decodeError ? decodeError : inspected.validationError;
   if (validationError) {
     const initialRequestId = generation.requestId;
     const currentRefs = sourceIsCurrent ? new Set(messages.filter(sourceIsCurrent).map(message => message.memoryRef)) : null;
     const valid = (parsedOutput?.memories || []).filter(memory => !currentRefs || memory.sourceRefs.every(ref => currentRefs.has(ref)));
-    const established = new Map(valid.flatMap(memory => memory.entityMentions || []).map(entity => [entity.ref, entity]));
+    const established = new Map(valid.flatMap(memory => memory.entityMentions || []).map(({ ref, kind, name, aliases, evidence }) =>
+      [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.sourceRef, quote: evidence.quote } }) }]));
     let repair = { memories: [], recoveredCount: 0, rejected: [], failures: [], returnedCount: 0, generations: [], state: null };
-    const candidates = parsedOutput ? failures.map(({ candidate, index, error }) => {
+    const candidates = failures.map(({ candidate, index, error }) => {
       const entities = extractionEntityDeclarationsFor([candidate], inspected.entities, established);
       return { index, evidenceSourceRefs: candidate?.sourceRefs,
-        draft: { memories: [candidate], ...(Array.isArray(entities) && !entities.length ? {} : { entities }) }, reason: clean(error.message).slice(0, 500) };
-    }) : [{ index: 0, draft: { rawOutput: generation.output }, reason: clean(validationError.message) }];
+        draft: mapExtractionDraft({ memories: [candidate], ...(Array.isArray(entities) && !entities.length ? {} : { entities }) }, built.personModel),
+        reason: clean(error.message).slice(0, 500), repairField: error.repairField };
+    });
+    if (!parsedOutput || inspected.rawRemainder) {
+      candidates.push({ index: inspected.originalCount ?? 0,
+        evidenceSourceRefs: messages.map(message => message.memoryRef),
+        draft: { rebuildFromEvidence: true },
+        reason: clean((decodeError || validationError).message) });
+    }
     if (candidates.length) {
       repair = await repairExtractionCandidates({
-        state: { candidates, entityScope: extractionEntityScope(built.messages), entities: [...established.values()], messages, participants: built.participants, timeZone: built.timeZone,
+        state: { candidates, agentId: built.agentId, entityScope: extractionEntityScope(built.messages), entities: [...established.values()], messages, participants: built.participants, timeZone: built.timeZone,
+          requireRelationshipJudgment: true,
           contextWindows: built.archiveWindows.filter(window => window.previousContextMessages.length || window.continuationGuidanceMessages.length)
-            .map(({ id, label, previousContextMessages, continuationGuidanceMessages }) => ({ id, label, previousContextMessages, continuationGuidanceMessages })) }, generator,
-        sourceIsCurrent, contextIsCurrent,
-        sourceMaterial: generationRequest.sourceMaterial ? ({ messages: selected, contextWindows }) =>
+            .map(({ id, label, previousContextMessages, continuationGuidanceMessages }) => ({ id, label, previousContextMessages, continuationGuidanceMessages })) }, generator, repository: identity.personRepository || execution?.repository,
+        sourceIsCurrent, contextIsCurrent, initialMemories: valid,
+        sourceMaterial: generationRequest.sourceMaterial ? ({ messages: selected, contextWindows, memoryIds }) =>
           scopedMaterial([...selected, ...contextWindows.flatMap(window => [...window.previousContextMessages,
-            ...window.continuationGuidanceMessages])]) : undefined,
+            ...window.continuationGuidanceMessages])], memoryIds) : undefined,
       });
     }
     parsedOutput = { memories: [...valid, ...repair.memories] };
+    const initialFailureReasons = [...Map.groupBy(candidates, ({ reason }) =>
+      reason.replace(/^memories\[\d+\]/u, 'memories[i]').slice(0, 240))]
+      .map(([reason, items]) => ({ reason, count: items.length }));
     const last = repair.generations.at(-1);
     const usage = combinedNumericUsage(generation.usage, ...repair.generations.map(item => item.usage));
     const durationMs = Number(generation.durationMs || 0) + repair.generations.reduce((sum, item) => sum + Number(item.durationMs || 0), 0);
@@ -367,6 +391,7 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
         initialCandidateCount: inspected.originalCount ?? null,
         initialValidCandidateCount: valid.length,
         initialInvalidCandidateCount: candidates.length,
+        initialFailureReasons,
         repairCandidateCount: repair.returnedCount,
         repairValidCandidateCount: repair.recoveredCount,
         repairRejectedCandidateCount: repair.rejected.length,
@@ -562,12 +587,12 @@ export async function retryCompanionExtractionRepair({ repository, agentId, task
     previousContextMessages: window.previousContextMessages.filter(eligibleContext),
     continuationGuidanceMessages: window.continuationGuidanceMessages.filter(eligibleContext),
   }));
-  const sourceMaterial = execution?.sourceScope ? ({ messages: selectedMessages, contextWindows: selectedWindows }) =>
-    eventSourceMaterial(repository, agentId, [], [], [...selectedMessages, ...selectedWindows.flatMap(window => [
+  const sourceMaterial = execution?.sourceScope ? ({ messages: selectedMessages, contextWindows: selectedWindows, memoryIds }) =>
+    eventSourceMaterial(repository, agentId, memoryIds, [], [...selectedMessages, ...selectedWindows.flatMap(window => [
       ...window.previousContextMessages, ...window.continuationGuidanceMessages,
     ])].flatMap(messageInputIds)) : undefined;
   const usageWarnings = [];
-  const repair = await repairExtractionCandidates({ state: { ...state, candidates: available, messages, contextWindows }, sourceMaterial,
+  const repair = await repairExtractionCandidates({ state: { ...state, agentId, candidates: available, messages, contextWindows }, sourceMaterial, repository,
     resumeSavedDrafts: true,
     sourceIsCurrent: message => Boolean(readArchivedExtractionEvidence(repository, agentId, message)),
     contextIsCurrent: eligibleContext,
@@ -595,6 +620,7 @@ export async function retryCompanionExtractionRepair({ repository, agentId, task
     const archivedMessages = state.messages.filter(message => latest.scoped.has(message.memoryRef));
     const archive = archiveRepairedLongTermEvidence({ repository, agentId, messages: archivedMessages,
       generatedMemories: generation.output.memories,
+      extractionReceipt: extractionReceipt(repair.generations.at(-1)),
       candidateIndexOffset: repository.getNextIngestionCandidateIndex(agentId, task.payload.batchId), batchId: task.payload.batchId,
       recordedAt: completedAt, identity: { ...identity, participants: state.participants } });
     const failureReviewTask = recordExtractionFailure({ repository, agentId, batchId: task.payload.batchId,
@@ -664,6 +690,7 @@ export function archiveCompanionEventBatch({
       archivedEvidence: current.archivedEvidence,
       timeZone: generated.timeZone,
       generatedMemories: generated.generation.output.memories,
+      extractionReceipt: extractionReceipt(generated.generation),
       batchId,
       recordedAt: completedAt,
       conversationTopology: generated.messages.some(message => message.eventSource) ? '' : DIRECT_USER_AGENT_DM_TOPOLOGY,
@@ -695,6 +722,8 @@ export function archiveCompanionEventBatch({
         ...(withdrawn.size ? { retryWithdrawnEventIds: [...withdrawn] } : {}),
         candidateValidationIncomplete: Boolean(generated.generation.metadata?.candidateValidationIncomplete),
         unresolvedCandidateCount: generated.generation.metadata?.unresolvedCandidateCount || 0,
+        ...(generated.generation.metadata?.initialFailureReasons?.length
+          ? { initialFailureReasons: generated.generation.metadata.initialFailureReasons } : {}),
         repairRejectedCandidates: generated.generation.metadata?.repairRejectedCandidates || [],
         failureReviewTaskId: clean(failureReviewTask?.id),
         generationErrorCode: clean(terminalFailure?.errorCode),
@@ -736,7 +765,6 @@ export function runCompanionEventPostProcessing({
       : { status: "skipped", reason: "no-new-memories" };
   };
   return {
-    relationshipMemberships: immediate.relationshipMemberships,
     associations: immediate.associations,
     embeddingIndex: taskStatus("memory-embedding"),
     retrievalContexts: taskStatus("retrieval-context"),

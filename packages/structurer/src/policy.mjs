@@ -1,36 +1,10 @@
-import { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, memoryWorldsCompatible, OrganizationCandidateError } from '@suzu-memory/core';
+import { DEFAULT_MEMORY_TIME_ZONE, deriveEpisodeBoundary, memoryWorldsCompatible, OrganizationCandidateError } from '@suzu-memory/core';
 
 function clean(value) {
   return String(value ?? "").trim();
 }
 
-function datePart(value, timeZone) {
-  const text = clean(value);
-  if (/^\d{4}-\d{2}-\d{2}$/u.test(text)) return text;
-  return dateKeyInTimeZone(text, timeZone);
-}
-
-export function deriveEpisodeBoundary(members, timeZone) {
-  const dates = members.flatMap((memory) => [
-    datePart(memory.eventDate, timeZone),
-    datePart(memory.eventStart, timeZone),
-    datePart(memory.eventEnd, timeZone),
-  ]).filter(Boolean).sort();
-  const starts = members.map((memory) => clean(memory.eventStart))
-    .filter((value) => Number.isFinite(Date.parse(value)))
-    .sort();
-  const endpoints = members.flatMap((memory) => [memory.eventEnd, memory.eventStart])
-    .map(clean)
-    .filter((value) => Number.isFinite(Date.parse(value)))
-    .sort();
-  const eventStart = starts[0] || null;
-  const latest = endpoints.at(-1) || null;
-  return {
-    eventDate: dates[0] || null,
-    eventStart,
-    eventEnd: eventStart && latest && Date.parse(latest) > Date.parse(eventStart) ? latest : null,
-  };
-}
+export { deriveEpisodeBoundary };
 
 export function canProposeStructure(snapshot) {
   const memories = snapshot.currentMemories;
@@ -55,7 +29,7 @@ export function enforceStructureCandidatePolicy(candidate, snapshot, {
     throw new OrganizationCandidateError("Every structure member must come from currentMemories in this bounded snapshot.");
   }
   const scopedMembers = memberIds.map(id => currentById.get(id));
-  if (scopedMembers.some(memory => !memoryWorldsCompatible(scopedMembers[0], memory))) {
+  if (scopedMembers.some(memory => !memoryWorldsCompatible(scopedMembers[0], memory, { allowRealSpaces: true }))) {
     throw new OrganizationCandidateError("Structure members must share their reality and world scope.");
   }
   const operation = clean(candidate.operation);
@@ -85,7 +59,7 @@ export function enforceStructureCandidatePolicy(candidate, snapshot, {
     if (!target || (kind && target.kind !== kind)) {
       throw new OrganizationCandidateError("Attach target must be a matching candidateContainer in this bounded snapshot.");
     }
-    if (!memoryWorldsCompatible(target, scopedMembers[0])) throw new OrganizationCandidateError("Structure target is outside its members' world scope.");
+    if (!memoryWorldsCompatible(target, scopedMembers[0], { allowRealSpaces: true })) throw new OrganizationCandidateError("Structure target is outside its members' world scope.");
     const additions = memberIds.filter(id => !target.memberIds.includes(id));
     if (!additions.length) throw new OrganizationCandidateError('Attach proposal must add at least one new member.', 'MEMORY_STRUCTURE_NO_NEW_MEMBERS');
     if (requireSummary && !clean(candidate.content)) throw new OrganizationCandidateError('Structure attachment requires an updated overall summary.');

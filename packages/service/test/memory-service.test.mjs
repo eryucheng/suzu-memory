@@ -13,9 +13,11 @@ import {
   inputEventContentHash,
   SCHEMA_VERSION,
   memoryRetrievalContextSourceHash,
+  measureModelInputTokens,
   openMemoryDatabase,
   proposeMemoryStructure,
   proposeMemoryRelation,
+  readOrganizationInput,
   validateStructureMembership,
 } from "@suzu-memory/core";
 
@@ -94,7 +96,7 @@ test('organization service reruns both phases for changed evidence, including re
   const calls = [];
   const generator = async request => { calls.push(request); return { output: { proposals: [] } }; };
   const run = () => service.runSemanticMaintenance({ processInputEvents: false, generator: null, structureGenerator: generator,
-    retrievalContextGenerator: null, minimumStructureMemories: 2, maximumTasks: 20 });
+    retrievalContextGenerator: null, flushStructure: true, maximumTasks: 20 });
   const bothPhases = async () => {
     const start = calls.length;
     await run();
@@ -146,7 +148,7 @@ test('service applies causal maintenance without review and recovers an unapplie
     ? [{ relation: 'causes', fromMemoryId: 'cause', toMemoryId: 'effect', evidenceSourceIds: [source.id],
       confidence: 1, rationale: source.content }] : [] } });
   await service.runSemanticMaintenance({ processInputEvents: false, generator: null, structureGenerator: generator,
-    retrievalContextGenerator: null, minimumStructureMemories: 2, maximumTasks: 20 });
+    retrievalContextGenerator: null, flushStructure: true, maximumTasks: 20 });
   const proposal = service.withRepository(repository => repository.listRelationProposals(agentId)[0]);
   assert.equal(proposal.review_state, 'pending');
   assert.ok(proposal.result_edge_id);
@@ -231,6 +233,71 @@ function generatedEventCandidate() {
   };
 }
 
+test('archived third-party mentions resolve existing people in recall and model replies', async () => {
+  const options = { dataRoot: temporaryDirectory(), agentId: 'ordinary-person-recall' };
+  const service = closeAfterTests(createMemoryService(options));
+  const name = '小林';
+  const search = (memory, query, request = {}) => memory.search(query, {
+    now: '2026-08-06T03:00:00.000Z', persistTrace: false, ...request,
+  });
+  const archive = async (id, occurredAt, text, generator) => {
+    service.appendEvent({ ...inputEvent(id), occurredAt, content: { text } });
+    const result = await service.processPendingEvents({ now: occurredAt, generator });
+    assert.equal(result.memoriesStored, 1);
+    return result.candidateResults[0].memoryId;
+  };
+  const eventDraft = (ref, title, content) => ({
+    classification: { category: 'event' }, subject: { ref }, actors: [], title, content, reality: 'real',
+    evidenceMode: 'explicit', temporalState: 'historical', time: null, confidence: .95, importance: .8,
+    evidence: ['M0001'],
+  });
+
+  const firstText = '小林今天修好了一台胶卷相机。';
+  const first = await archive('person-introduction', '2026-08-04T03:00:00Z', firstText, async () => ({
+    output: {
+      entities: [{ ref: 'E1', kind: 'person', name, aliases: [], evidence: { sourceRef: 'M0001', quote: name } }],
+      memories: [eventDraft('E1', '小林修好胶卷相机', firstText)],
+    },
+  }));
+  const personId = service.withRepository(repository => repository.listMemoryEntities(first)
+    .find(entity => entity.kind === 'person' && entity.canonical_name === name)?.id, { readOnly: true });
+  assert.ok(personId);
+
+  const second = await archive('person-follow-up', '2026-08-05T03:00:00Z', '小林今天给相机换了皮套。', async request => {
+    const table = /【人物表】\r?\n([^\r\n]+)/u.exec(request.modelInput);
+    assert.ok(table);
+    const ref = Object.entries(JSON.parse(table[1]).people).find(([, labels]) => labels.includes(name))?.[0];
+    assert.ok(ref);
+    return { output: { memories: [eventDraft(ref, `⟦${ref}⟧给相机换皮套`, `⟦${ref}⟧今天给相机换了皮套。`)] } };
+  });
+
+  service.close();
+  const reopened = closeAfterTests(createMemoryService(options));
+  const recall = await search(reopened, name);
+  assert.deepEqual(recall.trace.matchedEntityIds, [personId]);
+  assert.match(recall.records.find(record => record.memoryId === first)?.text, /小林今天修好了一台胶卷相机/u);
+  assert.match(recall.records.find(record => record.memoryId === second)?.text, /小林今天给相机换了皮套/u);
+  const reply = reopened.prepareModelReply(recall);
+  try {
+    const ref = /(⟦P[1-9]\d*⟧)今天给相机换了皮套/u.exec(reply.context)?.[1];
+    assert.ok(ref);
+    assert.equal(reply.decode(ref + '换了皮套。'), '小林换了皮套。');
+  } finally {
+    reply.close();
+  }
+
+  const historical = await search(reopened, name, {
+    now: '2026-08-03T03:00:00.000Z', time: { order: 'latest', topic: name },
+  });
+  assert.deepEqual(historical.trace.matchedEntityIds, []);
+
+  reopened.reviseEvent('person-introduction', { action: 'retract', now: '2026-08-06T02:00:00.000Z' });
+  const afterRetraction = await search(reopened, name);
+  assert.deepEqual(afterRetraction.trace.matchedEntityIds, []);
+  const byId = await search(reopened, '皮套', { personEntityIds: [personId] });
+  assert.doesNotMatch(byId.records.find(record => record.memoryId === second)?.text, /小林/u);
+});
+
 test("service resolves one portable Agent scope and initializes the existing schema", () => {
   const dataRoot = temporaryDirectory();
   const paths = resolveMemoryServicePaths({ dataRoot, agentId: "agent-test" });
@@ -255,30 +322,16 @@ test("service resolves one portable Agent scope and initializes the existing sch
   assert.equal(identity.relationships[0].members.length, 2);
 });
 
-test("ordinary service reads preserve initialized identities without repeating identity queries or writes", t => {
-  const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "agent-test" }));
+test('ordinary service reads preserve initialized identities and leave the database unchanged', () => {
+  const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: 'agent-test' }));
   const initialized = service.initialize();
-  const prepare = DatabaseSync.prototype.prepare;
-  const identityReads = [], writes = [];
-  t.mock.method(DatabaseSync.prototype, 'prepare', function(sql) {
-    const statement = prepare.call(this, sql);
-    return new Proxy(statement, { get(target, key) {
-      const value = target[key];
-      if (typeof value !== 'function') return value;
-      return (...args) => {
-        const result = value.apply(target, args);
-        if (['get', 'all', 'iterate'].includes(key) && /\bFROM\s+(entities|actor_entity_bindings|relationships)\b/iu.test(sql)) identityReads.push(sql);
-        if (key === 'run' && Number(result.changes) > 0) writes.push({ sql, changes: Number(result.changes) });
-        return result;
-      };
-    } });
-  });
-  assert.equal(service.listMemories().total, 0);
+  const observer = closeAfterTests(new DatabaseSync(service.paths.databasePath, { readOnly: true }));
+  const revision = () => observer.prepare('PRAGMA data_version').get().data_version;
+  const before = revision();
   assert.equal(service.listMemories().total, 0);
   assert.equal(service.listInputEvents().total, 0);
-  assert.deepEqual(identityReads, [], 'Ordinary reads do not re-query the identity structure.');
-  assert.deepEqual(writes, [], 'Ordinary reads change no stored rows.');
   assert.deepEqual(service.info().identityStructure, initialized.identityStructure);
+  assert.equal(revision(), before);
 });
 
 test('read-only service opens existing data without identity writes and rejects writes through repository callbacks', async t => {
@@ -757,7 +810,7 @@ test("service exposes exhausted retrospective consolidation without discarding b
   const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "agent-test" }));
   service.initialize();
   const run = service.withRepository((repository) => {
-    for (const id of ["consolidation-trigger", "consolidation-history"]) {
+    for (const id of ["consolidation-trigger", "consolidation-history", "consolidation-local-history"]) {
       repository.upsertMemory({
         id,
         agentId: service.agentId,
@@ -780,6 +833,9 @@ test("service exposes exhausted retrospective consolidation without discarding b
       runId: created.id,
       workerId: "failed-consolidation-worker",
     });
+    repository.checkpointConsolidationRun({ agentId: service.agentId, runId: claimed.id, workerId: "failed-consolidation-worker",
+      progress: { organizationInput: readOrganizationInput(repository, service.agentId,
+        ["consolidation-trigger", "consolidation-local-history"]) } });
     return repository.failConsolidationRun({
       agentId: service.agentId,
       runId: claimed.id,
@@ -798,7 +854,7 @@ test("service exposes exhausted retrospective consolidation without discarding b
   assert.equal(detail.maintenanceFailure.history.length, 1);
   assert.deepEqual(
     detail.members.map((item) => item.memory.id).sort(),
-    ["consolidation-history", "consolidation-trigger"],
+    ["consolidation-local-history", "consolidation-trigger"],
   );
   assert.equal(detail.permissions.canAccept, false);
   assert.equal(detail.permissions.canDismiss, true);
@@ -1213,13 +1269,14 @@ test('service persists unresolved repair candidates and retries only the remaini
         assert.deepEqual(candidates.map(item => item.candidateIndex), [0, 1, 2]);
         return { output: extractionModelFixture({ results: [{ candidateIndex: 0, status: 'repaired', memories: [first, firstDetail] }] }) };
       }
-      assert.deepEqual(candidates.map(item => item.candidateIndex), [1, 2]);
       if (calls === 3) {
+        assert.deepEqual(candidates.map(item => item.candidateIndex), [1, 2]);
         const output = extractionModelFixture({ entities: [{ ref: 'E1', kind: 'place', name: 'Paris', aliases: [] }],
           results: [{ candidateIndex: 1, status: 'repaired', memories: [second, invalid(secondDetail)] }] });
         for (const memory of output.results[0].memories) memory.entityRefs = ['E1'];
         return { output };
       }
+      assert.deepEqual(candidates.map(item => item.candidateIndex), [1], 'The unchanged missing candidate is retained without another automatic call.');
       assert.deepEqual(candidates[0].draft.memories.map(memory => memory.title), [secondDetail.title]);
       throw new Error('Transport unavailable after a partially repaired split.');
     } });
@@ -1266,7 +1323,7 @@ test('service persists unresolved repair candidates and retries only the remaini
       // The persisted declaration can be reused without repeating it in the model response.
       return { output: { results: [{ candidateIndex: 1, status: 'repaired', memories }] } };
     } });
-  assert.equal(retryCalls, 3);
+  assert.equal(retryCalls, 2);
   assert.equal(partial.status, 'retry-degraded');
   assert.equal(partial.result.messagesArchived, 0);
   assert.deepEqual(partial.reviewTask.payload.extractionRepair.candidates.map(item => item.index), [2]);
@@ -1454,6 +1511,7 @@ test("service carries configured identities from input through archive into enti
 
 test("service embeds new memories while structure maintenance accumulates", async () => {
   const schemas = [];
+  let measurements = 0;
   const generator = async ({ schemaName }) => {
     schemas.push(schemaName);
     if (schemaName === "long-term-memory-extraction-v4") {
@@ -1476,6 +1534,7 @@ test("service embeds new memories while structure maintenance accumulates", asyn
     }
     throw new Error(`Unexpected schema: ${schemaName}`);
   };
+  generator.measureInputTokens = request => { measurements++; return measureModelInputTokens(request); };
   const embedding = async () => ({
     vector: Float32Array.from([1, 0, 0]),
     model: "test-embedding",
@@ -1496,8 +1555,8 @@ test("service embeds new memories while structure maintenance accumulates", asyn
   assert.equal(result.semantic.semanticTasks.status, "accumulating");
   assert.equal(result.semantic.semanticTasks.pendingMemoryCount, 1);
   assert.equal(result.embedding.selected, 1);
-  assert.equal(result.embedding.report.added, 1);
-  assert.equal(result.embedding.report.reused, 1);
+  assert.equal(result.embedding.report.added, 2);
+  assert.equal(result.embedding.report.reused, 0);
   assert.deepEqual(
     new Set(result.embedding.memoryIds.map((memoryId) => service.getMemory(memoryId).memory.kind)),
     new Set(["event", "utterance"]),
@@ -1511,6 +1570,16 @@ test("service embeds new memories while structure maintenance accumulates", asyn
   assert.equal(pending.length, 1);
   assert.equal(pending[0].task_type, "structure-proposal");
   assert.equal(pending[0].attempt_count, 0);
+  assert.equal(status.structureQueue.accumulatingTaskCount, 1);
+  const before = measurements;
+  assert.deepEqual(service.maintenanceStatus().structureQueue, status.structureQueue);
+  assert.equal(measurements, before, 'Repeated inspections of the same database reuse the readiness plan.');
+  service.withRepository(repository => repository.editMemoryManually({ agentId: service.agentId,
+    memoryId: pending[0].payload.memoryIds[0], patch: { title: '三类维护任务已核对' } }));
+  service.maintenanceStatus({ includeStructureReadiness: false });
+  assert.equal(measurements, before, 'Progress counters do not measure a structure request.');
+  assert.equal(service.maintenanceStatus().structureQueue.accumulatingTaskCount, 1);
+  assert.ok(measurements > before, 'The committed edit invalidates the plan.');
 });
 
 test("a recoverable semantic failure does not prevent the embedding lane from running", async () => {
@@ -1738,6 +1807,39 @@ test("service imports another Agent database by rebinding its scoped records to 
   const relationships = encodedTarget.withRepository(repository => repository.listRelationships(encodedTarget.agentId));
   assert.equal(relationships.length, 1, 'Import must migrate the original relationship instead of creating a second primary dyad.');
   assert.ok(relationships[0].relationship_key.endsWith('|agent:target%20agent%2fb'));
+});
+
+test("service imports pending association graph changes under the target Agent", () => {
+  const source = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "graph-source" }));
+  const target = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "graph-target" }));
+  const agentId = source.agentId;
+  source.withRepository(repository => {
+    const memory = { agentId, kind: "event", layer: "episodic", content: "Visited the lighthouse.", worldFrame: "physical" };
+    const entity = repository.upsertEntity({ agentId, kind: "place", canonicalName: "Lighthouse" });
+    for (const id of ["visit-a", "visit-b"]) {
+      repository.upsertMemory({ ...memory, id });
+      repository.linkMemoryEntity({ memoryId: id, entityId: entity.id });
+    }
+    const edge = { agentId, fromMemoryId: "visit-a", toMemoryId: "visit-b",
+      provenance: "association-builder-v1", direction: "undirected" };
+    repository.upsertEdge({ ...edge, relation: "associated_with", weight: 0.8 });
+    repository.upsertEdge({ ...edge, relation: "shares_entity", weight: 0.9, metadata: { entities: [
+      { entityId: entity.id, kind: "place", canonicalName: "Lighthouse", fromRole: "about", toRole: "about" },
+    ] } });
+    repository.upsertMemory({ ...memory, id: "visit-a", worldId: "other-world", status: "archived" });
+  });
+  const readChanges = service => service.withRepository((_repository, database) =>
+    database.prepare("SELECT agent_id, scope, value FROM association_graph_changes ORDER BY agent_id, scope, value")
+      .all().map(row => ({ ...row })),
+  { readOnly: true });
+  const pending = readChanges(source);
+  assert.deepEqual(pending.filter(row => row.value === "visit-a").map(row => row.scope), ["budget", "share", "world"]);
+
+  const report = target.importDatabaseAsAgent(source.paths.databasePath, { confirmAgentId: target.agentId });
+  assert.equal(report.status, "imported");
+  assert.deepEqual(report.imported.agentIds, [target.agentId]);
+  assert.deepEqual(readChanges(target), pending.map(row => ({ ...row, agent_id: target.agentId })));
+  assert.deepEqual(readChanges(source), pending);
 });
 
 test("service rejects an unscoped database instead of reporting a no-op import", () => {

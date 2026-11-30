@@ -1,6 +1,6 @@
 import { lexicalCoverage, lexicalScore, prepareLexicalQuery } from "./query.mjs";
 import { utteranceStatements } from './query-text.mjs';
-import { conceptSearchText } from '@suzu-memory/core';
+import { buildMemorySearchDocument, isProvisionalMemory, memoryIdentitySearchLabels } from '@suzu-memory/core';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -13,20 +13,16 @@ function unit(value) {
 export function lexicalRoute(lexical, options, indexedMatches = false) {
   // Indexed matches own text ranking. Keep a bounded coverage fallback for
   // unsupported short terms, or for a query with no usable index matches.
-  const fallbackOverlap = indexedMatches
-    ? (lexical.matchedTerms || []).filter(term => Array.from(term).length < 3).length
-    : lexical.overlap;
-  const coverage = unit(fallbackOverlap / Math.max(1, lexical.queryTerms.length));
-  const normalizedScore = indexedMatches ? coverage : lexicalCoverage(lexical);
+  const normalizedScore = indexedMatches ? unit(lexical.shortCoverage) : lexicalCoverage(lexical);
   const contribution = normalizedScore * unit(options.bm25ContributionWeight);
-  const independentlyAdmissible = lexical.exactPhrase || (
+  const independentlyAdmissible = lexical.exactPhrase || lexical.exactIdentityTopic || (
     (lexical.admissionScore ?? lexical.score) >= Number(options.strongLexicalScore)
     && (lexical.admissionOverlap ?? lexical.overlap) >= 2
   );
   if (!lexical.overlap && !lexical.exactPhrase) return null;
   return {
     route: "lexical",
-    strength: lexical.exactPhrase
+    strength: lexical.exactPhrase || lexical.exactIdentityTopic
       ? "exact"
       : independentlyAdmissible ? "strong" : "supporting",
     independentlyAdmissible,
@@ -55,11 +51,51 @@ function vectorRoute(similarity, options) {
   };
 }
 
-function bm25Route(match, options) {
+// Measure how much this candidate adds over the other embeddings in a pool.
+// A flat cluster or a difference within ordinary variation adds no support.
+function vectorBackground() {
+  let count = 0, sum = 0, squares = 0;
+  return {
+    add(score) { count++; sum += score; squares += score * score; },
+    lift(score) {
+      if (count < 2) return 0;
+      const peers = count - 1;
+      const mean = (sum - score) / peers;
+      const deviation = Math.sqrt(Math.max(0, (squares - score * score) / peers - mean * mean));
+      return score > mean + 2 * deviation ? score - mean : 0;
+    },
+  };
+}
+
+function semanticBackground(vectors, indexed, minimumSimilarity) {
+  const corpus = vectorBackground(), byTerm = new Map();
+  // Scores below the route's own minimum cannot make an otherwise marginal
+  // corpus match stand out merely by lowering the average.
+  for (const score of vectors.values()) corpus.add(Math.max(score, minimumSimilarity));
+  // Once a word is known to match, compare its hits to one another as well.
+  // The vector can distinguish the relevant passage among similar wording.
+  for (const [id, match] of indexed) {
+    if (!vectors.has(id)) continue;
+    for (const hit of match.hits || []) {
+      if (!byTerm.has(hit.query)) byTerm.set(hit.query, vectorBackground());
+      byTerm.get(hit.query).add(vectors.get(id));
+    }
+  }
+  return { corpus, byTerm };
+}
+
+function shortTextSupported(lexical) {
+  return lexical.exactPhrase || lexical.overlap >= 2 && lexicalCoverage(lexical) >= 0.65;
+}
+
+function bm25Route(match, options, lexical, supportingSpecificity) {
   if (!match || !(Number(match.normalizedScore) > 0)) return null;
-  const normalizedScore = unit(match.normalizedScore);
+  // A supported rare term has the same IDF in every document containing it.
+  // Its position in the capped list still controls independent BM25 admission.
+  const normalizedScore = Math.max(unit(match.normalizedScore), supportingSpecificity);
   const contribution = normalizedScore * unit(options.bm25ContributionWeight);
-  const independentlyAdmissible = normalizedScore >= Number(options.strongBm25Score);
+  const independentlyAdmissible = match.normalizedScore >= Number(options.strongBm25Score)
+    && (!match.shortOnly || shortTextSupported(lexical));
   return {
     route: "bm25",
     strength: independentlyAdmissible ? "strong" : "supporting",
@@ -75,13 +111,13 @@ function bm25Route(match, options) {
   };
 }
 
-function entityRoute(score, rankingScore = score) {
+function entityRoute(score, rankingScore, independent) {
   if (!(Number(score) > 0)) return null;
   const contribution = unit(rankingScore) * 0.35;
   return {
     route: "entity",
-    strength: "exact",
-    independentlyAdmissible: true,
+    strength: independent ? "exact" : "supporting",
+    independentlyAdmissible: independent,
     rawScore: Number(score),
     normalizedScore: unit(score),
     contribution,
@@ -89,24 +125,32 @@ function entityRoute(score, rankingScore = score) {
 }
 
 function priorContribution(node) {
-  return Math.min(0.05, Math.max(0, Number(node.importance)) * 0.05) + (node.status === 'active' ? 0.08 : 0);
+  const currentEvidence = isProvisionalMemory(node)
+    ? ['reported_state', 'source_record'].includes(node.metadata?.epistemicStatus)
+    : node.status === 'active';
+  return Math.min(0.05, Math.max(0, Number(node.importance)) * 0.05) + (currentEvidence ? 0.08 : 0);
 }
 
 // Share base lexical scores only within one query and node snapshot. Route
 // admission, priors and adjustments are still calculated by each caller.
 export function createSeedLexicalScorer(preparedQuery, { includeQuestions = false, conceptLabels = new Map() } = {}) {
   const scores = new WeakMap();
+  const exactShortTopics = new Set(preparedQuery.exactShortTopics);
   const prepare = node => {
     let entry = scores.get(node);
     if (!entry) {
       const content = node.content;
       const statements = node.kind === 'utterance' ? utteranceStatements(content) : null;
-      const lexical = lexicalScore(
-        preparedQuery,
-        [node.event_date || "", node.title || "", statements && !includeQuestions ? statements.text : content,
-          conceptSearchText(`${node.title || ''}\n${content}`, conceptLabels.get(node.id))]
-          .filter(Boolean).join("\n"),
-      );
+      const document = buildMemorySearchDocument(node, {
+        content: statements && !includeQuestions ? statements.text : content, conceptLabels: conceptLabels.get(node.id),
+      });
+      const lexical = lexicalScore(preparedQuery, [node.event_date, document.title, document.content].filter(Boolean).join('\n'));
+      // A separately requested identity field has to agree with the stored
+      // field. Incidental short phrases in other clauses get no extra credit.
+      if (exactShortTopics.size && node.state_family === 'identity') {
+        lexical.exactIdentityTopic = memoryIdentitySearchLabels(node)
+          .some(label => exactShortTopics.has(label) && lexical.matchedTerms.includes(label));
+      }
       entry = { lexical, statements };
       scores.set(node, entry);
     }
@@ -133,6 +177,7 @@ export function buildOrdinarySeedCandidates({
   entityScores = new Map(),
   entityRankingScores = entityScores,
   subjectOnlyEntityMemoryIds = new Set(),
+  sparsePersonMemoryIds = new Set(),
   options,
   includeWeakLexical = false,
   accessibilityAdjustments = new Map(),
@@ -145,52 +190,45 @@ export function buildOrdinarySeedCandidates({
   scoreLexical = createSeedLexicalScorer(preparedQuery, { includeQuestions: true }),
 }) {
   const values = [];
+  const { corpus, byTerm } = semanticBackground(vectorScores, bm25Scores, options.minimumVectorSimilarity);
+  const supportBand = options.strongVectorSimilarity - options.minimumVectorSimilarity;
+  const topicTerms = new Set(preparedQuery.topicTerms);
   for (const node of nodes) {
     const lexical = scoreLexical(node);
     const bm25 = bm25Scores.get(node.id) || null;
     const similarity = vectorScores.get(node.id) ?? Number.NEGATIVE_INFINITY;
     const entityScore = entityScores.get(node.id) || 0;
-    let routeMatches = [
-      lexicalRoute(lexical, options, bm25Scores.size > 0),
-      bm25Route(bm25, options),
-      vectorRoute(similarity, options),
-      entityRoute(entityScore, entityRankingScores.get(node.id) || 0),
-    ].filter(Boolean);
-    // A person's name identifies the search subject. It may admit a record,
-    // but cannot replace a match to what is being asked about that person.
-    if (preparedQuery.topicTerms?.length && subjectOnlyEntityMemoryIds.has(node.id)) {
-      routeMatches = routeMatches.map(route => route.route === 'entity'
-        ? { ...route, contribution: 0 } : route);
-    }
-    const independentRoutes = routeMatches.filter((route) => route.independentlyAdmissible);
-    // One text score: prefer BM25 where available. A per-memory index miss
-    // must not receive a larger fallback than the indexed matches it lost to.
-    if (routeMatches.some(route => route.route === "bm25")) {
-      routeMatches = routeMatches.map(route => route.route === "lexical"
-        ? { ...route, contribution: 0 } : route);
-    }
-    const lexicalMatch = routeMatches.find((route) => route.route === "lexical");
-    const bm25Match = routeMatches.find((route) => route.route === "bm25");
-    const vectorMatch = routeMatches.find((route) => route.route === "vector");
-    const lexicalVectorCorroborated = Boolean(
-      lexicalMatch
-      && vectorMatch
-      && lexical.score >= Number(options.minimumLexicalScore)
-      && lexical.overlap > 0
-      && similarity >= Number(options.minimumVectorSimilarity),
-    );
-    const bm25Corroborated = Boolean(
-      bm25Match
-      && bm25Match.normalizedScore >= Number(options.minimumBm25CorroborationScore)
-      && vectorMatch
-      && similarity >= Number(options.minimumVectorSimilarity)
-    );
-    const corroborated = lexicalVectorCorroborated || bm25Corroborated;
-    const convergenceOnly = !independentRoutes.length
-      && !corroborated
-      && includeWeakLexical
-      && lexical.overlap > 0;
-    if (!independentRoutes.length && !corroborated && !convergenceOnly) continue;
+    const lexicalMatch = lexicalRoute(lexical, options, bm25Scores.size > 0);
+    const vector = vectorRoute(similarity, options);
+    const subjectWithTopic = !preparedQuery.subjectOnly && topicTerms.size > 0 && subjectOnlyEntityMemoryIds.has(node.id);
+    const personRank = entityRankingScores.get(node.id) || 0;
+    const sparsePerson = subjectWithTopic && sparsePersonMemoryIds.has(node.id);
+    // Normalized IDF of 0.5 corresponds to at most sqrt(N + 1) documents.
+    const topicHits = bm25?.hits?.filter(hit => topicTerms.has(hit.query)) || [];
+    const shortSpecificity = Math.max(0, ...topicHits.map(hit => Number(hit.specificity) || 0));
+    const specificShort = shortSpecificity >= 0.5;
+    const corpusLift = vector ? corpus.lift(similarity) : 0;
+    const topicLift = vector ? Math.max(0, ...topicHits.map(hit => byTerm.get(hit.query)?.lift(similarity) || 0)) : 0;
+    const semanticSupport = Math.max(corpusLift, topicLift) > supportBand / 4;
+    // With no peers, the indexed short word must occur in the record itself.
+    // An expanded field label alone cannot bind a question to its subject.
+    const singletonText = vectorScores.size === 1 && topicHits.some(hit =>
+      [node.title, node.content].some(text => text?.includes(hit.query)));
+    const topicHit = specificShort || topicHits.some(hit => hit.source !== 'short-term');
+    const indexed = bm25Route(bm25, options, lexical, specificShort && (semanticSupport || sparsePerson) ? shortSpecificity : 0);
+    const entity = entityRoute(entityScore, subjectWithTopic ? personRank * 0.8 : personRank, !subjectWithTopic);
+    // Indexed and direct lexical evidence describe the same text.
+    if (indexed && lexicalMatch) lexicalMatch.contribution = 0;
+    const routeMatches = [lexicalMatch, indexed, vector, entity].filter(Boolean);
+    const independent = routeMatches.some(route => route.independentlyAdmissible);
+    const indexedSupport = bm25 && bm25.normalizedScore >= options.minimumBm25CorroborationScore;
+    const strongSupport = corpusLift > supportBand / 4 && similarity >= options.minimumVectorSimilarity + supportBand / 2;
+    const textWithVector = vector && (lexicalMatch && lexical.score >= options.minimumLexicalScore
+      || indexedSupport && (!bm25.shortOnly || semanticSupport || singletonText)
+      || specificShort && (strongSupport || topicLift > supportBand / 2));
+    const personWithSupport = subjectWithTopic && personRank > 0 && (sparsePerson && topicHit || strongSupport);
+    const admission = independent ? 'independent' : textWithVector || personWithSupport ? 'corroborated' : 'convergence-only';
+    if (admission === 'convergence-only' && !(includeWeakLexical && lexical.overlap)) continue;
     const prior = priorContribution(node);
     const baseScore = routeMatches.reduce((sum, route) => sum + route.contribution, 0) + prior;
     const accessibility = accessibilityAdjustments.get(node.id) || null;
@@ -230,9 +268,7 @@ export function buildOrdinarySeedCandidates({
       recallReactivation,
       naturalDecay,
       affectiveBias,
-      admission: independentRoutes.length
-        ? "independent"
-        : corroborated ? "corroborated" : "convergence-only",
+      admission,
       routeMatches,
       routeContributions: Object.fromEntries([
         ...routeMatches.map((route) => [route.route, route.contribution]),
@@ -244,7 +280,7 @@ export function buildOrdinarySeedCandidates({
       ]),
     });
   }
-  return values.sort((left, right) => (
+  return values.filter(item => includeWeakLexical || item.admission !== 'convergence-only').sort((left, right) => (
     right.score - left.score
     || right.node.importance - left.node.importance
     || Date.parse(right.node.recorded_at || "") - Date.parse(left.node.recorded_at || "")

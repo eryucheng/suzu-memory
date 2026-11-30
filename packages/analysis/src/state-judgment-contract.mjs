@@ -1,0 +1,117 @@
+import { calendarArgumentFields, MEMORY_STATE_FAMILIES, RELATIONSHIP_DIMENSIONS,
+  PREFERENCE_SCOPE_KINDS, PREFERENCE_BEHAVIOR_SIGNALS, KINSHIP_ROLE_ALIASES } from '@suzu-memory/core';
+
+const object=(properties, required=Object.keys(properties))=>({type:'object',properties,required,additionalProperties:false});
+const choices=values=>({type:'string',enum:values.split(' ')});
+const array=items=>({type:'array',items});
+const string={type:'string'};
+const duration=choices('ongoing temporary one_time ended unknown');
+const common={
+  memoryId:string,sourceIds:array(string),
+  verdict:choices('assertion evidence uncertain irrelevant protected'),
+  targetMatch:choices('exact narrower broader contextual none unknown'),
+  subjectMatch:choices('same other unknown'),
+  basis:choices('self_report report record observation choice inference quotation unknown'),
+  stance:choices('affirm deny neutral uncertain mixed conditional deprioritize'),
+  time:choices('current past future temporary timeless unknown'),
+  change:choices('none start update replace clarify progress narrow widen pause resume complete cancel end interrupt correct_attribution unknown'),
+  value:string,scope:string,
+  confidence:{type:'number',minimum:0,maximum:1},
+  reason:string,
+};
+const { through, ...deadlineCalendarFields } = calendarArgumentFields('来源发言日');
+const deadline=array(object({
+  sourceId:{ ...string, description:'说出期限的原话来源编号。' },
+  relation:{ ...choices('before on-or-before'), description:'before=在该日之前。on-or-before=最晚该日，含当天。' },
+  ...deadlineCalendarFields,
+  boundary:{ ...choices('none start end'), description:'周期起点用 start，周期末尾用 end，具体日期用 none。' },
+}, ['sourceId', 'relation', 'boundary']));
+const extensions={
+  goal:{intent:choices('wish considering intention plan commitment open_loop external_requirement none unknown'),
+    phase:choices('active in_progress blocked paused completed cancelled abandoned historical future unknown'),
+    responsibility:choices('subject shared other unknown'),deadline},
+  condition:{conditionKind:choices('work health resource time institutional social environmental emotional other unknown'),
+    effect:choices('constrains enables explains none unknown')},
+  habit:{pattern:choices('single repeated habitual interrupted stopped none unknown'),
+    regularity:choices('daily weekly occasional context_triggered irregular unknown'),
+    constraint:choices('none work health resource institutional social other unknown')},
+  identity:{sensitivity:choices('ordinary personal sensitive restricted credential unknown'),duration,values:array(object({value:string,scope:string,stance:choices('affirm deny uncertain'),sourceIds:array(string),change:choices('keep add replace remove unknown'),priorValueRef:string}))},
+  preference:{scopeKind:{type:'string',enum:[...PREFERENCE_SCOPE_KINDS,'unknown']},
+    signal:{type:'string',enum:[...PREFERENCE_BEHAVIOR_SIGNALS,'none','unknown']}},
+  relationship:{relationType:{type:'string',enum:[...RELATIONSHIP_DIMENSIONS,'unknown'],
+    description:'按原话判定关系维度。明确亲属身份用 role，人际界限用 boundary。'},
+    direction:choices('holder_to_counterpart counterpart_to_holder mutual_claim about_pair unknown'),
+    roleCode: { type: 'string', enum: ['', ...[...KINSHIP_ROLE_ALIASES.keys()].map(role => role.replaceAll(' ', '_'))],
+      description: '对端本人担任的明确亲属角色。其他陈述填空字符串。' },
+    namingType: choices('none counterpart_name same_person'),
+    samePerson: array(object({ person: string, sourceId: string,
+      anchors: array(object({ person: string, quote: string })) })),
+    duration},
+  disposition:{pattern:choices('single repeated_single_context repeated_cross_context unknown'),
+    constraint:choices('none external unknown')},
+  affective_association:{triggerType:choices('person place event topic sensory object other unknown'),
+    emotion:string,valence:choices('positive negative mixed neutral unknown'),intensity:choices('low medium high unknown'),
+    pattern:choices('single repeated stable unknown')},
+  capability:{proficiency:choices('novice basic competent advanced expert none unknown'),
+    independence:choices('independent assisted tool_dependent not_applicable unknown'),dependency:string,
+    pattern:choices('one_off repeated_claim stable_claim not_applicable unknown')},
+  self_concept:{conceptType:choices('self_description role_identity narrative_theme personal_standard self_efficacy other unknown'),
+    expression:choices('stable_self_definition reflective_reinterpretation unknown')},
+};
+const link=object({
+  from:string,to:string,
+  relation:choices('equivalent supports complements adds_value narrows broadens conflicts replaces unrelated unknown'),
+  overlap:choices('exact partial none unknown'),
+});
+const formation=array(object({
+  level:choices('selection_tendency situational_tolerance stable_preference no_conclusion'),
+  supportIds:array(string),oppositionIds:array(string),reason:string,
+}));
+const observations=Object.fromEntries(MEMORY_STATE_FAMILIES.map(family=>{
+  const fields={...common,...extensions[family]};
+  const optional = family === 'identity' ? ['duration'] : family === 'relationship' ? ['roleCode', 'namingType', 'samePerson'] : [];
+  return [family,object(fields,Object.keys(fields).filter(key => !optional.includes(key)))];
+}));
+const schemas=Object.fromEntries(Object.entries(observations).map(([family,observation])=>[family,{description:'Suzu state judgment lane '+family,...object({
+  results:array(object({taskId:string,matchRef:string,observations:array(observation),links:array(link),
+    ...(family==='preference'?{formation}:{})})),
+})}]));
+
+const freeze = value => {
+  for (const child of Object.values(value)) if (child && typeof child === 'object' && !Object.isFrozen(child)) freeze(child);
+  return Object.freeze(value);
+};
+
+export const STATE_JUDGMENT_SCHEMA_NAME = 'memory-state-judgment-v1';
+export const STATE_JUDGMENT_SCHEMAS = freeze(schemas);
+
+function conforms(value, schema) {
+  if (schema.enum) return schema.enum.includes(value);
+  if (schema.type === 'array') return Array.isArray(value) && value.every(item => conforms(item, schema.items));
+  if (schema.type === 'object') {
+    return value != null && typeof value === 'object' && !Array.isArray(value)
+      && schema.required.every(key => Object.hasOwn(value, key))
+      && Object.entries(value).every(([key, child]) => Object.hasOwn(schema.properties, key)
+        && ((child === null && !schema.required.includes(key)) || conforms(child, schema.properties[key])));
+  }
+  if (schema.type === 'integer') return Number.isSafeInteger(value);
+  if (schema.type === 'number') return Number.isFinite(value) && value >= schema.minimum && value <= schema.maximum;
+  return typeof value === schema.type;
+}
+
+export function readStateJudgmentResults(stateFamily, output, taskIds) {
+  const schema = STATE_JUDGMENT_SCHEMAS[stateFamily]?.properties.results.items;
+  if (!schema) throw new Error('Unknown state judgment family.');
+  const allowed = new Set(taskIds);
+  const results = new Map();
+  const invalid = new Set();
+  if (output && Array.isArray(output.results)) for (const result of output.results) {
+    const taskId = result?.taskId;
+    if (!allowed.has(taskId)) continue;
+    if (results.has(taskId) || invalid.has(taskId) || !conforms(result, schema)) {
+      invalid.add(taskId);
+      results.delete(taskId);
+    } else results.set(taskId, result);
+  }
+  return results;
+}

@@ -9,23 +9,29 @@ import {
   enqueueMemoryMaintenanceTasks,
   entityLabelKey,
   entityLabelOccurs,
+  executionEventSourceView,
+  extractedMemoryWorld,
   isStatefulMemoryKind,
   isCurrentEvidenceSource,
   MAINTENANCE_TASK_TYPES,
+  MEMORY_STATE_FAMILIES,
   normalizeStateAnalysisTargetSpec,
+  sourceCalendarTimeKnown, storedPersonText,
 } from "@suzu-memory/core";
 import {
   buildArchivedUtteranceIdentity,
 } from "./utterance-evidence.mjs";
-import { buildExtractionParticipants, resolveExtractionActor } from './participant-identity.mjs';
+import { collectExtractionActors, resolveExtractionActor } from './participant-identity.mjs';
 import { checkExtractionSourceRefs, normalizeExtractionLanguage } from './prompt.mjs';
 import { normalizeExtractionTime } from './temporal-evidence.mjs';
+import { RELATIONSHIP_JUDGMENT_GUIDANCE } from './relationship-judgment.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "system-prompt.md");
 
 export function loadLongTermExtractionSystemPrompt(systemPromptPath = DEFAULT_PROMPT_PATH) {
-  return fs.readFileSync(systemPromptPath, "utf8").trim();
+  const prompt = fs.readFileSync(systemPromptPath, "utf8").trim();
+  return systemPromptPath === DEFAULT_PROMPT_PATH ? `${prompt}\n\n${RELATIONSHIP_JUDGMENT_GUIDANCE}` : prompt;
 }
 
 function clean(value) {
@@ -33,9 +39,17 @@ function clean(value) {
 }
 
 function sourceTimeMetadata(generated, referenced) {
-  return !generated.eventDate && !generated.eventStart && !generated.eventEnd
-    && referenced.some(item => item.message.sourceMetadata?.sourceTimeKnown === false)
-    ? { sourceTimeKnown: false } : {};
+  const ref = generated.eventTimeSourceRef, sourceId = generated.metadata?.eventTimeSourceId;
+  const anchor = (ref || sourceId) && referenced.find(({ message, source }) =>
+    (ref && message.memoryRef === ref) || source.id === sourceId);
+  const range = anchor && generated.eventTimeRange;
+  return {
+    ...(anchor ? { eventTimeSourceId: anchor.source.id } : {}),
+    ...(range ? { eventTimeRange: range } : {}),
+    ...(!generated.eventDate && !generated.eventStart && !generated.eventEnd && !range
+      && referenced.some(item => item.message.sourceMetadata?.sourceTimeKnown === false)
+      ? { sourceTimeKnown: false } : {}),
+  };
 }
 
 function sourceLanguage(value) {
@@ -50,18 +64,22 @@ function referencedSourceLanguage(referenced = []) {
   return languages.size > 1 ? "mixed" : "unknown";
 }
 
-function linkSourceEntityMentions(repository, candidate, referenced) {
-  const mentions = (candidate.entityMentions || []).map(mention => ({
-    id: candidate.entityBindings?.[mention.ref],
-    labels: [mention.name, ...mention.aliases].map(entityLabelKey),
-  })).filter(mention => mention.id);
-  if (!mentions.length) return;
-
-  for (const { memoryId, message } of referenced) {
+function collectSourceEntityMentions(byRef, candidate, referenced) {
+  const add = (ref, id) => {
+    if (!byRef.has(ref)) byRef.set(ref, new Set());
+    byRef.get(ref).add(id);
+  };
+  const literal = [];
+  for (const mention of candidate.entityMentionEvidence || []) {
+    if (mention.sourceRef) add(mention.sourceRef, mention.entityId);
+    else literal.push(mention);
+  }
+  if (!literal.length) return;
+  for (const { message } of referenced) {
     const text = entityLabelKey(message.text);
-    const entityIds = mentions.filter(mention => mention.labels.some(label => entityLabelOccurs(text, label)))
-      .map(mention => mention.id);
-    repository.linkMemoryEntities({ memoryId, entityIds });
+    for (const { entityId, labels } of literal) {
+      if (labels?.some(label => entityLabelOccurs(text, entityLabelKey(label)))) add(message.memoryRef, entityId);
+    }
   }
 }
 
@@ -87,7 +105,7 @@ function actorIdentityKeys(agentId, identity = {}) {
   return {
     primaryUserId: clean(identity?.primaryUserId ?? "user"),
     companionId: clean(identity?.companionId) || clean(agentId),
-    participants: identity.participants || [],
+    participants: (identity.participants || []).map(({ actorRole, actorKey, name, aliases }) => ({ actorRole, actorKey, name, aliases })),
     unresolvedActorScope: clean(identity.unresolvedActorScope),
     ...(identity.eventSourceIdentity ? { eventSourceIdentity: true } : {}),
   };
@@ -133,6 +151,7 @@ export function resolveExtractedCandidateStateTarget(candidate, agentId, identit
       direction: "holder_to_counterpart",
       ...(target.counterpartEntityId ? { counterpartEntityId: target.counterpartEntityId, counterpartKind: target.counterpartKind } : {}),
       ...(target.relationshipDimension ? { relationshipDimension: target.relationshipDimension } : {}),
+      ...(target.roleCode ? { roleCode: target.roleCode } : {}),
     }, { allowEmpty: false });
   }
   if (candidate.stateFamily === "affective_association") {
@@ -293,14 +312,12 @@ function storeProvisionalEvidence({
     agentId,
     kind: generated.kind,
     layer: "provisional",
-    title: generated.title,
-    content: generated.content,
+    title: storedPersonText(generated.title, generated.personSpans?.title),
+    content: storedPersonText(generated.content, generated.personSpans?.content),
     subjectRole: generated.subjectRole,
     subjectKey: subjectKeyFor(generated, agentId, actorKeys),
     canonicalKey: generated.canonicalKey,
-    reality: generated.reality,
-    worldId: clean(referenced[0]?.message?.worldId) || "primary",
-    worldFrame: clean(referenced[0]?.message?.worldFrame) || "unknown",
+    ...extractedMemoryWorld(generated, referenced[0]?.message),
     evidenceMode: generated.evidenceMode,
     representationLayer: generated.evidenceMode === "inferred" && isStatefulMemoryKind(generated.kind)
       ? "inferred" : "unspecified",
@@ -332,6 +349,7 @@ function storeProvisionalEvidence({
       ingestionDecisionId: decisionId,
       reviewReasonCodes: reasons,
       subjectName: generated.subjectName,
+      ...(generated.stateFamily === 'identity' && generated.stateTarget && { stateTarget: generated.stateTarget }),
       sourceEvidenceMode: generated.evidenceMode,
       sourceRefs: generated.sourceRefs,
       extractionBatchId: batchId,
@@ -455,6 +473,72 @@ export function fallbackStateAnalysisToProvisionalReview({
   });
 }
 
+const MAXIMUM_ADJACENT_TURN_GAP_MS = 2 * 60 * 60 * 1_000;
+
+function archiveConversationKey(source) {
+  const metadata = source.metadata || {};
+  const event = metadata.eventMetadata || {};
+  const window = clean(metadata.archiveContinuityId) || clean(metadata.archiveWindowId) || clean(event.memoryWindow?.id);
+  const host = event.host;
+  const product = metadata.eventSource || event.eventSource;
+  // The persisted input metadata retains the host's conversation identity
+  // even when the extraction call did not have an explicit archive window.
+  // "conversation" is the archive planner's default for unsourced events.
+  if (window && (window !== 'conversation' || event.memoryWindow?.id)) {
+    return JSON.stringify(['window', window, product?.owner, product?.spaceId, host?.id, host?.sessionId]);
+  }
+  if (product?.owner && product.spaceId) return JSON.stringify(['space', product.owner, product.spaceId]);
+  return host?.id && host.sessionId ? JSON.stringify(['host', host.id, host.sessionId]) : '';
+}
+
+function continuousUtteranceSources(previous, current, { crossBatch = false } = {}) {
+  if (previous.lifecycle !== 'active' || current.lifecycle !== 'active') return false;
+  if (previous.world_id !== current.world_id || previous.world_frame !== current.world_frame) return false;
+  const beforeKey = archiveConversationKey(previous), afterKey = archiveConversationKey(current);
+  if (beforeKey !== afterKey || (crossBatch && !afterKey)) return false;
+  if (!sourceCalendarTimeKnown(previous) || !sourceCalendarTimeKnown(current)) return !crossBatch;
+  const gap = Date.parse(current.occurred_at) - Date.parse(previous.occurred_at);
+  return Number.isFinite(gap) ? gap >= (crossBatch ? 1 : 0) && gap <= MAXIMUM_ADJACENT_TURN_GAP_MS : !crossBatch;
+}
+
+function linkArchivedUtteranceSequence(repository, agentId, evidence, archivedEvidence) {
+  let predecessors, view;
+  for (const [index, current] of evidence.entries()) {
+    if (current.source.lifecycle !== 'active') continue;
+    const previous = evidence[index - 1];
+    let from;
+    if (previous && continuousUtteranceSources(previous.source, current.source)) {
+      if (archivedEvidence?.has(previous.message.id) && archivedEvidence.has(current.message.id)) continue;
+      from = previous.memoryId;
+    } else if ((!previous || previous.message.archiveWindowId !== current.message.archiveWindowId)
+      && sourceCalendarTimeKnown(current.source) && archiveConversationKey(current.source)) {
+      const instant = Date.parse(current.source.occurred_at);
+      if (!Number.isFinite(instant)) continue;
+      predecessors ??= repository.database.prepare(`SELECT node.id AS memoryId, source.* FROM source_records source
+        JOIN memory_sources link ON link.source_id = source.id AND link.relation = 'verbatim'
+        JOIN memory_nodes node ON node.id = link.memory_id AND node.agent_id = source.agent_id
+        WHERE source.agent_id = ? AND source.world_id = ? AND source.world_frame = ? AND source.lifecycle = 'active'
+          AND source.occurred_at >= ? AND source.occurred_at < ?
+          AND node.kind = 'utterance' AND node.status = 'active' AND node.reality = 'real'
+          AND node.world_id = source.world_id AND node.world_frame = source.world_frame
+          AND node.event_start = source.occurred_at AND node.content = source.content
+        ORDER BY source.occurred_at DESC, node.rowid DESC`);
+      const rows = predecessors.all(agentId, current.source.world_id, current.source.world_frame,
+        new Date(instant - MAXIMUM_ADJACENT_TURN_GAP_MS).toISOString(), current.source.occurred_at);
+      if (view === undefined && rows.length) view = executionEventSourceView(repository, agentId);
+      from = rows.find(row => (!view || (view.memoryIds.has(row.memoryId) && view.sourceIds.has(row.id)))
+        && continuousUtteranceSources({ ...row, metadata: JSON.parse(row.metadata_json) }, current.source, { crossBatch: true }))?.memoryId;
+      if (from && repository.findEdge({ agentId, fromMemoryId: from, toMemoryId: current.memoryId, relation: 'followed_by' })) continue;
+    }
+    if (!from) continue;
+    repository.upsertEdge({
+      agentId, fromMemoryId: from, toMemoryId: current.memoryId,
+      relation: "followed_by", direction: "directed", weight: 1, confidence: 1,
+      provenance: "suzu-memory-extraction-v1",
+    });
+  }
+}
+
 function archiveSourceMessages({ repository, agentId, sourceLocator, sourceKind, messages, batchId, recordedAt, conversationTopology, identity,
   archivedEvidence }) {
   const evidence = [];
@@ -505,6 +589,10 @@ function archiveSourceMessages({ repository, agentId, sourceLocator, sourceKind,
         ...(message.sourceMetadata && typeof message.sourceMetadata === "object"
           ? message.sourceMetadata
           : {}),
+        speakerIdentity: utteranceIdentity.subjectKey ? {
+          actorRole: utteranceIdentity.subjectRole,
+          actorKey: utteranceIdentity.subjectKey,
+        } : null,
         sourceLanguage: sourceLanguage(message.sourceLanguage),
         ...(outputLanguage ? { outputLanguage } : {}),
         causalExcerpt: message.causalExcerpt,
@@ -555,25 +643,7 @@ function archiveSourceMessages({ repository, agentId, sourceLocator, sourceKind,
     evidence.push({ source, message, memoryId });
     messagesArchived++;
   }
-  for (let index = 1; index < evidence.length; index += 1) {
-    const previous = evidence[index - 1];
-    const current = evidence[index];
-    if (archivedEvidence?.has(previous.message.id) && archivedEvidence.has(current.message.id)) continue;
-    const sameWindow = clean(previous.message.archiveWindowId) === clean(current.message.archiveWindowId);
-    const continuityId = clean(previous.message.archiveContinuityId);
-    const sameExplicitContinuity = continuityId && continuityId === clean(current.message.archiveContinuityId);
-    if (!sameWindow && !sameExplicitContinuity) continue;
-    repository.upsertEdge({
-      agentId,
-      fromMemoryId: previous.memoryId,
-      toMemoryId: current.memoryId,
-      relation: "followed_by",
-      direction: "directed",
-      weight: 1,
-      confidence: 1,
-      provenance: "suzu-memory-extraction-v1",
-    });
-  }
+  linkArchivedUtteranceSequence(repository, agentId, evidence, archivedEvidence);
   return { evidence, messagesArchived };
 }
 
@@ -630,25 +700,30 @@ function writeLongTermEvidence({
   identity = {},
   timeZone,
   archivedEvidence,
+  extractionReceipt,
 }, prepareSources, verifyEvidence) {
-  identity = { ...identity, participants: identity.participants || buildExtractionParticipants(messages, { ...identity, agentId }) };
+  identity = { ...identity, participants: identity.participants || collectExtractionActors(messages, { ...identity, agentId }) };
   if (messages.some(message => message.eventSource)) {
     identity = { ...identity, eventSourceIdentity: true };
   }
   return repository.transaction(() => {
-    const bindEntities = createExtractionEntityBinder(repository, agentId, generatedMemories, identity.participants, batchId);
     const { evidence, messagesArchived } = prepareSources({
       repository, agentId, sourceLocator, sourceKind, messages, batchId, recordedAt, conversationTopology, identity, archivedEvidence,
     });
     const sourceByRef = new Map(evidence.map(item => [item.message.memoryRef, item]));
+    const bindEntities = createExtractionEntityBinder(repository, agentId, generatedMemories, identity.participants, batchId, sourceByRef);
     const findSourceMessage = ref => sourceByRef.get(ref)?.message;
+    const sourceEntityMentions = new Map();
     const results = [];
     const keepResult = (candidateIndex, generated, result, referenced = []) => {
+      const { relationshipJudgment, ...candidate } = generated;
       const recorded = {
         candidateIndex,
         ...result,
         sourceRefs: generated.sourceRefs,
-        candidate: { ...generated, metadata: { ...generated.metadata, actorIdentity: actorIdentityKeys(agentId, identity) } },
+        candidate: { ...candidate, metadata: {
+          ...generated.metadata, ...sourceTimeMetadata(generated, referenced), actorIdentity: actorIdentityKeys(agentId, identity),
+        } },
       };
       const provisional = recorded.status === "review"
         ? storeProvisionalEvidence({
@@ -667,7 +742,7 @@ function writeLongTermEvidence({
         repository.linkMemoryEntities({ memoryId: result.memoryId, entityIds: generated.entityIds || [] });
       }
       if (result.memoryId || result.stateAnalysisRequestId) {
-        linkSourceEntityMentions(repository, generated, referenced);
+        collectSourceEntityMentions(sourceEntityMentions, generated, referenced);
       }
       const decision = repository.recordIngestionDecision({
         agentId,
@@ -702,14 +777,17 @@ function writeLongTermEvidence({
       const referencedWorlds = new Set(referenced.map(({ message }) => (
         `${clean(message.worldFrame) || "unknown"}\u001f${clean(message.worldId) || "primary"}`
       )));
-      if (referencedWorlds.size === 1) generated = { ...generated,
-        worldId: clean(referenced[0].message.worldId) || 'primary',
-        worldFrame: clean(referenced[0].message.worldFrame) || 'unknown' };
+      if (referencedWorlds.size === 1) generated = { ...generated, ...extractedMemoryWorld(generated, referenced[0].message) };
       identity = { ...identity, unresolvedActorScope: stableId('evidence', agentId,
         ...referenced.map(item => item.source.id).sort()) };
+      // A habit or other non-belief state belongs to its subject. The person
+      // reporting it is already recorded by the source speaker identity.
+      const nonBeliefState = generated.kind === 'belief_state' && MEMORY_STATE_FAMILIES.includes(generated.stateFamily)
+        && generated.stateFamily !== 'belief';
+      const actorRoles = nonBeliefState ? generated.actorRoles.filter(actor => actor.role !== 'belief_holder') : generated.actorRoles;
       generated = { ...generated, subjectKey: subjectKeyFor(generated, agentId, identity),
         subjectIdentityStatus: resolveExtractionActor({ role: generated.subjectRole, key: generated.subjectKey, name: generated.subjectName, status: generated.subjectIdentityStatus }, { ...identity, agentId }).status,
-        actorRoles: generated.actorRoles.map(actor => { const person = resolveExtractionActor({ role: actor.actorRole, key: actor.actorKey, name: actor.actorName, status: actor.identityStatus }, { ...identity, agentId });
+        actorRoles: actorRoles.map(actor => { const person = resolveExtractionActor({ role: actor.actorRole, key: actor.actorKey, name: actor.actorName, status: actor.identityStatus }, { ...identity, agentId });
           return { ...actor, actorKey: person.key, identityStatus: person.status }; }),
         ...(generated.stateTarget ? { stateTarget: { ...generated.stateTarget } } : {}) };
       for (const prefix of ['object', 'counterpart', 'trigger']) {
@@ -727,16 +805,25 @@ function writeLongTermEvidence({
           }, referenced);
           continue;
         }
-        const time = normalizeExtractionTime({
-          date: generated.eventDate, start: generated.eventStart, end: generated.eventEnd,
+        const statedTime = normalizeExtractionTime({
+          date: generated.eventDate, start: generated.eventStart, end: generated.eventEnd, range: generated.eventTimeRange,
+          sourceRef: generated.eventTimeSourceRef,
         }, timeZone);
-        generated = { ...generated, eventDate: time?.date || '', eventStart: time?.start || '', eventEnd: time?.end || '' };
+        const time = statedTime?.sourceRef && !generated.sourceRefs.includes(statedTime.sourceRef) ? null : statedTime;
+        generated = { ...generated, eventDate: time?.date || '', eventStart: time?.start || '', eventEnd: time?.end || '',
+          ...(generated.eventTimeRange ? { eventTimeRange: time?.range || null } : {}),
+          ...(generated.eventTimeSourceRef ? { eventTimeSourceRef: time?.sourceRef || '' } : {}) };
       }
       if (referencedWorlds.size > 1) {
         keepResult(candidateIndex, generated, {
           status: "review",
           reasons: ["mixed-world-evidence-needs-resolution"],
         }, referenced);
+        continue;
+      }
+      if (generated.entityMentions?.some(mention => mention.entityId && mention.evidence?.sourceRef
+        && !sourceByRef.has(mention.evidence.sourceRef))) {
+        keepResult(candidateIndex, generated, { status: 'reject', reasons: ['unknown-person-source-ref'] }, referenced);
         continue;
       }
       generated = bindEntities(generated, { reality: generated.reality,
@@ -771,6 +858,8 @@ function writeLongTermEvidence({
           continue;
         }
         const targetSpec = resolveExtractedCandidateStateTarget(generated, agentId, identity);
+        const judgment = generated.relationshipJudgment;
+        const samePerson = judgment?.samePerson;
         if (generated.stateFamily === "relationship"
           && targetSpec.counterpartRole === generated.subjectRole
           && targetSpec.counterpartKey === subjectKey) {
@@ -805,6 +894,10 @@ function writeLongTermEvidence({
             sourceLanguage: referencedSourceLanguage(referenced),
             generator: "suzu-memory-extraction-v1-state-target",
             actorIdentity: actorIdentityKeys(agentId, identity),
+            ...(judgment && { relationshipJudgment: { ...judgment,
+              temporalState: generated.temporalState, confidence: generated.confidence,
+              ...(samePerson && { samePerson: { ...samePerson, sourceId: sourceByRef.get(samePerson.sourceRef).source.id } }),
+            }, extractionReceipt }),
           },
           createdAt: recordedAt,
         });
@@ -821,6 +914,7 @@ function writeLongTermEvidence({
         kind: generated.kind,
         title: generated.title,
         content: generated.content,
+        personSpans: generated.personSpans,
         subjectRole: generated.subjectRole,
         subjectKey: subjectKeyFor(generated, agentId, identity),
         canonicalKey: generated.canonicalKey,
@@ -846,6 +940,7 @@ function writeLongTermEvidence({
         metadata: {
           entityIds: generated.entityIds,
           subjectName: generated.subjectName,
+          ...(generated.kind === 'reflection' && generated.stateTarget && { reflectionTarget: generated.stateTarget }),
           ...sourceTimeMetadata(generated, referenced),
           sourceRefs: generated.sourceRefs,
           inputEventTypes: [...new Set(referenced.map((item) => clean(item.message.sourceKind))
@@ -875,6 +970,9 @@ function writeLongTermEvidence({
         reasons: result.reasons,
         memoryId: result.memory?.id || "",
       }, referenced);
+    }
+    for (const [ref, ids] of sourceEntityMentions) {
+      repository.linkMemoryEntities({ memoryId: sourceByRef.get(ref).memoryId, entityIds: [...ids] });
     }
     return {
       messagesArchived,

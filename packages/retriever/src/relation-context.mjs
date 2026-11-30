@@ -1,4 +1,9 @@
-import { MEMORY_EXPLANATORY_RELATIONS } from '@suzu-memory/core';
+import { createPersonTextAccessor, MEMORY_EXPLANATORY_RELATIONS } from '@suzu-memory/core';
+
+export function minimumRelationStrength(options) {
+  const value = Number(options.minimumActivationContribution ?? 0.12);
+  return Number.isFinite(value) ? Math.max(0, value) : 0.12;
+}
 
 // Traversal and rendered explanations read the same applied edge version.
 export const APPLIED_RELATION_JOIN = `LEFT JOIN memory_relation_proposals AS proposal
@@ -28,14 +33,32 @@ export function readRelationContext({ database, agentId, nodes, eligibleMemoryId
     ${APPLIED_RELATION_JOIN}
     WHERE edge.agent_id = ? AND edge.to_memory_id = ? AND edge.relation IN (${types.map(() => '?').join(',')})
       AND proposal.review_state IN ('pending', 'accepted') AND edge.weight * edge.confidence >= ?
-    ORDER BY edge.weight * edge.confidence DESC, edge.id LIMIT ?`);
-  const limit = Math.max(1, Math.trunc(Number(options.maximumActivationWork) || 100));
-  const minimum = Math.max(0, Number(options.minimumChainPathScore) || 0);
-  return nodes.flatMap(node => query.all(agentId, node.id, ...types, minimum, limit)
-    .filter(edge => eligibleMemoryIds.has(edge.from_memory_id) && eligibleMemoryIds.has(edge.to_memory_id))
+    ORDER BY edge.weight * edge.confidence DESC, edge.id`);
+  const limit = Math.max(1, Math.min(2, Math.trunc(Number(options.maximumActivationWork) || 100)));
+  const minimum = minimumRelationStrength(options);
+  const visible = id => {
+    const args = [agentId, id, ...types, minimum];
+    const edges = [];
+    for (const edge of query.iterate?.(...args) ?? query.all(...args)) {
+      if (!eligibleMemoryIds.has(edge.from_memory_id)) continue;
+      edges.push(edge);
+      if (edges.length === limit) break;
+    }
+    return edges;
+  };
+  return nodes.filter(node => eligibleMemoryIds.has(node.id)).flatMap(node => visible(node.id)
     .map(edge => {
       const metadata = JSON.parse(edge.metadata_json);
+      const excerpt = (field, limit) => {
+        const text = String(metadata[field] || '');
+        const end = Array.from(text).slice(0, limit).join('').length;
+        return createPersonTextAccessor({ text, personSpans: metadata.personSpans?.[field] }).page(0, end);
+      };
+      const scope = excerpt('scope', 120);
+      const rationaleValue = excerpt('rationale', 240);
       return { edgeId: edge.id, relation: edge.relation, fromMemoryId: edge.from_memory_id, toMemoryId: edge.to_memory_id,
-        rationale: metadata.rationale, scope: metadata.scope || '', evidenceSourceIds: metadata.evidenceSourceIds };
+        rationale: rationaleValue.text,
+        scope: scope.text, personSpans: { rationale: rationaleValue.personSpans, scope: scope.personSpans },
+        evidenceSourceIds: metadata.evidenceSourceIds };
     }));
 }

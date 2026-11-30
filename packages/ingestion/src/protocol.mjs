@@ -1,4 +1,4 @@
-import { normalizeEventSource } from '@suzu-memory/core';
+import { normalizeEventSource, WORLD_FRAMES } from '@suzu-memory/core';
 export const COMPANION_EVENT_PROTOCOL_VERSION = 1;
 export const DEFAULT_MAXIMUM_INPUT_EVENT_CHARACTERS = 12_000;
 export const COMPANION_EVENT_TYPES = Object.freeze([
@@ -9,14 +9,7 @@ export const COMPANION_EVENT_TYPES = Object.freeze([
   "user.feedback",
   "relationship.milestone",
 ]);
-export const COMPANION_WORLD_FRAMES = Object.freeze([
-  "physical",
-  "relational",
-  "fictional",
-  "dream",
-  "hypothetical",
-  "unknown",
-]);
+export const COMPANION_WORLD_FRAMES = WORLD_FRAMES;
 
 const PRIMARY_ROLES = new Set(["user", "companion"]);
 const PARTICIPANT_ROLES = new Set(["user", "companion", "other"]);

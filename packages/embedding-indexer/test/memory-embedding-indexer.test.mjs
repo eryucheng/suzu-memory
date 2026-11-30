@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { MemoryRepository, openMemoryDatabase, withEventSourceExecution } from "@suzu-memory/core";
+import { MemoryRepository, memoryRetrievalContextSourceHash, openMemoryDatabase, withEventSourceExecution } from "@suzu-memory/core";
 import { withUsageRecorder } from '@suzu-memory/usage-ledger';
 
 import {
@@ -209,6 +209,22 @@ test("builds deterministic text from semantic fields without metadata noise", ()
   }));
 });
 
+test('English identity and goal anchors follow the document language and deduplicate terms', () => {
+  const identity = { state_family: 'identity', content: 'Avery turned thirty and is a manager.',
+    metadata: { stateTarget: { identityField: 'age' } } };
+  assert.match(buildMemoryEmbeddingDocument(identity), /Identity field：age/u);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument({ ...identity, title: 'AGE', content: 'Avery turned thirty.' }), /Identity field/u);
+  const occupation = { ...identity, content: 'Avery repaired theatre lights.',
+    metadata: { stateTarget: { identityField: 'occupation' } } };
+  assert.match(buildMemoryEmbeddingDocument(occupation), /Identity field：occupation/u);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument(occupation), /身份类别|职业/u);
+  const goal = { state_family: 'goal', content: 'Submit the application next week.',
+    metadata: { goalClaim: { deadlineDate: '2026-07-24' } } };
+  assert.match(buildMemoryEmbeddingDocument(goal), /Deadline：2026-07-24/u);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument(goal), /截止日期/u);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument({ ...goal, content: 'Submit by 2026-07-24.' }), /Deadline/u);
+});
+
 test("reuses vectors after structured state and relationship changes", async (t) => {
   const { database, repository } = fixture();
   t.after(() => database.close());
@@ -242,7 +258,7 @@ test("reuses vectors after structured state and relationship changes", async (t)
   assert.equal(repository.listEmbeddings("agent-test", provider.model)[0].content_hash, original.content_hash);
 });
 
-test("replaces a metadata-bearing legacy vector once during ordinary synchronization", async (t) => {
+test("ordinary synchronization retains legacy vectors and force rebuilds them", async (t) => {
   const { database, repository } = fixture();
   t.after(() => database.close());
   const provider = fakeProvider();
@@ -250,16 +266,23 @@ test("replaces a metadata-bearing legacy vector once during ordinary synchroniza
     "记忆类型：event", "标题：科技馆之行", "内容：用户周六去了科技馆。",
     "主体角色：user", "主体标识：user", "发生日期：2026-07-11", "现实属性：real",
   ].join("\n");
+  const legacyHash = createHash("sha256").update(legacyText).digest("hex");
   repository.upsertEmbedding({
     memoryId: "museum-event", model: provider.model, vector: new Float32Array([1, 0, 0]),
-    contentHash: createHash("sha256").update(legacyText).digest("hex"),
+    contentHash: legacyHash,
   });
   const options = { repository, agentId: "agent-test", embeddingProvider: provider, memoryIds: ["museum-event"] };
   const plan = await syncMemoryEmbeddings({ ...options, dryRun: true });
-  assert.equal(plan.pending, 1);
+  assert.equal(plan.pending, 0);
+  assert.equal(plan.reused, 1);
   assert.equal(provider.calls.length, 0);
   const result = await syncMemoryEmbeddings(options);
-  assert.equal(result.added, 1);
+  assert.equal(result.reused, 1);
+  assert.equal(result.added, 0);
+  assert.equal(provider.calls.length, 0);
+  assert.equal(repository.listEmbeddings("agent-test", provider.model)[0].content_hash, legacyHash);
+  const forced = await syncMemoryEmbeddings({ ...options, force: true });
+  assert.equal(forced.added, 1);
   assert.equal(provider.calls[0][0], "标题：科技馆之行\n内容：用户周六去了科技馆。");
   assert.equal(repository.listEmbeddings("agent-test", provider.model)[0].content_hash,
     memoryEmbeddingContentHash(repository.getMemory("museum-event")));
@@ -273,10 +296,13 @@ test('a late embedding response cannot overwrite the vector for edited content',
   t.after(() => database.close());
   let finishOld, started;
   const requestStarted = new Promise(resolve => { started = resolve; });
-  const old = Object.assign(async () => {
-    started();
-    return new Promise(resolve => { finishOld = () => resolve({ model: old.model, vector: [1, 0, 0] }); });
-  }, { model: 'race-test', dimensions: 3 });
+  const old = Object.assign(async () => assert.fail('Use the batch embedding entry point.'), {
+    model: 'race-test', dimensions: 3,
+    embedMany: async () => {
+      started();
+      return new Promise(resolve => { finishOld = () => resolve({ model: old.model, vectors: [[1, 0, 0]] }); });
+    },
+  });
   const first = syncMemoryEmbeddings({ repository, agentId: 'agent-test', embeddingProvider: old, memoryIds: ['museum-event'] });
   await requestStarted;
   repository.editMemoryManually({ agentId: 'agent-test', memoryId: 'museum-event',
@@ -291,6 +317,7 @@ test('a late embedding response cannot overwrite the vector for edited content',
   assert.deepEqual(actual.vector, expected.vector);
   assert.equal(late.failed, 1);
   assert.deepEqual(late.failures[0].memoryIds, ['museum-event']);
+  assert.equal(late.failures[0].errorCode, 'MEMORY_EMBEDDING_SOURCE_CHANGED');
 });
 
 test('deleting a memory while its embedding is pending does not restore a vector', async t => {
@@ -335,6 +362,9 @@ test("indexes structured memories and raw evidence, reuses hashes, and reindexes
     patch: { content: "用户周六去了科技馆并参观机器人展。" },
     reason: "test",
   });
+  assert.equal(repository.listEmbeddings("agent-test", provider.model, { memoryIds: ["museum-event"] }).length, 0);
+  assert.deepEqual(repository.listMaintenanceTasks("agent-test", { taskTypes: ["memory-embedding"], statuses: ["pending"] })
+    .flatMap(task => task.payload.memoryIds), ["museum-event"]);
   const third = await syncMemoryEmbeddings({
     repository,
     agentId: "agent-test",
@@ -345,6 +375,72 @@ test("indexes structured memories and raw evidence, reuses hashes, and reindexes
   assert.equal(provider.calls.length, 2);
   assert.match(provider.calls.at(-1)[0], /机器人展/u);
   database.close();
+});
+
+test('summary and retrieval context changes invalidate only the document they change', async t => {
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+  const agentId = 'agent-test';
+  const summary = repository.upsertMemory({ agentId, kind: 'topic', layer: 'semantic', title: '逛展',
+    content: '几次周末看展的经历。' });
+  const provider = fakeProvider();
+  const sync = () => syncMemoryEmbeddings({ repository, agentId, embeddingProvider: provider });
+  const rows = id => repository.listEmbeddings(agentId, provider.model, { memoryIds: [id] });
+  assert.equal((await sync()).added, 4);
+  const untouched = rows('relationship-state');
+  const previousSummary = rows(summary.id);
+  const writeSummary = () => repository.updateStructureSummary({
+    agentId, memoryId: summary.id, title: '参观机器人的经历', content: '在科技馆体验机器人的路线和安排。',
+  });
+  repository.transaction(() => {
+    writeSummary();
+    assert.deepEqual(rows(summary.id), []);
+    return 'undo';
+  }, { rollbackWhen: () => true });
+  assert.deepEqual(rows(summary.id), previousSummary);
+  assert.equal(repository.getMemory(summary.id).content, summary.content);
+  writeSummary();
+  assert.deepEqual(rows(summary.id), []);
+  assert.equal((await sync()).added, 1);
+  assert.equal(provider.calls.at(-1).length, 1);
+  assert.match(provider.calls.at(-1)[0], /体验机器人的路线/u);
+  const context = { agentId, memoryId: 'museum-event', policyVersion: 'new-context',
+    sourceHash: memoryRetrievalContextSourceHash(repository.getMemory('museum-event')),
+    contextText: '科技馆之行是楼上机器人实验区的参观记录。', queryTerms: ['机器人实验区'], promptVersion: 'test' };
+  repository.upsertMemoryRetrievalContext(context);
+  assert.deepEqual(rows('museum-event'), []);
+  assert.equal((await sync()).added, 1);
+  assert.equal(provider.calls.at(-1).length, 1);
+  assert.match(provider.calls.at(-1)[0], /机器人实验区/u);
+  const stored = rows('museum-event');
+  repository.upsertMemoryRetrievalContext({ ...context, policyVersion: 'same-text-new-policy' });
+  assert.deepEqual(rows('museum-event'), stored);
+  assert.deepEqual(rows('relationship-state'), untouched);
+});
+
+test('new state vectors carry exact dates and identity field labels, and metadata writes reindex changed facts', async t => {
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+  const agentId = 'agent-test';
+  const goal = repository.upsertMemory({ agentId, kind: 'plan', layer: 'prospective', stateFamily: 'goal',
+    content: '下周前把申请材料寄出。', metadata: { reportedStateDraft: { goalClaim: { deadlineDate: '2026-07-24' } } } });
+  const identity = repository.upsertMemory({ agentId, kind: 'fact', layer: 'semantic', stateFamily: 'identity',
+    content: '以前在剧院当灯光师。', metadata: { stateTarget: { identityField: 'occupation' } } });
+  const provider = fakeProvider();
+  const sync = () => syncMemoryEmbeddings({ repository, agentId, embeddingProvider: provider, memoryIds: [goal.id, identity.id] });
+  assert.equal((await sync()).added, 2);
+  const text = provider.calls[0].join('\n');
+  assert.match(text, /截止日期：2026-07-24/u);
+  assert.match(text, /身份类别：职业/u);
+  assert.doesNotMatch(text, /多大|工作/u);
+  repository.updateMemoryMetadata({ agentId, memoryId: goal.id,
+    metadata: { reportedStateDraft: { goalClaim: { deadlineDate: '2026-07-28' } } } });
+  assert.equal(repository.listEmbeddings(agentId, provider.model, { memoryIds: [goal.id] }).length, 0);
+  assert.equal((await sync()).added, 1);
+  assert.equal(provider.calls.at(-1).length, 1);
+  assert.match(provider.calls.at(-1)[0], /截止日期：2026-07-28/u);
+  assert.doesNotMatch(provider.calls.at(-1)[0], /2026-07-24/u);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument({ ...goal, content: '须在 2026-07-24 前寄出。' }), /截止日期/u);
 });
 
 
@@ -453,6 +549,18 @@ test("keeps old vectors on a failed dimension rebuild and retries them during la
 
 test("adds the adjacent exchange to an utterance embedding without changing the stored utterance", async () => {
   const { database, repository } = fixture();
+  const provider = fakeProvider();
+  const index = () => syncMemoryEmbeddings({ repository, agentId: "agent-test", embeddingProvider: provider,
+    memoryIds: ["raw-utterance"] });
+  const origin = repository.getMemory('raw-utterance');
+  const legacy = buildMemoryEmbeddingDocument(origin, { retrievalContext: { contextText: `User：${origin.content}` } });
+  const legacyHash = createHash('sha256').update(legacy).digest('hex');
+  repository.upsertEmbedding({ memoryId: origin.id, model: provider.model, vector: [1, 0, 0],
+    contentHash: legacyHash, sourceMemoryIds: [origin.id] });
+  const reuse = await index();
+  assert.equal(reuse.reused, 1);
+  assert.equal(reuse.added, 0);
+  assert.equal(provider.calls.length, 0);
   repository.upsertMemory({
     id: "raw-utterance-reply",
     agentId: "agent-test",
@@ -473,18 +581,20 @@ test("adds the adjacent exchange to an utterance embedding without changing the 
     weight: 1,
     confidence: 1,
   });
-  const provider = fakeProvider();
-  const result = await syncMemoryEmbeddings({
-    repository,
-    agentId: "agent-test",
-    embeddingProvider: provider,
-    memoryIds: ["raw-utterance"],
-  });
+  const vectors = () => repository.listEmbeddings("agent-test", provider.model, { memoryIds: ["raw-utterance"] });
+  assert.deepEqual(vectors(), []);
+  const result = await index();
   assert.equal(result.added, 1);
   assert.equal(provider.calls.length, 1);
-  assert.match(provider.calls[0][0], /独立情景证据索引/u);
-  assert.match(provider.calls[0][0], /Agent 回应了这段独立情景证据/u);
+  assert.equal(provider.calls.at(-1)[0].split(origin.content).length - 1, 1);
+  assert.match(provider.calls.at(-1)[0], /Agent 回应了这段独立情景证据/u);
+  assert.deepEqual(new Set(JSON.parse(vectors()[0].source_memory_ids_json)), new Set([origin.id, 'raw-utterance-reply']));
   assert.equal(repository.getMemory("raw-utterance").content, "这是需要进入独立情景证据索引的原话。");
+  repository.editMemoryManually({ agentId: "agent-test", memoryId: "raw-utterance-reply",
+    patch: { content: "Agent 补充了讨论的日期。" } });
+  assert.deepEqual(vectors(), []);
+  assert.equal((await index()).added, 1);
+  assert.match(provider.calls.at(-1)[0], /补充了讨论的日期/u);
   database.close();
 });
 
@@ -646,6 +756,25 @@ test('cancelling embedding maintenance interrupts retry backoff and preserves it
   assert.equal(retry.added, 3);
   database.close();
 });
+
+for (const [phase, assertion] of [['preparing', 1], ['storing', 2]]) {
+  test(`embedding maintenance propagates host cancellation while ${phase}`, async () => {
+    const { repository } = fixture();
+    const provider = fakeProvider();
+    const controller = new AbortController();
+    const reason = new Error('Host cancelled the embedding job.');
+    let checks = 0;
+    await assert.rejects(withEventSourceExecution(repository, () => syncMemoryEmbeddings({
+      repository, agentId: 'agent-test', memoryIds: ['museum-event'], embeddingProvider: provider,
+      assertMemoryCurrent() {
+        if (++checks === assertion) controller.abort(reason);
+        controller.signal.throwIfAborted();
+      },
+    }), { signal: controller.signal }), error => error === reason);
+    assert.equal(provider.calls.length, assertion - 1);
+    assert.equal(repository.listEmbeddings('agent-test', provider.model).length, 0);
+  });
+}
 
 test("stores critic-approved retrieval context separately and sends it to FTS and embeddings", async () => {
   const { root, database, repository } = fixture();

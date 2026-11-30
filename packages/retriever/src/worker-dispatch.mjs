@@ -68,7 +68,12 @@ async function acquire(databasePath, signal, idleTimeoutMs) {
     } else if (message.type === 'result') {
       pool.jobs.delete(message.id); job.cleanup();
       if (message.error) job.reject(Object.assign(new Error(message.error.message), message.error));
-      else job.resolve(message.value);
+      else {
+        message.documents?.forEach((document, index) => {
+          if (document) Object.defineProperty(message.value.records[index], 'document', { value: document });
+        });
+        job.resolve(message.value);
+      }
       idle(pool);
     }
   });

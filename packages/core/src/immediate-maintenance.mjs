@@ -2,15 +2,13 @@ import { updateAssociationGraph } from './association-graph.mjs';
 import { assertEventSourceExecutionCurrent } from './event-source-execution.mjs';
 import { MAINTENANCE_TASK_TYPES, enqueueMemoryMaintenanceTasks, memoryMaintenanceTaskPayload as taskPayload } from './maintenance-tasks.mjs';
 import { DIRECT_INGESTION_MEMORY_KINDS } from './ontology.mjs';
-import { syncMemoryRelationshipMemberships } from './relationship-structure.mjs';
 
 const clean = value => String(value ?? '').trim();
 const uniqueStrings = values => [...new Set((Array.isArray(values) ? values : []).map(clean).filter(Boolean))];
 
 /**
- * Runs only deterministic work for newly stored memories. It never scans old
- * data and never invokes an external model. Expensive follow-up work is merely
- * recorded in the persistent maintenance queue.
+ * Runs deterministic bookkeeping for newly stored memories and records the
+ * pending relation and model work in the persistent maintenance queue.
  */
 export function runImmediateMemoryMaintenance({
   repository,
@@ -18,7 +16,7 @@ export function runImmediateMemoryMaintenance({
   batchId = "",
   memoryIds = [],
   embeddingMemoryIds = memoryIds,
-  followUpTaskTypes = [MAINTENANCE_TASK_TYPES.memoryEmbedding, MAINTENANCE_TASK_TYPES.structureProposal, MAINTENANCE_TASK_TYPES.eventContinuity],
+  followUpTaskTypes = [MAINTENANCE_TASK_TYPES.memoryEmbedding, MAINTENANCE_TASK_TYPES.structureProposal],
   planConsolidation = true,
   requiredFollowUpEnqueue = false,
 } = {}) {
@@ -37,7 +35,6 @@ export function runImmediateMemoryMaintenance({
     return {
       status: "skipped",
       reason: "no-new-memories",
-      relationshipMemberships: { status: "skipped", linked: 0 },
       associations: { status: "skipped", memories: 0 },
       consolidationPlan: null,
       queued: [],
@@ -52,27 +49,15 @@ export function runImmediateMemoryMaintenance({
   const formalMemoryIds = normalizedMemoryIds.filter((memoryId) => (
     !provisionalMemoryIdSet.has(memoryId)
   ));
-  let relationshipMemberships = { status: "skipped", linked: 0 };
   let associations = { status: "skipped", memories: 0 };
   let consolidationPlan = null;
   const queued = [];
-  try {
-    relationshipMemberships = formalMemoryIds.length
-      ? syncMemoryRelationshipMemberships({
-        repository,
-        agentId: normalizedAgentId,
-        memoryIds: formalMemoryIds,
-      })
-      : relationshipMemberships;
-  } catch (error) {
-    assertEventSourceExecutionCurrent();
-    warnings.push(`Relationship membership sync failed: ${error.message}`);
-  }
   try {
     associations = formalMemoryIds.length ? updateAssociationGraph({
       repository,
       agentId: normalizedAgentId,
       memoryIds: formalMemoryIds,
+      ...(planConsolidation && { candidateMemoryIds: [] }),
     }) : associations;
   } catch (error) {
     assertEventSourceExecutionCurrent();
@@ -101,17 +86,9 @@ export function runImmediateMemoryMaintenance({
         }));
       }
     }
-    const eventIds = formalMemoryIds.filter(id => {
-      const memory = repository.getMemory(id);
-      return memory?.kind === 'event' && memory.status === 'active' && !memory.metadata?.eventContinuity;
-    });
-    if (eventIds.length && normalizedFollowUpTaskTypes.includes(MAINTENANCE_TASK_TYPES.eventContinuity)) queued.push(...enqueueMemoryMaintenanceTasks({ repository, agentId: normalizedAgentId,
-      payload: taskPayload({ repository, agentId: normalizedAgentId, batchId, memoryIds: eventIds }),
-      taskTypes: [MAINTENANCE_TASK_TYPES.eventContinuity] }));
-    const semanticTaskTypes = normalizedFollowUpTaskTypes.filter((taskType) => (
-      taskType !== MAINTENANCE_TASK_TYPES.memoryEmbedding && taskType !== MAINTENANCE_TASK_TYPES.eventContinuity
-    ));
-    if (formalMemoryIds.length && semanticTaskTypes.length) {
+    const semanticTaskTypes = normalizedFollowUpTaskTypes.filter(taskType => taskType !== MAINTENANCE_TASK_TYPES.memoryEmbedding);
+    const activeMemoryIds = formalMemoryIds.filter(id => repository.getMemory(id)?.status === 'active');
+    if (activeMemoryIds.length && semanticTaskTypes.length) {
       queued.push(...enqueueMemoryMaintenanceTasks({
         repository,
         agentId: normalizedAgentId,
@@ -119,7 +96,7 @@ export function runImmediateMemoryMaintenance({
           repository,
           agentId: normalizedAgentId,
           batchId,
-          memoryIds: formalMemoryIds,
+          memoryIds: activeMemoryIds,
         }),
         taskTypes: semanticTaskTypes,
       }));
@@ -131,7 +108,6 @@ export function runImmediateMemoryMaintenance({
   }
   return {
     status: warnings.length ? "completed-with-warnings" : "completed",
-    relationshipMemberships,
     associations,
     consolidationPlan,
     queued: queued.map((task) => ({

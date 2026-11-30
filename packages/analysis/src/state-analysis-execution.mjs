@@ -1,8 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { assertEventSourceExecutionCurrent, readMemoryInput, withRepositoryWriteGuard } from '@suzu-memory/core';
+import { STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 
 export const isStateAnalysisExecutionObsolete = error =>
   ['STATE_ANALYSIS_LEASE_LOST', 'STATE_ANALYSIS_INPUT_CHANGED'].includes(error?.code);
+
+const readStateAnalysisInput = (repository, agentId, memoryIds) => readMemoryInput(repository, agentId, memoryIds, {
+  fields: ['canonical_key', 'state_scope_key', 'valid_from', 'valid_to', 'evidence_mode'],
+  includeSpeakerIdentity: true,
+});
 
 function guardedProvider(provider, assertCurrent) {
   if (typeof provider !== 'function') return provider;
@@ -32,9 +38,7 @@ async function runClaimed(options, workerId, callback) {
   const request = repository.getStateAnalysisRequest(agentId, requestId);
   const lease = { agentId, requestId, workerId };
   try {
-    const read = memoryIds => readMemoryInput(repository, agentId, memoryIds, {
-      fields: ['canonical_key', 'state_scope_key', 'valid_from', 'valid_to', 'evidence_mode'],
-    });
+    const read = memoryIds => readStateAnalysisInput(repository, agentId, memoryIds);
     const input = read(request.memoryIds);
     let comparison = null;
     const assertCurrent = () => {
@@ -51,17 +55,15 @@ async function runClaimed(options, workerId, callback) {
           assertCurrent();
           const ids = [...new Set([...(comparison?.memories || []).map(item => item.id), ...memoryIds.filter(Boolean)])];
           if (!comparison || ids.length !== comparison.memories.length) comparison = read(ids);
+          return [input.hash, comparison.hash];
         },
         finishAnalysis: () => { assertCurrent(); comparison = null; },
+        refreshComparisons: () => { comparison = null; assertCurrent(); },
         firstStage: (call, snapshot) => {
           assertCurrent();
-          // Matching establishes this key itself. The captured extraction key
-          // identifies the same work before and after that binding is saved.
-          const material = call.schemaName === 'memory-state-match-analysis-v1'
-            ? { ...snapshot, target: { ...snapshot.target,
-              canonicalKey: request.metadata.originalCanonicalKey || request.canonical_key } } : snapshot;
+          const memoryIds = [...new Set([...request.memoryIds, ...(comparison?.memories || []).map(item => item.id)])];
           const contractHash = createHash('sha256').update(JSON.stringify([
-            request.input_hash, material, call.schemaName, call.schema, call.systemPrompt,
+            request.input_hash, snapshot, snapshot[STATE_ANALYSIS_TIME_ZONE], call.schemaName, call.schema, call.systemPrompt, call.input,
             call.sourceMaterial?.sourceScope, input.hash, comparison?.hash,
           ])).digest('hex');
           const previous = repository.getStateAnalysisRequest(agentId, requestId).metadata.firstStage;
@@ -73,7 +75,7 @@ async function runClaimed(options, workerId, callback) {
               assertCurrent();
               repository.saveStateAnalysisFirstStage({ ...lease, checkpoint: {
                 version: 1, contractHash,
-                memoryIds: [...new Set([...request.memoryIds, ...(comparison?.memories || []).map(item => item.id)])],
+                memoryIds,
                 sourceIds: request.sourceIds,
                 generation: { output: generation.output, model: generation.model, requestId: generation.requestId,
                   durationMs: generation.durationMs, metadata: generation.metadata, usage: null, costAmount: 0 },
@@ -93,7 +95,7 @@ async function runClaimed(options, workerId, callback) {
 
 // All members settle before releasing any ownership. Each continuation has its
 // own write guard; an obsolete member cannot invalidate an unrelated sibling.
-export async function withStateAnalysisExecutions(options, requestIds, callback) {
+export async function withStateAnalysisExecutions(options, requestIds, callback, { prepare, onSettled } = {}) {
   const { repository, agentId, leaseSeconds = 900 } = options;
   if (!repository) throw new Error('State analysis request processing requires a repository.');
   const workerId = randomUUID();
@@ -103,7 +105,18 @@ export async function withStateAnalysisExecutions(options, requestIds, callback)
     request: repository.getStateAnalysisRequest(agentId, requestId), proposal: null,
   } }));
   try {
-    return await Promise.allSettled(requestIds.map(requestId => runClaimed({ ...options, requestId }, workerId, callback)));
+    const inputs = new Map();
+    const assertLeaseAndEvidence = request => {
+      assertEventSourceExecutionCurrent();
+      repository.assertStateAnalysisRequestLease({ agentId, requestId: request.id, workerId });
+      const hash = readStateAnalysisInput(repository, agentId, request.memoryIds).hash;
+      if (!inputs.has(request.id)) inputs.set(request.id, hash);
+      else if (inputs.get(request.id) !== hash) throw Object.assign(
+        new Error('State analysis evidence changed during draft indexing.'), { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
+    };
+    const prepared = await prepare?.(claimed, assertLeaseAndEvidence);
+    return await Promise.allSettled(requestIds.map(requestId => runClaimed({ ...options, ...prepared, requestId }, workerId, callback)
+      .finally(() => onSettled?.(requestId))));
   } finally {
     // Source cancellation leaves recovery to its fence; a replacement worker's
     // lease must survive late cleanup by this worker.

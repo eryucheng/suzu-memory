@@ -59,15 +59,32 @@ export const WORLD_FRAMES = values([
   "hypothetical",
   "unknown",
 ]);
+export const REAL_WORLD_COMPATIBLE_FRAMES = values(['physical', 'relational', 'unknown']);
+const NARRATIVE_FRAMES = new Map([
+  ['fictional', 'fictional'], ['roleplay', 'fictional'], ['hypothetical', 'hypothetical'], ['dream', 'dream'],
+]);
 
 export function memoryWorldScope(memory) {
   if (!memory) return {};
+  const worldFrame = memory.world_frame ?? memory.worldFrame ?? 'unknown';
   return {
-    reality: memory.reality || memory.metadata?.reality || (['fictional', 'hypothetical', 'dream'].includes(memory.world_frame ?? memory.worldFrame)
-      ? memory.world_frame ?? memory.worldFrame : 'real'),
+    reality: memory.reality || memory.metadata?.reality || (worldFrame === 'dream' ? 'fictional'
+      : ['fictional', 'hypothetical'].includes(worldFrame) ? worldFrame : 'real'),
     worldId: memory.world_id ?? memory.worldId ?? 'primary',
-    worldFrame: memory.world_frame ?? memory.worldFrame ?? 'unknown',
+    worldFrame,
   };
+}
+
+export function extractedMemoryWorld(candidate, source) {
+  const world = memoryWorldScope(source ?? {});
+  const reality = candidate?.reality || world.reality;
+  const fallback = NARRATIVE_FRAMES.get(reality);
+  const explicitFrame = candidate?.world_frame ?? candidate?.worldFrame;
+  const sourceFrame = world.worldFrame || 'unknown';
+  const worldFrame = fallback && REAL_WORLD_COMPATIBLE_FRAMES.includes(sourceFrame)
+    ? (WORLD_FRAMES.includes(explicitFrame) && !REAL_WORLD_COMPATIBLE_FRAMES.includes(explicitFrame) ? explicitFrame : fallback)
+    : sourceFrame;
+  return { reality: reality === 'dream' ? 'fictional' : reality, worldId: world.worldId || 'primary', worldFrame };
 }
 
 // No arbitrary first-world choice: a mixed set needs a fixed caller scope.
@@ -81,8 +98,8 @@ export function commonMemoryWorld(memories, anchor = null) {
 export function memoryWorldsCompatible(left, right, { allowRealSpaces = false } = {}) {
   const leftWorld = memoryWorldScope(left), rightWorld = memoryWorldScope(right);
   if (leftWorld.reality !== rightWorld.reality) return false;
-  const ordinary = new Set(['physical', 'relational', 'unknown']);
-  return (allowRealSpaces && leftWorld.reality === 'real' && ordinary.has(leftWorld.worldFrame) && ordinary.has(rightWorld.worldFrame))
+  return (allowRealSpaces && leftWorld.reality === 'real' && REAL_WORLD_COMPATIBLE_FRAMES.includes(leftWorld.worldFrame)
+    && REAL_WORLD_COMPATIBLE_FRAMES.includes(rightWorld.worldFrame))
     || (leftWorld.worldId === rightWorld.worldId && leftWorld.worldFrame === rightWorld.worldFrame);
 }
 
@@ -170,6 +187,7 @@ export const MEMORY_STATE_PHASES = values([
   "not_applicable",
   "unspecified",
   "active",
+  "in_progress",
   "paused",
   "interrupted",
   "completed",
@@ -195,6 +213,7 @@ export const REPORTED_STATE_PROPOSAL_ACTIONS = values([
   "stop",
   "revoke",
   "correct_attribution",
+  "dispute",
 ]);
 
 export const REPORTED_STATE_ACTIONS_BY_FAMILY = Object.freeze({
@@ -213,7 +232,8 @@ export const REPORTED_STATE_ACTIONS_BY_FAMILY = Object.freeze({
 });
 
 export function isReportedStateActionAllowedForFamily(action, stateFamily) {
-  return REPORTED_STATE_ACTIONS_BY_FAMILY[stateFamily]?.includes(action) || false;
+  const actions = REPORTED_STATE_ACTIONS_BY_FAMILY[stateFamily];
+  return Boolean(actions && (action === 'dispute' || actions.includes(action)));
 }
 
 export const MEMORY_STATE_FAMILY_ALLOWED_KINDS = Object.freeze({
@@ -324,8 +344,8 @@ export const MEMORY_KIND_DEFINITIONS = Object.freeze({
   reflection: Object.freeze({
     layer: "reflective",
     stateful: false,
-    subjectRoles: Object.freeze(["agent", "shared"]),
-    description: "记忆拥有者对经历表达的反思，或多位参与者共同表达的反思。",
+    subjectRoles: Object.freeze(["user", "agent", "shared", "other"]),
+    description: "人物对经历表达的反思，或多位参与者共同表达的反思。",
   }),
 });
 

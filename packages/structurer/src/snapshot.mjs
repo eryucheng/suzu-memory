@@ -5,6 +5,8 @@ import {
   executionEventSourceView,
   eventSourceMaterial,
   modelCalendarFields,
+  readStructureSummaryMaterial,
+  unavailableStructureSummaryIds,
 } from "@suzu-memory/core";
 
 function clean(value) {
@@ -67,7 +69,7 @@ function memoryView(repository, memory, maximumContentChars) {
   };
 }
 
-function containerView(repository, memory, maximumContentChars, maximumMemberIds, sourceView, materialIds, continuityMemories) {
+function containerView(repository, memory, maximumContentChars, maximumMemberIds, sourceView, materialIds) {
   const allMembers = memory.kind === "episode"
     ? repository.listEpisodeMembers({
       agentId: memory.agent_id,
@@ -83,10 +85,7 @@ function containerView(repository, memory, maximumContentChars, maximumMemberIds
   if (members.length > maximumMemberIds) {
     throw memoryBudgetError(`Container ${memory.id} exceeds the complete ${maximumMemberIds}-member budget.`);
   }
-  for (const member of members) {
-    materialIds.add(member.id);
-    continuityMemories.set(member.id, member);
-  }
+  for (const member of members) materialIds.add(member.id);
   return {
     ...memoryView(repository, memory, maximumContentChars),
     memberIds: members.map((member) => member.id),
@@ -96,7 +95,7 @@ function containerView(repository, memory, maximumContentChars, maximumMemberIds
 }
 
 function eventContinuityView(repository, agentId, memories, sourceView) {
-  const ids = [...memories.values()].filter(memory => memory.kind === "event"
+  const ids = memories.filter(memory => memory.kind === "event"
     && memory.layer !== "provisional" && ["active", "superseded"].includes(memory.status))
     .map(memory => memory.id).sort();
   if (ids.length < 2) return null;
@@ -152,6 +151,8 @@ export function buildStructureSnapshot({
   batchId = "",
   memoryIds = [],
   nearbyContainerIds = [],
+  discoverContainers = true,
+  excludedGraphMemoryIds = new Set(),
   maxMemories = Infinity,
   maxContainers = 12,
   maxMemberIdsPerContainer = Infinity,
@@ -163,10 +164,13 @@ export function buildStructureSnapshot({
   const normalizedAgentId = clean(agentId);
   if (!normalizedAgentId) throw new Error("Structure snapshot requires agentId.");
   const sourceView = executionEventSourceView(repository, normalizedAgentId);
+  const allowedGraphMemoryIds = excludedGraphMemoryIds.size
+    ? { has: id => !excludedGraphMemoryIds.has(id) && (!sourceView || sourceView.memoryIds.has(id)) }
+    : sourceView?.memoryIds;
   const requestedIds = uniqueStrings(memoryIds).filter(id => !sourceView || sourceView.memoryIds.has(id));
   const materialIds = new Set(requestedIds);
   const memoryLimit = completeLimit(maxMemories);
-  const containerLimit = Math.min(50, Math.max(0, Math.trunc(Number(maxContainers) || 12)));
+  const containerLimit = maxContainers === Infinity ? Infinity : Math.min(50, Math.max(0, Math.trunc(Number(maxContainers) || 12)));
   const memberLimit = completeLimit(maxMemberIdsPerContainer);
   const perMemoryLimit = completeLimit(maxContentChars);
   const characterLimit = maxSnapshotChars === Infinity ? Infinity
@@ -185,42 +189,49 @@ export function buildStructureSnapshot({
     current.push(memory);
   }
 
-  const candidateIds = [];
+  const candidateIds = new Set();
+  let unavailableSummaries;
   const addCandidate = (id) => {
     const normalized = clean(id);
+    if (!normalized || candidateIds.has(normalized)) return;
     if (sourceView && !sourceView.memoryIds.has(normalized)) return;
-    if (normalized && !candidateIds.includes(normalized)) candidateIds.push(normalized);
+    unavailableSummaries ??= unavailableStructureSummaryIds(repository, normalizedAgentId);
+    if (unavailableSummaries.has(normalized)
+      && readStructureSummaryMaterial(repository, repository.getMemory(normalized))?.topicScope) return;
+    candidateIds.add(normalized);
   };
   for (const id of uniqueStrings(nearbyContainerIds)) {
     const memory = checkedMemory(repository, normalizedAgentId, id, "Nearby container");
     if (memory.status === "active" && BIG_NEURON_KINDS.includes(memory.kind)) addCandidate(id);
   }
-  if (current.length && containerLimit) {
+  if (discoverContainers && current.length && containerLimit) {
     const graph = repository.expand(normalizedAgentId, current.map((memory) => memory.id), {
       maxDepth: 1,
       maxNodes: current.length + containerLimit,
       relations: ["part_of_episode", "supports_topic"],
-      allowedMemoryIds: sourceView?.memoryIds,
+      allowedMemoryIds: allowedGraphMemoryIds,
     });
     for (const memory of graph.nodes) {
       if (memory.status === "active" && BIG_NEURON_KINDS.includes(memory.kind)) addCandidate(memory.id);
     }
+    const visitedEntities = new Set();
     for (const memory of current) {
+      if (candidateIds.size >= containerLimit) break;
       for (const entity of repository.listMemoryEntities(memory.id)) {
+        if (candidateIds.size >= containerLimit) break;
+        if (visitedEntities.has(entity.id)) continue;
+        visitedEntities.add(entity.id);
         for (const related of repository.listEntityMemories({
           agentId: normalizedAgentId,
           entityId: entity.id,
+          kinds: BIG_NEURON_KINDS,
         })) {
-          if (related.status === "active" && BIG_NEURON_KINDS.includes(related.kind)) {
-            addCandidate(related.id);
-          }
-          if (candidateIds.length >= containerLimit) break;
+          addCandidate(related.id);
+          if (candidateIds.size >= containerLimit) break;
         }
-        if (candidateIds.length >= containerLimit) break;
       }
-      if (candidateIds.length >= containerLimit) break;
     }
-    if (candidateIds.length < containerLimit) {
+    if (candidateIds.size < containerLimit) {
       const relatedGraph = repository.expand(
         normalizedAgentId,
         current.map((memory) => memory.id),
@@ -228,7 +239,7 @@ export function buildStructureSnapshot({
           maxDepth: 1,
           maxNodes: current.length + (containerLimit * 3),
           relations: ["associated_with", "same_thread", "shares_entity"],
-          allowedMemoryIds: sourceView?.memoryIds,
+          allowedMemoryIds: allowedGraphMemoryIds,
         },
       );
       const relatedIds = relatedGraph.nodes
@@ -243,13 +254,13 @@ export function buildStructureSnapshot({
           maxDepth: 1,
           maxNodes: relatedIds.length + containerLimit,
           relations: ["part_of_episode", "supports_topic"],
-          allowedMemoryIds: sourceView?.memoryIds,
+          allowedMemoryIds: allowedGraphMemoryIds,
         });
         for (const memory of containers.nodes) {
           if (memory.status === "active" && BIG_NEURON_KINDS.includes(memory.kind)) {
             addCandidate(memory.id);
           }
-          if (candidateIds.length >= containerLimit) break;
+          if (candidateIds.size >= containerLimit) break;
         }
       }
     }
@@ -268,25 +279,17 @@ export function buildStructureSnapshot({
     retrospectiveContext = { triggerMemoryIds, historicalMemoryIds,
       ...(retrospective.includeTriggerPairs ? { includeTriggerPairs: true } : {}) };
   }
-  const continuityMemories = new Map(current.map(memory => [memory.id, memory]));
-  const candidateContainers = candidateIds.slice(0, containerLimit).map((id) => (
-    containerView(repository, repository.getMemory(id), perMemoryLimit, memberLimit, sourceView, materialIds, continuityMemories)
+  const candidateContainers = [...candidateIds].slice(0, containerLimit).map((id) => (
+    containerView(repository, repository.getMemory(id), perMemoryLimit, memberLimit, sourceView, materialIds)
   ));
-  const eventContinuity = eventContinuityView(repository, normalizedAgentId, continuityMemories, sourceView);
+  const eventContinuity = eventContinuityView(repository, normalizedAgentId, current, sourceView);
   const snapshot = {
     schemaVersion: 1,
     batchId: clean(batchId),
-    currentMemories: current.map((memory) => memoryView(repository, memory, perMemoryLimit)),
+    currentMemories: current.map(memory => memoryView(repository, memory, perMemoryLimit)),
     candidateContainers,
     ...(eventContinuity ? { eventContinuity } : {}),
     retrospectiveContext,
-    inputPolicy: {
-      includesRawUtterances: false,
-      includesSourceRecords: false,
-      includesFilesystemPaths: false,
-      currentBatchOnly: true,
-      candidateContainersAreBounded: true,
-    },
     omitted: {
       requestedMemories: requestedIds.length,
       currentMemoriesExcluded: excluded,

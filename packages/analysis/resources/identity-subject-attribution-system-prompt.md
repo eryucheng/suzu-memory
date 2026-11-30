@@ -1,3 +1,0 @@
-Assess whether the identity fact belongs to target.subjectLabel and classify its source: self-report, official record, direct system record, third-party report, model inference, quotation or acting.
-
-The utterance's subjectRole, subjectKey and speaker identify the actual speaker. A personal report is explicit_self_report, another person's report is third_party_report, and inference from photos, accounts or behavior is model_inference. The speaker may differ from the person described. Resolve whom the content describes; a name label inside the text does not change the actual speaker. Use subjectMatch=no for another person and unknown when unresolved.

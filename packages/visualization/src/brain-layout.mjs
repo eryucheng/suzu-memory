@@ -5,6 +5,8 @@ import path from "node:path";
 import {
   BIG_NEURON_KINDS,
   isStatefulMemoryKind,
+  STRUCTURE_ASSOCIATION_PROVENANCE,
+  MEMORY_DISPUTE_PROVENANCE,
 } from "@suzu-memory/core";
 
 // 普通节点改为全脑选座；升级布局版本以避免沿用围绕结构父节点聚团的旧缓存位置。
@@ -398,6 +400,7 @@ export function loadStructuredMemoryGraph(repository, agentId) {
       AND target.status = 'active'
       AND source.kind <> 'utterance'
       AND target.kind <> 'utterance'
+      AND (edge.provenance NOT IN ('${STRUCTURE_ASSOCIATION_PROVENANCE}', '${MEMORY_DISPUTE_PROVENANCE}') OR edge.weight > 0)
     ORDER BY edge.weight DESC, edge.id
   `).all(normalizedAgentId).map((row) => ({
     id: row.id,

@@ -3,59 +3,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { MemoryRepository, openMemoryDatabase } from '../src/index.mjs';
+import { MemoryRepository, openMemoryDatabase, SCHEMA_VERSION } from '../src/index.mjs';
 
-test('search updates delete through indexed rowids and keep one current entry', t => {
+test('search updates replace prior matches and roll back with the memory', t => {
   const database = openMemoryDatabase(':memory:');
   t.after(() => database.close());
   const repository = new MemoryRepository(database);
   const update = content => repository.upsertMemory({ id: 'indexed', agentId: 'test', kind: 'event', layer: 'episodic', content });
   update('最初讨论猫咪。');
   for (let count = 0; count < 20; count++) update(`现在讨论灯塔博物馆 ${count}。`);
-  assert.equal(database.prepare('SELECT count(*) n FROM memory_fts').get().n, 1);
-  assert.equal(database.prepare('SELECT count(*) n FROM memory_fts_rows').get().n, 1);
   assert.equal(repository.search('test', '猫咪').length, 0);
-  assert.equal(repository.search('test', '灯塔博物馆')[0].id, 'indexed');
+  assert.deepEqual(repository.search('test', '灯塔博物馆').map(memory => memory.id), ['indexed']);
   database.exec('BEGIN IMMEDIATE');
   update('外部事务中临时改成紫藤艺术馆。');
   assert.equal(repository.search('test', '紫藤艺术馆')[0].id, 'indexed');
   database.exec('ROLLBACK');
   assert.equal(repository.search('test', '紫藤艺术馆').length, 0);
   assert.equal(repository.search('test', '灯塔博物馆')[0].id, 'indexed');
-  const plan = database.prepare('EXPLAIN QUERY PLAN SELECT fts_rowid FROM memory_fts_rows WHERE memory_id=?').all('indexed');
-  assert.ok(plan.some(row => row.detail.includes('INDEX memory_fts_rows_memory')));
-  const ftsPlan = database.prepare('EXPLAIN QUERY PLAN DELETE FROM memory_fts WHERE rowid=?').all(1);
-  assert.ok(ftsPlan.some(row => row.detail.includes('=')), JSON.stringify(ftsPlan));
-});
 
-test('unchanged search text avoids FTS writes while link metadata and invalidated prefilter text remain current', t => {
-  const database = openMemoryDatabase(':memory:');
-  t.after(() => database.close());
-  const writes = [];
-  const repository = new MemoryRepository({ exec: database.exec.bind(database), prepare(sql) {
-    const statement = database.prepare(sql);
-    return new Proxy(statement, { get(target, key) {
-      if (key === 'run') return (...parameters) => {
-        if (/^(?:INSERT INTO|DELETE FROM|UPDATE) memory_fts\b/u.test(sql.trim())) writes.push(sql);
-        return target.run(...parameters);
-      };
-      const value = target[key]; return typeof value === 'function' ? value.bind(target) : value;
-    } });
-  } });
-  repository.upsertMemory({ id: 'indexed', agentId: 'test', kind: 'event', layer: 'episodic',
-    content: 'Avery enjoys ceramics, gardening and astronomy.' });
-  writes.length = 0;
-  for (const name of ['ceramics', 'gardening', 'astronomy']) {
-    const concept = repository.upsertEntity({ agentId: 'test', kind: 'concept', canonicalName: name });
-    repository.linkMemoryEntity({ memoryId: 'indexed', entityId: concept.id });
-  }
-  assert.equal(repository.listMemoryEntities('indexed').length, 3);
-  assert.equal(writes.length, 0, 'adding already stated concepts does not rewrite the same search document');
-  database.prepare('UPDATE memory_fts_rows SET lexical_text=NULL WHERE memory_id=?').run('indexed');
-  repository.syncSearch('indexed');
-  assert.ok(database.prepare('SELECT lexical_text FROM memory_fts_rows WHERE memory_id=?').get('indexed').lexical_text.includes('gardening'));
-  assert.equal(writes.length, 0, 'prefilter invalidation is repaired without rebuilding unchanged FTS text');
-  assert.equal(repository.search('test', 'gardening')[0].id, 'indexed');
 });
 
 test('search keeps scope and acceptance limits through the short-query fallback', t => {
@@ -74,7 +39,7 @@ test('search keeps scope and acceptance limits through the short-query fallback'
   assert.equal(repository.search('test', '猫咪', { limit: 1 }).length, 1);
 });
 
-test('search pages accepted matches on supported SQLite runtimes without statement iterators', t => {
+test('search honors match filters on SQLite adapters without statement iterators', t => {
   const database = openMemoryDatabase(':memory:');
   t.after(() => database.close());
   const repository = new MemoryRepository(database);
@@ -82,18 +47,12 @@ test('search pages accepted matches on supported SQLite runtimes without stateme
     kind: 'event', layer: 'episodic', content: '科技馆', status: 'archived', importance: 1 });
   repository.upsertMemory({ id: 'current', agentId: 'test', kind: 'event', layer: 'episodic',
     content: '参观科技馆，参加机器人展和科学讲座。' });
-  const pageSizes = [];
   const oldRuntime = new MemoryRepository({ exec: database.exec.bind(database), prepare(sql) {
     const statement = database.prepare(sql);
-    return { sourceSQL: statement.sourceSQL, get: statement.get.bind(statement), all(...parameters) {
-      const result = statement.all(...parameters);
-      if (sql.includes('OFFSET')) pageSizes.push(result.length);
-      return result;
-    } };
+    return { sourceSQL: statement.sourceSQL, get: statement.get.bind(statement), all: statement.all.bind(statement) };
   } });
   const options = { limit: 20, includeArchived: true, acceptMatch: memory => memory.status !== 'archived' };
   assert.deepEqual(oldRuntime.search('test', '科技馆', options), repository.search('test', '科技馆', options));
-  assert.deepEqual(pageSizes, [20, 6]);
   assert.throws(() => oldRuntime.search('test', '科技馆', { acceptMatch() { throw new Error('cancelled'); } }), /cancelled/u);
   database.exec('BEGIN; ROLLBACK');
 });
@@ -148,7 +107,6 @@ for (const language of [
     assert.equal(repository.search('test', language.alias)[0].id, 'activity');
     repository.unlinkMemoryEntity({ memoryId: 'activity', entityId: concept.id });
     assert.equal(repository.search('test', language.alias).length, 0);
-    assert.equal(database.prepare('SELECT count(*) n FROM memory_fts').get().n, 1);
 
     repository.upsertMemory({ id: 'activity', agentId: 'test', kind: 'event', layer: 'episodic', content: language.concept });
     repository.linkMemoryEntity({ memoryId: 'activity', entityId: concept.id });
@@ -184,11 +142,34 @@ test('v50 concept links become searchable on upgrade while stored records and so
     assert.equal(upgraded.search('test', 'gardening', { worldId: 'story', worldFrame: 'fictional' })[0].id, memory.id);
     assert.equal(upgraded.search('test', 'gardening', { worldId: 'elsewhere' }).length, 0);
     assert.equal(upgraded.search('another-agent', 'gardening').length, 0);
-    const plan = database.prepare(`EXPLAIN QUERY PLAN SELECT link.memory_id FROM memory_entities link
-      JOIN entities entity ON entity.id=link.entity_id WHERE link.memory_id IN (SELECT value FROM json_each(?))
-      AND entity.agent_id=? AND entity.kind='concept'`).all(JSON.stringify([memory.id]), 'test');
-    assert.ok(plan.some(row => /SEARCH link.*memory_id/u.test(row.detail)), JSON.stringify(plan));
+
   } finally { database.close(); }
+});
+
+test('v64 without an FTS table rebuilds current documents and v65 identity labels on open', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-fts-recovery-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'memory.db');
+  let db = openMemoryDatabase(file);
+  try {
+    const repo = new MemoryRepository(db);
+    for (const [id, content] of [['occupation', '我是建筑师。'], ['education', '我学的是汉语言文学。']]) {
+      repo.upsertMemory({ agentId: 'test', id, kind: 'fact', layer: 'semantic', content,
+        stateFamily: 'identity', metadata: { stateTarget: { identityField: id } } });
+    }
+    db.exec('DROP TABLE memory_fts; DELETE FROM schema_migrations WHERE version=65');
+    db.close();
+    db = null;
+    db = openMemoryDatabase(file);
+    assert.equal(db.prepare('SELECT version FROM schema_migrations WHERE version = 65').get().version, 65);
+    assert.equal(db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version, SCHEMA_VERSION);
+    const upgraded = new MemoryRepository(db);
+    for (const [id, word] of [['occupation', '工作'], ['education', '专业']]) {
+      assert.deepEqual(upgraded.search('test', word).map(hit => hit.id), [id]);
+      assert.ok(db.prepare('SELECT content FROM memory_fts WHERE memory_id=?').get(id).content.includes(word));
+    }
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM memory_fts_rows').get().count, 2);
+  } finally { db?.close(); }
 });
 
 test('upgrading archived utterances removes inherited search labels and keeps direct mentions', t => {

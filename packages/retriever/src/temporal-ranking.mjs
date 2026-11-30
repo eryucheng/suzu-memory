@@ -1,4 +1,4 @@
-import { dateKeyInTimeZone, isStatefulMemoryKind } from '@suzu-memory/core';
+import { calendarDateKey, eventCalendarRange, isStatefulMemoryKind, readReportedStateDraft, sourceCalendarTimeKnown } from '@suzu-memory/core';
 
 const DAY_MS = 86_400_000;
 const dayNumber = day => Date.parse(`${day}T00:00:00Z`) / DAY_MS;
@@ -6,17 +6,61 @@ const clean = value => String(value ?? '').trim();
 const isState = node => isStatefulMemoryKind(node.kind)
   || !['', 'not_applicable', 'unspecified'].includes(clean(node.state_family));
 
-function calendarDate(value, timeZone) {
-  const text = clean(value);
-  return /^\d{4}-\d{2}-\d{2}$/u.test(text) ? text : dateKeyInTimeZone(text, timeZone);
+export function memoryRecordedCalendarDate(node, timeZone) {
+  if (node.metadata?.sourceTimeKnown === false) return '';
+  return calendarDateKey(node.known_at || node.valid_from || node.recorded_at, timeZone);
 }
 
 export function memoryCalendarDate(node, timeZone) {
+  const deadline = node.state_family === 'goal'
+    ? calendarDateKey(readReportedStateDraft(node).goalClaim?.deadlineDate, timeZone) : '';
+  if (deadline) return deadline;
   if (node.metadata?.sourceTimeKnown === false) return '';
-  if (node.kind === 'utterance') return calendarDate(node.event_start || node.recorded_at, timeZone);
-  if (isState(node)) return calendarDate(node.known_at || node.valid_from, timeZone);
-  const eventDate = calendarDate(node.event_date || node.event_start, timeZone);
-  return eventDate || (['event', 'episode'].includes(node.kind) ? '' : calendarDate(node.known_at || node.recorded_at, timeZone));
+  if (node.kind === 'utterance') return calendarDateKey(node.event_start || node.recorded_at, timeZone);
+  const eventDate = calendarDateKey(node.event_date || node.event_start, timeZone);
+  if (isState(node)) {
+    return eventDate || memoryRecordedCalendarDate(node, timeZone);
+  }
+  return eventDate || (['event', 'episode'].includes(node.kind) ? '' : calendarDateKey(node.known_at || node.recorded_at, timeZone));
+}
+
+const point = date => ({ startDate: date, endDate: date });
+
+export function memoryCalendarRange(node, timeZone) {
+  const range = eventCalendarRange(node);
+  if (range || node.kind !== 'episode' || !sourceCalendarTimeKnown(node)) return range;
+  const startDate = calendarDateKey(node.event_start, timeZone);
+  const endDate = calendarDateKey(node.event_end, timeZone);
+  return startDate && endDate > startDate ? { startDate, endDate, precision: 'range', spansRange: true } : null;
+}
+
+function memoryCalendarExtents(node, timeZone) {
+  const range = memoryCalendarRange(node, timeZone);
+  if (range && !isState(node)) return [range];
+  const date = memoryCalendarDate(node, timeZone);
+  const dates = new Set([date]);
+  if (isState(node) && node.metadata?.sourceTimeKnown !== false) {
+    dates.add(calendarDateKey(node.event_date || node.event_start, timeZone));
+    dates.add(memoryRecordedCalendarDate(node, timeZone));
+  }
+  return [...(range ? [range] : []), ...[...dates].filter(Boolean).map(point)];
+}
+
+export function memoryKnownBy(node, cutoff, timeZone) {
+  const date = isState(node) ? memoryRecordedCalendarDate(node, timeZone) : memoryCalendarExtents(node, timeZone)[0]?.endDate;
+  return !(date > cutoff);
+}
+
+function matchingExtent(extent, window) {
+  if (!extent || !window) return null;
+  if (!extent.spansRange) return extent.startDate >= window.startDate && extent.endDate <= window.endDate ? extent : null;
+  const startDate = extent.startDate > window.startDate ? extent.startDate : window.startDate;
+  const endDate = extent.endDate < window.endDate ? extent.endDate : window.endDate;
+  return startDate <= endDate ? { startDate, endDate } : null;
+}
+
+export function memoryWithinCalendarWindow(node, window, timeZone) {
+  return memoryCalendarExtents(node, timeZone).some(extent => matchingExtent(extent, window));
 }
 
 export function temporalAffinity(date, temporal) {
@@ -32,8 +76,33 @@ export function temporalAffinity(date, temporal) {
   return temporal.ordering === 'recent' ? 0.5 + 0.5 * (day - start) / Math.max(1, end - start) : 1;
 }
 
+function extentAffinity(extent, temporal) {
+  const match = matchingExtent(extent, temporal.toleranceWindow);
+  if (!match) return 0;
+  if (extent.spansRange) {
+    const target = temporal.ordering === 'recent' ? temporal.coreWindow.endDate : temporal.coreWindow.startDate;
+    const day = target < match.startDate ? match.startDate : target > match.endDate ? match.endDate : target;
+    return temporalAffinity(day, temporal);
+  }
+  const score = temporalAffinity(extent.startDate, temporal);
+  return extent.startDate === extent.endDate ? score : Math.min(score, temporalAffinity(extent.endDate, temporal));
+}
+
+const rankingStartDate = ranking => ranking.range?.startDate || ranking.date;
+
+function bestExtent(node, temporal, timeZone) {
+  if (isState(node) && !temporal.coreWindow) {
+    const date = memoryRecordedCalendarDate(node, timeZone);
+    return date ? point(date) : undefined;
+  }
+  const extents = memoryCalendarExtents(node, timeZone);
+  return extents.sort((a, b) => extentAffinity(b, temporal) - extentAffinity(a, temporal)
+    || Number(Boolean(matchingExtent(b, temporal.toleranceWindow))) - Number(Boolean(matchingExtent(a, temporal.toleranceWindow))))[0];
+}
+
 function dateOrder(candidate, timeZone) {
-  const date = candidate.temporalRanking?.date ?? memoryCalendarDate(candidate.node, timeZone);
+  const date = candidate.temporalRanking ? rankingStartDate(candidate.temporalRanking)
+    : memoryCalendarExtents(candidate.node, timeZone)[0]?.startDate;
   const node = candidate.node;
   const instant = node.kind === 'utterance' ? node.event_start || node.recorded_at
     : isState(node) ? node.known_at || node.valid_from : node.event_start;
@@ -44,19 +113,20 @@ function dateOrder(candidate, timeZone) {
 // every available slot on the most recent burst of conversation.
 function historicalCoverage(candidates, limit) {
   const remaining = [...candidates].sort((a, b) => Number(b.node.importance || 0) - Number(a.node.importance || 0)
-    || a.temporalRanking.date.localeCompare(b.temporalRanking.date) || clean(a.node.id).localeCompare(clean(b.node.id)));
+    || rankingStartDate(a.temporalRanking).localeCompare(rankingStartDate(b.temporalRanking))
+    || clean(a.node.id).localeCompare(clean(b.node.id)));
   const selected = [];
   const selectedDays = [];
   while (remaining.length && selected.length < limit) {
     let best = 0, bestDistance = -1;
     if (selectedDays.length) for (let index = 0; index < remaining.length; index++) {
-      const day = dayNumber(remaining[index].temporalRanking.date);
+      const day = dayNumber(rankingStartDate(remaining[index].temporalRanking));
       const distance = Math.min(...selectedDays.map(previous => Math.abs(previous - day)));
       if (distance > bestDistance) { best = index; bestDistance = distance; }
     }
     const [candidate] = remaining.splice(best, 1);
     selected.push(candidate);
-    selectedDays.push(dayNumber(candidate.temporalRanking.date));
+    selectedDays.push(dayNumber(rankingStartDate(candidate.temporalRanking)));
   }
   const ids = new Set(selected.map(candidate => candidate.node.id));
   return [...selected, ...candidates.filter(candidate => !ids.has(candidate.node.id))];
@@ -65,6 +135,7 @@ function historicalCoverage(candidates, limit) {
 export function rankTemporalCandidates(candidates, temporal, { timeZone, temporalWeight = 0.35, topicless = false,
   maximumReturnedCandidates = 5, maximumChainMemories = 3 } = {}) {
   if (!temporal?.matched) return candidates;
+  const latest = temporal.ordering === 'latest';
   const weight = Number.isFinite(Number(temporalWeight)) ? Math.max(0, Number(temporalWeight)) : 0.35;
   const unique = new Map();
   for (const candidate of candidates) {
@@ -72,8 +143,9 @@ export function rankTemporalCandidates(candidates, temporal, { timeZone, tempora
     if (!existing || Number(candidate.score) > Number(existing.score)) unique.set(candidate.node.id, candidate);
   }
   const ranked = [...unique.values()].map(candidate => {
-    const date = memoryCalendarDate(candidate.node, timeZone);
-    const timeScore = temporalAffinity(date, temporal);
+    const extent = bestExtent(candidate.node, temporal, timeZone);
+    const date = extent?.precision ? '' : extent?.startDate || '';
+    const timeScore = extentAffinity(extent, temporal);
     const topicScore = candidate.temporalRanking?.topicScore ?? Number(candidate.score);
     const adjustment = temporal.precision === 'exact' ? weight * timeScore : topicScore * weight * timeScore;
     const routeMatches = (candidate.routeMatches || []).filter(route => route.route !== 'temporal');
@@ -83,13 +155,13 @@ export function rankTemporalCandidates(candidates, temporal, { timeZone, tempora
       ? topicScore + adjustment : topicScore * (1 + weight * timeScore), routeMatches,
       routeContributions: { ...candidate.routeContributions, temporal: topicless ? timeScore : adjustment },
       temporalRanking: { date, precision: temporal.precision, topicScore, timeScore, weight,
-        withinTolerance: Boolean(date && temporal.toleranceWindow
-          && date >= temporal.toleranceWindow.startDate && date <= temporal.toleranceWindow.endDate) } };
+        ...(extent?.precision ? { range: extent } : {}),
+        withinTolerance: Boolean(matchingExtent(extent, temporal.toleranceWindow)) } };
   }).sort((a, b) => {
     const [leftDay, leftInstant] = dateOrder(a, timeZone);
     const [rightDay, rightInstant] = dateOrder(b, timeZone);
     const byDate = rightDay.localeCompare(leftDay) || rightInstant - leftInstant;
-    return (topicless ? byDate : b.score - a.score)
+    return ((topicless || latest) ? byDate : 0) || (topicless ? 0 : b.score - a.score)
       || Number(b.node.importance || 0) - Number(a.node.importance || 0)
       || byDate || clean(a.node.id).localeCompare(clean(b.node.id));
   });
@@ -99,16 +171,16 @@ export function rankTemporalCandidates(candidates, temporal, { timeZone, tempora
 }
 
 export function temporalOverviewCandidates(nodes, temporal, options) {
-  let eligible = nodes.filter(node => !['topic', 'reflection'].includes(node.kind)
-    && memoryCalendarDate(node, options.timeZone));
-  if (temporal.toleranceWindow) eligible = eligible.filter(node => {
-    const date = memoryCalendarDate(node, options.timeZone);
-    return date >= temporal.toleranceWindow.startDate && date <= temporal.toleranceWindow.endDate;
+  const eligible = nodes.flatMap(node => {
+    if (['topic', 'reflection'].includes(node.kind)) return [];
+    const extent = bestExtent(node, temporal, options.timeZone);
+    if (!extent || (temporal.toleranceWindow && !matchingExtent(extent, temporal.toleranceWindow))) return [];
+    return [{ node, score: 1,
+      lexical: { score: 0, overlap: 0, exactPhrase: false, queryTerms: [], matchedTerms: [] },
+      entityScore: 0, similarity: null, admission: 'temporal-overview', routeContributions: {},
+      routeMatches: [{ route: 'temporal', strength: temporal.precision, independentlyAdmissible: true,
+        rawScore: extentAffinity(extent, temporal), normalizedScore: 1, contribution: 1 }],
+    }];
   });
-  return rankTemporalCandidates(eligible.map(node => ({ node, score: 1,
-    lexical: { score: 0, overlap: 0, exactPhrase: false, queryTerms: [], matchedTerms: [] },
-    entityScore: 0, similarity: null, admission: 'temporal-overview', routeContributions: {},
-    routeMatches: [{ route: 'temporal', strength: temporal.precision, independentlyAdmissible: true,
-      rawScore: temporalAffinity(memoryCalendarDate(node, options.timeZone), temporal), normalizedScore: 1, contribution: 1 }],
-  })), temporal, { ...options, topicless: true });
+  return rankTemporalCandidates(eligible, temporal, { ...options, topicless: true });
 }

@@ -5,82 +5,42 @@ function clean(value) {
   return String(value ?? "").trim();
 }
 
-const LEGACY_RELATION_OUTPUT_SCHEMA = Object.freeze({
-  type: "object",
+export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({
+  type: 'object',
   additionalProperties: false,
-  required: ["proposals"],
+  required: ['proposals'],
   properties: {
     proposals: {
-      type: "array",
+      type: 'array',
       maxItems: DEFAULT_MAXIMUM_PROPOSALS,
       items: {
-        type: "object",
+        type: 'object',
         additionalProperties: false,
-        required: [
-          "relation", "fromMemoryId", "toMemoryId",
-          "evidenceSourceIds", "confidence", "rationale",
-        ],
+        required: ['relation', 'fromMemoryId', 'toMemoryId', 'evidenceSourceIds', 'confidence', 'rationale'],
         properties: {
-          relation: { type: "string", enum: ["causes"] },
-          fromMemoryId: { type: "string", minLength: 1 },
-          toMemoryId: { type: "string", minLength: 1 },
-          evidenceSourceIds: {
-            type: "array",
-            minItems: 1,
-            uniqueItems: true,
-            items: { type: "string", minLength: 1 },
-          },
-          confidence: { type: "number", minimum: 0, maximum: 1 },
-          rationale: { type: "string", minLength: 1 },
+          relation: { type: 'string', enum: Object.keys(MEMORY_EXPLANATORY_RELATIONS),
+            description: 'causes 表示引发的变化，reason_for 表示行动或决定的理由，condition_for 表示适用条件。' },
+          fromMemoryId: { type: 'string', minLength: 1, description: '原因、理由或条件对应的记忆 ID。' },
+          toMemoryId: { type: 'string', minLength: 1, description: '受它影响的行动、决定或状态对应的记忆 ID。' },
+          evidenceSourceIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', minLength: 1 } },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
+          rationale: { type: 'string', minLength: 1, description: '说明 fromMemoryId 的原因如何影响 toMemoryId 的具体事项，保留解释者及原话的确定程度。' },
+          scope: { anyOf: [{ type: 'string' }, { type: 'null' }], description: '原话表达的适用时间、对象或场景，未说明时留空。' },
         },
       },
     },
   },
 });
 
-export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({ ...LEGACY_RELATION_OUTPUT_SCHEMA,
-  properties: { proposals: { ...LEGACY_RELATION_OUTPUT_SCHEMA.properties.proposals,
-    items: { ...LEGACY_RELATION_OUTPUT_SCHEMA.properties.proposals.items,
-      properties: { ...LEGACY_RELATION_OUTPUT_SCHEMA.properties.proposals.items.properties,
-        relation: { type: 'string', enum: Object.keys(MEMORY_EXPLANATORY_RELATIONS),
-          description: 'causes=经历引发结果；reason_for=行动或决定的理由；condition_for=成立或适用条件。方向均从原因、理由或条件指向受影响的记忆。' },
-        rationale: { type: 'string', minLength: 1, description: '可独立理解的简短解释，保留解释者及原话的确定程度。' },
-        scope: { type: 'string', description: '原话表达的适用时间、对象或场景；未说明时留空。' },
-      },
-    },
-  } },
-});
-
-export function relationOutputSchema(maximumProposals, { excerpted = false, version = 2 } = {}) {
-  const schema = proposalSchemaForLimit(version === 1 ? LEGACY_RELATION_OUTPUT_SCHEMA : MEMORY_RELATION_OUTPUT_SCHEMA, maximumProposals);
+export function relationOutputSchema(maximumProposals, { excerpted = false } = {}) {
+  const template = MEMORY_RELATION_OUTPUT_SCHEMA;
+  const { maxItems, ...proposals } = template.properties.proposals;
+  const schema = maximumProposals === null
+    ? { ...template, properties: { ...template.properties, proposals } }
+    : proposalSchemaForLimit(template, maximumProposals);
   if (!excerpted) return schema;
   return { ...schema, required: [...schema.required, 'needsFullEvidence'],
-    properties: { ...schema.properties, needsFullEvidence: version === 1 ? { type: 'boolean' }
-      : { type: 'boolean', description: '需要完整原话才能判断时为 true。' } } };
-}
-
-export function withRelationModelOutput(request) {
-  const proposals = request.schema.properties.proposals;
-  const properties = { ...proposals.items.properties,
-    anchorMemoryId: { type: 'string', description: '本轮记忆。' }, relatedMemoryId: { type: 'string', description: '与其建立联系的记忆。' },
-    direction: { type: 'string', enum: ['anchor_to_related', 'related_to_anchor'],
-      description: 'anchor_to_related=本轮记忆影响关联记忆；related_to_anchor=关联记忆影响本轮记忆。' },
-  };
-  delete properties.fromMemoryId; delete properties.toMemoryId;
-  return { ...request, modelSchema: { ...request.schema, properties: { ...request.schema.properties,
-    proposals: { ...proposals, items: { type: 'object', additionalProperties: false,
-      required: Object.keys(properties), properties } },
-  } }, decodeModelOutput: output => {
-    if (!output || !Array.isArray(output.proposals)) throw new Error('Relation model output requires a proposals list.');
-    return { ...output, proposals: output.proposals.map(item => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-      const { anchorMemoryId, relatedMemoryId, direction, ...fields } = item;
-      if (!['anchor_to_related', 'related_to_anchor'].includes(direction)) return fields;
-      const forward = direction === 'anchor_to_related';
-      return { ...fields, fromMemoryId: forward ? anchorMemoryId : relatedMemoryId,
-        toMemoryId: forward ? relatedMemoryId : anchorMemoryId };
-    }) };
-  } };
+    properties: { ...schema.properties, needsFullEvidence: { type: 'boolean', description: '需要完整原话才能判断时为 true。' } } };
 }
 
 export function buildRelationGenerationInput(snapshot, { excerpted = false } = {}) {
@@ -113,7 +73,7 @@ export function parseRelationGeneration(value, { maximumProposals = DEFAULT_MAXI
   if (!Array.isArray(parsed.proposals)) {
     throw new Error("Memory relation generator output requires a proposals array.");
   }
-  const limit = proposalCountLimit(maximumProposals);
+  const limit = maximumProposals === null ? Infinity : proposalCountLimit(maximumProposals);
   if (parsed.proposals.length > limit) {
     throw new Error(`Memory relation generator returned more than ${limit} proposals.`);
   }
@@ -132,7 +92,7 @@ export function parseRelationGeneration(value, { maximumProposals = DEFAULT_MAXI
           : [],
         confidence: proposal.confidence,
         rationale: clean(proposal.rationale),
-        ...(Object.hasOwn(proposal, 'scope') ? { scope: proposal.scope } : {}),
+      ...(Object.hasOwn(proposal, 'scope') ? { scope: proposal.scope ?? '' } : {}),
       };
     }),
   };

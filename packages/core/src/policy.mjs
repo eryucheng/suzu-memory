@@ -1,4 +1,7 @@
 import { memoryWorldScope } from './ontology.mjs';
+import { recordMemoryDispute, refreshMemoryDisputes } from './memory-disputes.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { memoryTextFields, storedPersonText } from './person-storage.mjs';
 import {
   EVIDENCE_MODES,
   MEMORY_ACTOR_ROLES,
@@ -171,14 +174,21 @@ export function normalizeMemoryCandidate(input = {}, {
     confidence,
   });
   const stateful = isStatefulMemoryKind(kind);
+  const textField = field => {
+    const text = input[field];
+    return typeof text === 'string' ? storedPersonText(text, input.personSpans?.[field]) : text;
+  };
+  const fields = memoryTextFields({ title: textField('title'), content: textField('content') }, { trimContent: true });
+  const personSpans = { title: fields.title.personSpans, content: fields.content.personSpans };
 
   const candidate = {
     id: clean(input.id),
     agentId: clean(agentId),
     kind,
     layer: memoryLayerForKind(kind),
-    title: clean(input.title),
-    content: clean(input.content),
+    title: fields.title.text,
+    content: fields.content.text,
+    ...(personSpans.title.length || personSpans.content.length ? { personSpans } : {}),
     subjectRole,
     subjectKey,
     canonicalKey: clean(input.canonicalKey).toLocaleLowerCase("en-US"),
@@ -272,7 +282,7 @@ export function assessMemoryCandidate(candidate) {
     candidate.kind === "reflection"
     && !MEMORY_KIND_DEFINITIONS.reflection.subjectRoles.includes(candidate.subjectRole)
   ) {
-    reasons.push("reflection-must-belong-to-agent-or-shared");
+    reasons.push("reflection-requires-an-expressing-person-or-group");
   }
   for (const actor of candidate.actorRoles) {
     if (!actor.role) reasons.push("unknown-memory-actor-role");
@@ -300,9 +310,6 @@ export function assessMemoryCandidate(candidate) {
   if (candidate.validFrom && candidate.validTo && candidate.validTo < candidate.validFrom) {
     reasons.push("valid-to-before-valid-from");
   }
-  if (candidate.temporalState === "in_progress" && candidate.eventEnd) {
-    reviewReasons.push("in-progress-memory-has-event-end");
-  }
   if (candidate.revisionAction === "complete" && candidate.temporalState !== "completed") {
     reviewReasons.push("completed-revision-requires-completed-state");
   }
@@ -326,7 +333,9 @@ export function assessMemoryCandidate(candidate) {
   if (candidate.kind !== "utterance" && candidate.reality === "unknown") {
     reviewReasons.push("unknown-reality");
   }
-  if (candidate.kind !== "utterance" && candidate.temporalState === "unknown") {
+  // An independent event can retain unknown timing without changing earlier records.
+  if (candidate.kind !== "utterance" && candidate.temporalState === "unknown"
+    && !(candidate.kind === "event" && candidate.revisionAction === "add")) {
     reviewReasons.push("unknown-temporal-state");
   }
 
@@ -335,14 +344,15 @@ export function assessMemoryCandidate(candidate) {
   return { decision: "store", reasons: [] };
 }
 
-function nodeAsCandidate(node) {
+function nodeAsCandidate(repository, node) {
+  const personSpans = repository.listMemoryPersonSpans(node.id);
   return {
     id: node.id,
     agentId: node.agent_id,
     kind: node.kind,
     layer: node.layer,
-    title: node.title,
-    content: node.content,
+    title: storedPersonText(node.title, personSpans.title),
+    content: storedPersonText(node.content, personSpans.content),
     eventDate: node.event_date,
     eventStart: node.event_start,
     eventEnd: node.event_end,
@@ -370,7 +380,9 @@ function nodeAsCandidate(node) {
 }
 
 function writeCandidate(repository, candidate, status = "active") {
-  const memory = repository.upsertMemory({ ...candidate, status });
+  const memory = repository.upsertMemory({ ...candidate, status,
+    title: storedPersonText(candidate.title, candidate.personSpans?.title),
+    content: storedPersonText(candidate.content, candidate.personSpans?.content) });
   for (const link of candidate.evidenceLinks) {
     if (repository.getSource(link.sourceId)) {
       repository.linkSource(memory.id, link.sourceId, link.relation, link);
@@ -421,26 +433,23 @@ export function applyMemoryCandidate(repository, input, options = {}) {
       stateFamily: candidate.stateFamily,
       stateScopeKey: candidate.stateScopeKey,
       statuses: ["active", "disputed"],
-    })
+    }).filter(memory => !memory.metadata?.memoryDisputeSide)
     : [];
   const exact = existing.find(
-    (memory) => normalizedContentKey(memory.content) === normalizedContentKey(candidate.content),
+    (memory) => normalizedContentKey(memory.content) === normalizedContentKey(candidate.content)
+      && isDeepStrictEqual(repository.listMemoryPersonSpans(memory.id), candidate.personSpans ?? { title: [], content: [] }),
   );
 
   if (exact) {
-    const reinforced = repository.upsertMemory({
-      ...nodeAsCandidate(exact),
+    const reinforced = repository.transaction(() => writeCandidate(repository, {
+      ...nodeAsCandidate(repository, exact),
       confidence: Math.max(exact.confidence, candidate.confidence),
       importance: Math.max(exact.importance, candidate.importance),
       revisionAction: "reinforce",
       actorRoles: candidate.actorRoles,
+      evidenceLinks: candidate.evidenceLinks,
       metadata: { ...exact.metadata, ...candidate.metadata },
-    });
-    for (const link of candidate.evidenceLinks) {
-      if (repository.getSource(link.sourceId)) {
-        repository.linkSource(reinforced.id, link.sourceId, link.relation, link);
-      }
-    }
+    }, exact.status));
     return {
       status: "reinforced",
       reasons: [],
@@ -497,29 +506,33 @@ export function applyMemoryCandidate(repository, input, options = {}) {
   }
 
   const relation = CHANGE_RELATIONS[candidate.revisionAction] || "";
-  const incomingStatus = candidate.revisionAction === "contradict"
-    ? "disputed"
-    : "active";
+  const disputing = candidate.revisionAction === 'contradict' && existing.length > 0;
+  if (disputing && !candidate.sourceIds.some(id => repository.getSource(id)?.lifecycle === 'active')) {
+    return { status: 'review', reasons: ['missing-source-evidence'], candidate, memory: null, existing };
+  }
   const memory = repository.transaction(() => {
-    const created = writeCandidate(repository, candidate, incomingStatus);
+    const created = disputing ? writeCandidate(repository, { ...candidate,
+      metadata: { ...candidate.metadata, memoryDisputeSide: true } }, 'disputed') : writeCandidate(repository, candidate);
+    if (disputing) {
+      for (const previous of existing) recordMemoryDispute(repository, { anchor: previous, side: created, confidence: candidate.confidence });
+      refreshMemoryDisputes(repository, candidate.agentId, [created.id]);
+      return repository.getMemory(created.id);
+    }
     for (const previous of existing) {
       if (CLOSES_PREVIOUS_VALIDITY.has(candidate.revisionAction) && candidate.validFrom) {
         repository.upsertMemory({
-          ...nodeAsCandidate(previous),
+          ...nodeAsCandidate(repository, previous),
           validTo: candidate.validFrom,
         });
       }
-      repository.updateMemoryStatus(
-        previous.id,
-        candidate.revisionAction === "contradict" ? "disputed" : "superseded",
-      );
+      repository.updateMemoryStatus(previous.id, 'superseded');
       if (relation) {
         repository.upsertEdge({
           agentId: candidate.agentId,
           fromMemoryId: created.id,
           toMemoryId: previous.id,
           relation,
-          direction: relation === "contradicts" ? "undirected" : "directed",
+          direction: 'directed',
           weight: 1,
           confidence: candidate.confidence,
           provenance: "memory-policy-v1",

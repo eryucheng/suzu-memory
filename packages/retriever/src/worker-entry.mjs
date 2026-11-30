@@ -34,7 +34,8 @@ parentPort.on('message', async message => {
     const embeddingProvider = embedding ? text => requestEmbedding({ text }) : null;
     if (embeddingProvider && embeddingBatch) embeddingProvider.embedMany = texts => requestEmbedding({ texts });
     const value = await retrieveMemories({ ...input, embeddingProvider, signal: controller.signal });
-    parentPort.postMessage({ type: 'result', id, value });
+    const documents = value.records?.map(record => record.document);
+    parentPort.postMessage({ type: 'result', id, value, documents });
   } catch (error) { parentPort.postMessage({ type: 'result', id, error: failure(error) }); }
   finally { controllers.delete(id); }
 });

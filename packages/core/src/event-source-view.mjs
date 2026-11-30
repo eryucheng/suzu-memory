@@ -4,6 +4,7 @@ import { readStructureDependencies } from './structure-provenance.mjs';
 import { reportedStateEvidenceAvailable } from './memory-input.mjs';
 
 const parse = value => { try { return JSON.parse(value); } catch { return {}; } };
+const uniqueEvents = events => [...new Map(events.map(event => [`${event.owner}:${event.eventId}`, event])).values()];
 
 /** Resolve provenance from stored input -> source -> memory links. No text or
  * guessed session identifiers can establish eligibility. Mixed material needs
@@ -11,7 +12,7 @@ const parse = value => { try { return JSON.parse(value); } catch { return {}; } 
 export function createEventSourceView(repository, value, agentId) {
   const scope = assertEventSourceScope(repository, value, agentId);
   const database = repository.database;
-  const selectInputs = `SELECT id, event_type, actor_key, content_json, metadata_json
+  const selectInputs = `SELECT id, event_type, actor_key, metadata_json
     FROM memory_input_events WHERE agent_id=? AND protocol_version=2 AND lifecycle='active'`;
   // Apply the indexed experience range before checking Event and observation eligibility.
   const inputRows = scope.version === 2
@@ -25,44 +26,70 @@ export function createEventSourceView(repository, value, agentId) {
   for (const row of inputRows) {
     const metadata = parse(row.metadata_json), { eventSource } = metadata;
     if (!eventSourceInputEligible({ ...row, protocol_version: 2, lifecycle: 'active', metadata }, scope)) continue;
-    inputEvents.set(row.id, { source: eventSource, contentJson: row.content_json });
+    inputEvents.set(row.id, eventSource);
   }
   const sourceEvents = new Map();
-  for (const row of database.prepare('SELECT * FROM source_records WHERE agent_id=?').all(agentId)) {
-    const metadata = parse(row.metadata_json);
-    const ids = metadata.inputEventIds;
-    if (row.lifecycle !== 'active' || metadata.eventSourceErased || !Array.isArray(ids) || !ids.length) continue;
-    const records = ids.map(id => inputEvents.get(id));
-    if (records.some(input => !input)) continue;
-    if (records.map(input => parse(input.contentJson).text || '').join('') !== row.content) continue;
-    sourceEvents.set(row.id, records.map(input => input.source));
+  // Find a source by its first fragment, then require all of its fragments.
+  const sources = database.prepare(`SELECT id, json_extract(metadata_json,'$.inputEventIds') AS input_ids FROM source_records
+    WHERE agent_id=? AND lifecycle='active' AND COALESCE(json_extract(metadata_json,'$.eventSourceErased'),0)=0
+      AND json_extract(metadata_json,'$.inputEventIds[0]') IN (SELECT value FROM json_each(?))`)
+    .iterate(agentId, JSON.stringify([...inputEvents.keys()]));
+  for (const { id, input_ids } of sources) {
+    const events = JSON.parse(input_ids).map(inputId => inputEvents.get(inputId));
+    if (events.every(Boolean)) sourceEvents.set(id, events);
   }
-  const memorySources = new Map();
-  for (const row of database.prepare(`SELECT link.* FROM memory_sources link JOIN memory_nodes node
-    ON node.id=link.memory_id WHERE node.agent_id=? AND ${reportedStateEvidenceAvailable('link')}`).all(agentId)) {
-    if (!memorySources.has(row.memory_id)) memorySources.set(row.memory_id, []);
-    memorySources.get(row.memory_id).push(row.source_id);
-  }
-  const provenance = new Map();
+  const selectedSources = JSON.stringify([...sourceEvents.keys()]);
   const structures = readStructureDependencies(repository, agentId);
-  const unavailable = new Set(database.prepare("SELECT id FROM memory_nodes WHERE agent_id=? AND status='deleted'").all(agentId).map(row => row.id));
-  for (const [id, sources] of memorySources) {
-    if (unavailable.has(id) || structures.get(id)?.material) continue;
-    if (!sources.every(source => sourceEvents.has(source))) continue;
-    const events = sources.flatMap(source => sourceEvents.get(source));
-    provenance.set(id, [...new Map(events.map(event => [`${event.owner}:${event.eventId}`, event])).values()]);
+  const summaries = [...structures.values()].filter(({ memory, material }) =>
+    memory.status !== 'deleted' && material?.memoryIds.length);
+  const memorySources = Map.groupBy(database.prepare(`SELECT link.memory_id, link.source_id, node.status,
+      json_extract(node.metadata_json, '$.reportedStateProposalId') AS stateOwner,
+      json_extract(link.metadata_json, '$.reportedStateProposalId') AS linkOwner,
+      CASE WHEN node.state_family='relationship' AND node.representation_layer='reported'
+        AND link.relation='reported_state_reinforce' AND json_extract(link.metadata_json, '$.sameStateConfirmation')=1
+        THEN json_extract(link.metadata_json, '$.observationId') END AS confirmation
+    FROM memory_sources link CROSS JOIN memory_nodes node ON node.id=link.memory_id AND node.agent_id=?
+    WHERE ${reportedStateEvidenceAvailable('link')} AND link.memory_id IN (
+      SELECT evidence.memory_id FROM json_each(?) source CROSS JOIN memory_sources evidence ON evidence.source_id=source.value
+      UNION ALL SELECT value FROM json_each(?)
+    )`).all(agentId, selectedSources, JSON.stringify(summaries.map(({ memory }) => memory.id))), row => row.memory_id);
+  const confirmationIds = [...new Set([...memorySources.values()].flatMap(links => links.map(link => link.confirmation).filter(Boolean)))];
+  const confirmationSources = confirmationIds.length ? Map.groupBy(database.prepare(`SELECT link.observation_id, link.source_id
+    FROM memory_state_observation_sources link JOIN memory_state_evidence_observations observation ON observation.id=link.observation_id
+    WHERE link.agent_id=? AND observation.lifecycle='current' AND observation.qualification='qualified'
+      AND link.observation_id IN (SELECT value FROM json_each(?))`).all(agentId, JSON.stringify(confirmationIds)), row => row.observation_id) : new Map();
+  const withinScope = links => links.every(link => sourceEvents.has(link.source_id));
+  const provenance = new Map(), relationshipSources = new Map();
+  const retired = new Set();
+  for (const [id, links] of memorySources) {
+    if (structures.get(id)?.material) continue;
+    let visible = links;
+    if (links.some(link => link.confirmation)) {
+      const original = links.filter(link => !link.confirmation && link.linkOwner === link.stateOwner);
+      const required = links.filter(link => !link.confirmation && link.linkOwner !== link.stateOwner);
+      if (!withinScope(required)) continue;
+      const proof = original.length > 0 && withinScope(original) ? original : [];
+      for (const confirmation of new Set(links.map(link => link.confirmation).filter(Boolean))) {
+        const sources = confirmationSources.get(confirmation);
+        if (sources?.length && withinScope(sources)) proof.push(...sources);
+      }
+      if (!proof.length) continue;
+      visible = [...required, ...proof];
+      relationshipSources.set(id, new Set(visible.map(link => link.source_id)));
+    } else if (!withinScope(links)) continue;
+    if (links[0].status === 'deleted') { retired.add(id); continue; }
+    provenance.set(id, uniqueEvents(visible.flatMap(link => sourceEvents.get(link.source_id))));
   }
   // A summary is eligible only when its complete recorded material and current
   // typed membership are eligible. Unknown members, mixed scopes and cycles fail closed.
   for (let changed = true; changed;) {
     changed = false;
-    for (const [id, structure] of structures) {
-      if (provenance.has(id) || unavailable.has(id) || !structure.material?.memoryIds.length
-        || !structure.dependencyIds.every(member => provenance.has(member))
-        || !(memorySources.get(id) || []).every(source => sourceEvents.has(source))) continue;
-      const events = [...structure.dependencyIds.flatMap(member => provenance.get(member)),
-        ...(memorySources.get(id) || []).flatMap(source => sourceEvents.get(source))];
-      provenance.set(id, [...new Map(events.map(event => [`${event.owner}:${event.eventId}`, event])).values()]);
+    for (const { memory: { id }, dependencyIds } of summaries) {
+      const links = memorySources.get(id) || [];
+      if (provenance.has(id) || !dependencyIds.every(member => provenance.has(member))
+        || !links.every(link => sourceEvents.has(link.source_id))) continue;
+      provenance.set(id, uniqueEvents([...dependencyIds.flatMap(member => provenance.get(member)),
+        ...links.flatMap(link => sourceEvents.get(link.source_id))]));
       changed = true;
     }
   }
@@ -70,25 +97,16 @@ export function createEventSourceView(repository, value, agentId) {
   // possible even when the old summary itself is no longer eligible for retrieval.
   const summaryMemoryIds = new Set([...structures].filter(([, item]) => item.memory.status === 'active'
     && item.memberIds.length && item.memberIds.every(id => provenance.has(id))).map(([id]) => id));
-  const analysisMemories = new Map(), analysisSources = new Map();
-  for (const { analysis_run_id: id, memory_id: memoryId } of database.prepare(
-    'SELECT analysis_run_id,memory_id FROM memory_state_analysis_run_memories WHERE agent_id=?').all(agentId)) {
-    if (!analysisMemories.has(id)) analysisMemories.set(id, []);
-    analysisMemories.get(id).push(memoryId);
-  }
-  for (const { analysis_run_id: id, source_id: sourceId } of database.prepare(
-    'SELECT analysis_run_id,source_id FROM memory_state_analysis_run_sources WHERE agent_id=?').all(agentId)) {
-    if (!analysisSources.has(id)) analysisSources.set(id, []);
-    analysisSources.get(id).push(sourceId);
-  }
+  const runMemories = database.prepare('SELECT memory_id FROM memory_state_analysis_run_memories WHERE analysis_run_id=?');
+  const runSources = database.prepare('SELECT source_id FROM memory_state_analysis_run_sources WHERE analysis_run_id=?');
   const analysisRuns = new Set(database.prepare('SELECT id, state_family, analyzer_role, metadata_json FROM memory_state_analysis_runs WHERE agent_id=?').all(agentId)
     .filter(row => {
       const material = parse(row.metadata_json).eventSourceMaterial;
       if (material?.version === 1 && material.sourceScope?.agentId === agentId && row.state_family === 'preference'
         && ['object-grounding','explicit-expression','behavior-conditions','sharing-affect','time-scope'].includes(row.analyzer_role)) {
-        const memories = analysisMemories.get(row.id) || [], sources = analysisSources.get(row.id) || [];
+        const memories = runMemories.all(row.id), sources = runSources.all(row.id);
         return memories.length > 0 && sources.length > 0
-          && memories.every(id => provenance.has(id)) && sources.every(id => sourceEvents.has(id));
+          && memories.every(link => provenance.has(link.memory_id)) && sources.every(link => sourceEvents.has(link.source_id));
       }
       return material?.version === 1 && material.sourceScope?.agentId === agentId
         && Array.isArray(material.memoryIds) && material.memoryIds.every(id => provenance.has(id))
@@ -101,16 +119,18 @@ export function createEventSourceView(repository, value, agentId) {
         AND link.source_id NOT IN (SELECT value FROM json_each(?)))
       AND NOT EXISTS (SELECT 1 FROM memory_state_observation_runs link WHERE link.observation_id=observation.id
         AND link.analysis_run_id NOT IN (SELECT value FROM json_each(?)))`).all(agentId,
-    JSON.stringify([...provenance.keys()]), JSON.stringify([...sourceEvents.keys()]), JSON.stringify([...analysisRuns])).map(row => row.id));
-  return { scope, memoryIds: new Set(provenance.keys()), sourceIds: new Set(sourceEvents.keys()), inputIds: new Set(inputEvents.keys()),
+    JSON.stringify([...provenance.keys()]), selectedSources, JSON.stringify([...analysisRuns])).map(row => row.id));
+  const memoryIds = new Set(provenance.keys());
+  // Work with a retired member can settle or replan within its original scope.
+  // Its retired evidence remains unavailable to retrieval and model material.
+  const maintenanceMemoryIds = retired.size ? new Set([...memoryIds, ...retired]) : memoryIds;
+  return { scope, memoryIds, maintenanceMemoryIds, sourceIds: new Set(sourceEvents.keys()), inputIds: new Set(inputEvents.keys()),
     observationIds, summaryMemoryIds,
     allows: node => Boolean(node && provenance.has(node.id) && !node.metadata?.eventSourceErased),
-    sourcesFor: ids => [...new Map(ids.flatMap(id => provenance.get(id) || [])
-      .map(source => [`${source.owner}:${source.eventId}`, source])).values()],
-    sourcesForSourceIds: ids => [...new Map(ids.flatMap(id => sourceEvents.get(id) || [])
-      .map(source => [`${source.owner}:${source.eventId}`, source])).values()],
-    sourcesForInputIds: ids => [...new Map(ids.filter(id => inputEvents.has(id)).map(id => inputEvents.get(id).source)
-      .map(source => [`${source.owner}:${source.eventId}`, source])).values()],
+    allowsSource: (memoryId, sourceId) => relationshipSources.get(memoryId)?.has(sourceId) ?? sourceEvents.has(sourceId),
+    sourcesFor: ids => uniqueEvents(ids.flatMap(id => provenance.get(id) || [])),
+    sourcesForSourceIds: ids => uniqueEvents(ids.flatMap(id => sourceEvents.get(id) || [])),
+    sourcesForInputIds: ids => uniqueEvents(ids.map(id => inputEvents.get(id)).filter(Boolean)),
     assertCurrent: () => { repository.sourceEpoch.assert(); assertEventSourceScope(repository, scope, agentId); },
   };
 }

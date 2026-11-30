@@ -1,4 +1,5 @@
 import { openAiCompatibleEndpoint } from "./openai-compatible-url.mjs";
+import { providerHttpMessage, requestCompatibleJson, responseHeader } from "./openai-compatible-transport.mjs";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -26,6 +27,8 @@ export function createOpenAiCompatibleEmbeddingProvider({
   model,
   dimensions = 0,
   timeoutMs = 30_000,
+  maximumTransportAttempts,
+  transportRetryDelayMs,
   extraHeaders = {},
   extraBody = {},
   fetchImplementation = globalThis.fetch,
@@ -43,45 +46,29 @@ export function createOpenAiCompatibleEmbeddingProvider({
       body: { ...fixed.extraBody, model: fixed.model, input: texts,
         ...(Number(fixed.dimensions) > 0 ? { dimensions: Number(fixed.dimensions) } : {}) } };
   };
-  async function requestEmbeddings(inputs, { signal } = {}) {
+  async function requestEmbeddings(inputs, { signal, allowPartialVectors = false } = {}) {
     signal?.throwIfAborted();
     const actual = describeRequest(inputs);
     const texts = actual.body.input;
     const secret = clean(apiKey) || clean(process.env[clean(apiKeyEnv)]);
     if (!secret) throw new Error("Embedding API Key 未配置。");
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, Number(timeoutMs)));
-    let receipt;
+    const { response, envelope: parsed, transportAttempts } = await requestCompatibleJson({
+      url: actual.url, fetchImpl: fetchImplementation, body: JSON.stringify(actual.body), signal,
+      timeoutMs: Math.max(1, Number(timeoutMs)), label: "Embedding", maximumTransportAttempts, transportRetryDelayMs,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${secret}`,
+        ...fixed.extraHeaders,
+      },
+    });
+    const receipt = {
+      model: parsed.model || fixed.model,
+      usage: parsed.usage || {},
+      requestId: responseHeader(response, "x-request-id") || parsed.request_id || "",
+      metadata: { provider: "openai-compatible", transportAttempts },
+    };
     try {
-      const response = await fetchImplementation(
-        actual.url,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${secret}`,
-            ...fixed.extraHeaders,
-          },
-          body: JSON.stringify(actual.body),
-          signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-        },
-      );
-      const raw = await response.text();
-      let parsed;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        throw new Error(`Embedding API 返回非 JSON（HTTP ${response.status}）。`);
-      }
-      receipt = {
-        model: parsed?.model || fixed.model,
-        usage: parsed?.usage || {},
-        requestId: response.headers.get("x-request-id") || parsed?.request_id || "",
-        metadata: { provider: "openai-compatible" },
-      };
-      if (!response.ok) {
-        throw new Error(`Embedding API 请求失败（HTTP ${response.status}）：${parsed?.error?.message || raw}`);
-      }
+      if (!response.ok) throw new Error(providerHttpMessage(parsed, response.status, "Embedding"));
       const data = Array.isArray(parsed?.data) ? [...parsed.data] : [];
       if (data.length !== texts.length) {
         throw new Error(`Embedding API 应返回 ${texts.length} 个向量，实际返回 ${data.length} 个。`);
@@ -91,15 +78,20 @@ export function createOpenAiCompatibleEmbeddingProvider({
         throw new Error("Embedding API 返回的 index 未完整对应输入文本。");
       }
       data.sort((left, right) => left.index - right.index);
+      const vectors = data.map(item => {
+        try { return normalizeVector(item.embedding); }
+        catch (error) {
+          if (!allowPartialVectors) throw error;
+          return null;
+        }
+      });
       return {
         ...receipt,
-        vectors: data.map((item) => normalizeVector(item?.embedding)),
+        vectors,
       };
     } catch (error) {
-      if (receipt) Object.assign(error, receipt);
+      Object.assign(error, receipt);
       throw error;
-    } finally {
-      clearTimeout(timer);
     }
   }
 

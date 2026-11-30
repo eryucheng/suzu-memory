@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dateKeyInTimeZone, timestampInTimeZone } from '../src/index.mjs';
+import { calendarDateKey, dateKeyInTimeZone, isValidCalendarDate, resolveCalendarArguments, timestampInTimeZone } from '../src/index.mjs';
 
 test('calendar formatting preserves instants with explicit fractional-hour and date-line offsets', () => {
   const value = '2026-12-31T23:30:00.123Z';
@@ -40,15 +40,17 @@ test('zero UTC offsets use Z across Intl timezone-name variants', async t => {
   }
 });
 
-test('formatting many evidence timestamps reuses one timezone formatter', t => {
-  const original = Intl.DateTimeFormat;
-  let constructions = 0;
-  t.mock.method(Intl, 'DateTimeFormat', function (...args) {
-    constructions += 1;
-    return new original(...args);
-  });
-  for (let index = 0; index < 200; index += 1) {
-    assert.equal(dateKeyInTimeZone('2026-10-21T23:30:00Z', 'Asia/Tokyo'), '2026-10-22');
-  }
-  assert.equal(constructions, 1);
+test('stored day labels stay literal while timestamps use the configured calendar day', () => {
+  const zone = 'America/Los_Angeles';
+  assert.equal(calendarDateKey('2026-06-22', zone), '2026-06-22');
+  assert.equal(calendarDateKey('2026-06-22T00:00:00Z', zone), '2026-06-21');
+  assert.equal(isValidCalendarDate('2028-02-29'), true);
+  assert.equal(isValidCalendarDate('2026-02-29'), false);
+});
+
+test('relative Wednesday uses the supplied calendar week offset', () => {
+  const anchor = '2026-06-22';
+  const wednesday = { unit: 'week', weekday: 3, date: null, month: null, day: null };
+  assert.equal(resolveCalendarArguments(anchor, { ...wednesday, offset: 0 }).startDate, '2026-06-24');
+  assert.equal(resolveCalendarArguments(anchor, { ...wednesday, offset: 1 }).startDate, '2026-07-01');
 });

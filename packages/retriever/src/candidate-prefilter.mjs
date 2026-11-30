@@ -1,24 +1,26 @@
+// Silent-e/y spellings can differ across inflections before word matching runs.
+export function englishIndexTerms(forms) {
+  const prefixes = forms.flatMap(form => form.length >= 3 && /[ey]$/u.test(form) ? [form, form.slice(0, -1),
+    ...(form.endsWith('ie') ? [`${form.slice(0, -2)}y`] : [])] : [form]);
+  const apostropheParts = forms.filter(form => form.includes("'"))
+    .map(form => form.split("'").filter(Boolean).sort((left, right) => right.length - left.length)[0]);
+  return [...prefixes, ...apostropheParts];
+}
+
 /** Exhaustive superset: never truncate by rank or assume an FTS tokenizer. */
-export function prefilterCandidateIds(database, agentId, prepared, routes, options, count) {
+export function prefilterCandidateIds(database, agentId, prepared, routes, options, count, selection = null) {
   if (options.sqlPrefilter === false || count < (options.sqlPrefilterThreshold ?? 1000)) return null;
   if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_fts_rows'").get()) return null;
-  // This is a substring superset, not scoring. Silent-e/y spellings can differ
-  // across inflections (hope/hoping, study/studied) before word matching runs.
-  const englishPrefixes = Object.values(prepared.englishForms || {}).flat()
-    .flatMap(form => form.length >= 3 && /[ey]$/u.test(form) ? [form, form.slice(0, -1),
-      ...(form.endsWith('ie') ? [`${form.slice(0, -2)}y`] : [])] : [form]);
-  const apostropheParts = Object.values(prepared.englishForms || {}).flat().filter(form => form.includes("'"))
-    .map(form => form.split("'").filter(Boolean).sort((left, right) => right.length - left.length)[0]);
-  const terms = [...new Set([...prepared.queryTerms, ...englishPrefixes, ...apostropheParts,
+  const terms = [...new Set([...prepared.queryTerms, ...englishIndexTerms(Object.values(prepared.englishForms || {}).flat()),
     prepared.normalizedQuery].filter(Boolean))];
   if (terms.length > 512) return null;
   const rows = database.prepare(`SELECT node.id FROM memory_nodes node
     LEFT JOIN memory_fts_rows search ON search.memory_id=node.id
-    WHERE node.agent_id=? AND node.status IN ('active','superseded','disputed') AND (
+    WHERE ${selection?.where || "node.agent_id=? AND node.status IN ('active','superseded','disputed')"} AND (
       search.memory_id IS NULL OR search.lexical_text IS NULL OR EXISTS (
         SELECT 1 FROM json_each(?) term WHERE instr(COALESCE(node.event_date,'')||search.lexical_text,term.value)>0
       )
-    )`).all(agentId, JSON.stringify(terms));
+    )`).all(...(selection?.parameters || [agentId]), JSON.stringify(terms));
   const ids = new Set(rows.map(row => row.id));
   for (const [id] of routes.bm25Scores || []) ids.add(id);
   for (const [id, score] of routes.entityScores || []) if (score > 0) ids.add(id);

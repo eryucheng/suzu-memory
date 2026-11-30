@@ -1,3 +1,5 @@
+import { MODEL_TOKEN_BUDGETS, countInputEventTokens } from '@suzu-memory/core';
+
 function clean(value) {
   return String(value ?? "").trim();
 }
@@ -108,26 +110,27 @@ function memoryWindowUnits(events = []) {
     previous.events.push(event);
     previous.characters += eventCharacters(event);
   }
-  return units;
+  return units.map(unit => ({ ...unit, tokens: countInputEventTokens(unit.events) }));
 }
 
 function boundaryEvents(units, {
   fromEnd = false,
   maximumMessages,
-  maximumCharacters,
+  maximumSize,
+  measure,
 }) {
   const ordered = fromEnd ? [...units].reverse() : units;
   const selected = [];
   let messages = 0;
-  let characters = 0;
+  let size = 0;
   for (const unit of ordered) {
     if (
       messages + unit.events.length > maximumMessages
-      || characters + unit.characters > maximumCharacters
+      || size + measure(unit) > maximumSize
     ) break;
     selected.push(unit);
     messages += unit.events.length;
-    characters += unit.characters;
+    size += measure(unit);
   }
   const chronological = fromEnd ? selected.reverse() : selected;
   return chronological.flatMap((unit) => unit.events);
@@ -141,11 +144,11 @@ function boundaryEvents(units, {
  */
 export function createConversationArchiveWindows(sessionPlan, {
   maximumEvents = 100,
-  maximumContentCharacters = 48_000,
+  maximumContentCharacters, maximumContentTokens,
   maximumPreviousContextMessages = 10,
-  maximumPreviousContextCharacters = 8_000,
+  maximumPreviousContextCharacters, maximumPreviousContextTokens,
   maximumContinuationGuidanceMessages = 20,
-  maximumContinuationGuidanceCharacters = 12_000,
+  maximumContinuationGuidanceCharacters, maximumContinuationGuidanceTokens,
 } = {}) {
   const events = chronologicalEvents(sessionPlan?.events || []);
   const units = memoryWindowUnits(events);
@@ -153,7 +156,8 @@ export function createConversationArchiveWindows(sessionPlan, {
   const memoryWindowId = clean(sessionPlan?.memoryWindowId)
     || archiveMemoryWindowId(events[0]);
   const eventBudget = boundedInteger(maximumEvents, 100, { minimum: 1, maximum: 500 });
-  const characterBudget = boundedInteger(maximumContentCharacters, 48_000, {
+  const coreUsesCharacters = maximumContentTokens == null && maximumContentCharacters != null;
+  const coreBudget = boundedInteger(maximumContentTokens ?? maximumContentCharacters, MODEL_TOKEN_BUDGETS.archive.coreTokens, {
     minimum: 1,
     maximum: 10_000_000,
   });
@@ -161,7 +165,8 @@ export function createConversationArchiveWindows(sessionPlan, {
     minimum: 0,
     maximum: 100,
   });
-  const previousCharacterBudget = boundedInteger(maximumPreviousContextCharacters, 8_000, {
+  const previousUsesCharacters = maximumPreviousContextTokens == null && maximumPreviousContextCharacters != null;
+  const previousBudget = boundedInteger(maximumPreviousContextTokens ?? maximumPreviousContextCharacters, MODEL_TOKEN_BUDGETS.archive.contextTokens, {
     minimum: 0,
     maximum: 1_000_000,
   });
@@ -169,7 +174,8 @@ export function createConversationArchiveWindows(sessionPlan, {
     minimum: 0,
     maximum: 100,
   });
-  const guidanceCharacterBudget = boundedInteger(maximumContinuationGuidanceCharacters, 12_000, {
+  const guidanceUsesCharacters = maximumContinuationGuidanceTokens == null && maximumContinuationGuidanceCharacters != null;
+  const guidanceBudget = boundedInteger(maximumContinuationGuidanceTokens ?? maximumContinuationGuidanceCharacters, MODEL_TOKEN_BUDGETS.archive.contextTokens, {
     minimum: 0,
     maximum: 1_000_000,
   });
@@ -179,6 +185,8 @@ export function createConversationArchiveWindows(sessionPlan, {
   let selected = [];
   let selectedEvents = 0;
   let selectedCharacters = 0;
+  let selectedTokens = 0;
+  const selectedSize = () => coreUsesCharacters ? selectedCharacters : selectedTokens;
   const flush = () => {
     if (!selected.length) return;
     cores.push({
@@ -187,23 +195,26 @@ export function createConversationArchiveWindows(sessionPlan, {
       units: selected,
       eventCount: selectedEvents,
       characters: selectedCharacters,
-      exceedsTargetBudget: selectedEvents > eventBudget || selectedCharacters > characterBudget,
+      tokens: selectedTokens,
+      exceedsTargetBudget: selectedEvents > eventBudget || selectedSize() > coreBudget,
     });
     startUnit += selected.length;
     selected = [];
     selectedEvents = 0;
     selectedCharacters = 0;
+    selectedTokens = 0;
   };
   for (const unit of units) {
     const wouldOverflow = selected.length && (
       selectedEvents + unit.events.length > eventBudget
-      || selectedCharacters + unit.characters > characterBudget
+      || selectedSize() + (coreUsesCharacters ? unit.characters : unit.tokens) > coreBudget
     );
     if (wouldOverflow) flush();
     selected.push(unit);
     selectedEvents += unit.events.length;
     selectedCharacters += unit.characters;
-    if (selectedEvents >= eventBudget || selectedCharacters >= characterBudget) flush();
+    selectedTokens += unit.tokens;
+    if (selectedEvents >= eventBudget || selectedSize() >= coreBudget) flush();
   }
   flush();
 
@@ -214,23 +225,27 @@ export function createConversationArchiveWindows(sessionPlan, {
     previousContextEvents: boundaryEvents(units.slice(0, core.startUnit), {
       fromEnd: true,
       maximumMessages: previousMessageBudget,
-      maximumCharacters: previousCharacterBudget,
+      maximumSize: previousBudget,
+      measure: unit => previousUsesCharacters ? unit.characters : unit.tokens,
     }),
     continuationGuidanceEvents: boundaryEvents(units.slice(core.endUnit), {
       maximumMessages: guidanceMessageBudget,
-      maximumCharacters: guidanceCharacterBudget,
+      maximumSize: guidanceBudget,
+      measure: unit => guidanceUsesCharacters ? unit.characters : unit.tokens,
     }),
     coreCharacters: core.characters,
+    coreTokens: core.tokens,
     exceedsTargetBudget: core.exceedsTargetBudget,
   }));
 }
 
 export function packConversationArchiveWindows(windows = [], {
   maximumEvents = 100,
-  maximumContentCharacters = 48_000,
+  maximumContentCharacters, maximumContentTokens,
 } = {}) {
   const eventBudget = boundedInteger(maximumEvents, 100, { minimum: 1, maximum: 500 });
-  const characterBudget = boundedInteger(maximumContentCharacters, 48_000, {
+  const useCharacters = maximumContentTokens == null && maximumContentCharacters != null;
+  const contentBudget = boundedInteger(maximumContentTokens ?? maximumContentCharacters, MODEL_TOKEN_BUDGETS.archive.coreTokens, {
     minimum: 1,
     maximum: 10_000_000,
   });
@@ -238,32 +253,38 @@ export function packConversationArchiveWindows(windows = [], {
   let selected = [];
   let eventCount = 0;
   let characters = 0;
+  let tokens = 0;
+  const size = () => useCharacters ? characters : tokens;
   const flush = () => {
     if (!selected.length) return;
     packs.push({
       windows: selected,
       eventCount,
       characters,
-      exceedsTargetBudget: eventCount > eventBudget || characters > characterBudget,
+      tokens,
+      exceedsTargetBudget: eventCount > eventBudget || size() > contentBudget,
     });
     selected = [];
     eventCount = 0;
     characters = 0;
+    tokens = 0;
   };
   for (const window of Array.isArray(windows) ? windows : []) {
     const windowEvents = Array.isArray(window?.coreEvents) ? window.coreEvents.length : 0;
     const windowCharacters = Number.isFinite(Number(window?.coreCharacters))
       ? Number(window.coreCharacters)
       : (window?.coreEvents || []).reduce((sum, event) => sum + eventCharacters(event), 0);
+    const windowTokens = window?.coreTokens ?? countInputEventTokens(window?.coreEvents || []);
     const wouldOverflow = selected.length && (
       eventCount + windowEvents > eventBudget
-      || characters + windowCharacters > characterBudget
+      || size() + (useCharacters ? windowCharacters : windowTokens) > contentBudget
     );
     if (wouldOverflow) flush();
     selected.push(window);
     eventCount += windowEvents;
     characters += windowCharacters;
-    if (eventCount >= eventBudget || characters >= characterBudget) flush();
+    tokens += windowTokens;
+    if (eventCount >= eventBudget || size() >= contentBudget) flush();
   }
   flush();
   return packs;

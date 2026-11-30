@@ -120,11 +120,13 @@ function fakeMemory() {
 test("read-only recall leaves feedback and session bindings untouched, including failure and skip", async () => {
   const memory = fakeMemory();
   const adapter = createChatHostMemoryAdapter({ memory, hostId: "test", identity: IDENTITY });
-  const request = { sessionId: "readonly", turnId: "q1", userText: "之前去过哪里？", recall: { enabled: true, readOnly: true } };
+  const time = { date: "2026-08-01", through: { date: "2026-08-03" }, topic: "去了哪里" };
+  const request = { sessionId: "readonly", turnId: "q1", userText: "之前去过哪里？", recall: { enabled: true, readOnly: true, time } };
   const result = await adapter.beforeReply(request);
   assert.equal(result.memoryContext.content, "用户之前去过科技馆。");
   assert.deepEqual(memory.calls.map(call => call[0]), ["search"]);
   assert.equal(memory.calls[0][2].persistTrace, false);
+  assert.deepEqual(memory.calls[0][2].time, time);
   assert.equal(memory.calls[0][2].reactivate, false);
   memory.calls.length = 0;
   memory.search = async () => { throw new Error("unavailable"); };
@@ -769,6 +771,17 @@ test("a fresh adapter discovers persisted pending host sessions after restart", 
     statuses: ["pending"], hostId: "codex", sessionId: "recover-after-restart",
   });
   assert.equal(pending.total, 0);
+});
+
+test('idle success preserves historical failures in progress', async () => {
+  const memory = fakeMemory();
+  memory.runMaintenance = async () => ({ status: 'completed' });
+  memory.maintenanceStatus = async () => ({ work: { pending: {}, total: 0, failures: 2 } });
+  const adapter = createChatHostMemoryAdapter({ memory, hostId: 'codex', identity: IDENTITY });
+  const result = await adapter.onIdle({ processInputEvents: false });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.progress.failures, 2);
+  assert.deepEqual(result.failures, []);
 });
 
 test("idle isolates one session archive failure and still maintains later sessions", async () => {

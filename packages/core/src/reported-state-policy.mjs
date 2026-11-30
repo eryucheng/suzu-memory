@@ -1,12 +1,20 @@
 import { memoryWorldScope, memoryWorldsCompatible } from './ontology.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { createHash } from "node:crypto";
-import { assertEventSourceExecutionCurrent } from "./event-source-execution.mjs";
+import { assertEventSourceExecutionCurrent, executionEventSourceView } from "./event-source-execution.mjs";
 import { modelCalendarFields } from './calendar-time.mjs';
 import { updateAssociationGraph } from './association-graph.mjs';
-import { syncMemoryRelationshipMemberships } from './relationship-structure.mjs';
 import { ROOT_STATE_SCOPE_KEY } from './state-scope.mjs';
-import { reconcileReportedStateEvidence } from './reported-state-evidence.mjs';
+import { reconcileReportedStateEvidence, suspendUnsupportedReportedState } from './reported-state-evidence.mjs';
+import { evidenceSourceSpeakerIdentity, evidenceSpeakerMatchesSubject, reportedStateEvidenceAvailable } from './memory-input.mjs';
+import { readOrganizationInput } from './organization-input.mjs';
+import { finishOrganizationInputMutation, invalidateChangedOrganizationInput } from './organization-invalidation.mjs';
+import { eventGoalEvidenceIsCurrent } from './event-continuity-policy.mjs';
+import { readStateObservationExtractionFields } from './state-extraction-fields.mjs';
+import { isCurrentDisputeAnchor, isCurrentStateVersion, recordMemoryDispute, refreshMemoryDisputes } from './memory-disputes.mjs';
+import { reconcilePreferenceEstablishedPromotion } from './state-promotion-policy.mjs';
+import { storedPersonText } from './person-storage.mjs';
+import { joinPersonText } from './person-text.mjs';
 
 // Read the format written by this module; accept the existing legacy claim fields
 // at this boundary so consumers do not each implement their own storage contract.
@@ -27,6 +35,14 @@ export function readReportedStateDraft(memory) {
     }
   }
   return draft;
+}
+
+export function relationshipComparisonVersion(memory) {
+  const { holderEntityId, counterpart, relationshipView, samePerson } = readReportedStateDraft(memory);
+  return canonicalHash([
+    memory.status, memory.temporal_state, memory.state_phase, memory.valid_from, memory.valid_to,
+    holderEntityId, counterpart?.entityId, relationshipView, samePerson?.entityId,
+  ]);
 }
 
 function clean(value) {
@@ -59,6 +75,7 @@ export function reportedStateEvidenceMemoryFingerprint({ memory, roles }) {
     id: memory.id, title: memory.title, content: memory.content,
     subjectRole: memory.subject_role, subjectKey: memory.subject_key, knownAt: memory.known_at,
     eventStart: memory.event_start,
+    ...(memory.metadata?.personTextRevision && { personTextRevision: memory.metadata.personTextRevision }),
     roles: roles.map(role => ({ role: role.role, actorRole: role.actor_role,
       actorKey: role.actor_key, isPrimary: role.is_primary })),
   });
@@ -81,6 +98,13 @@ function iso(value, label) {
 const NEW_STATE_ACTIONS = new Set([
   "create", "narrow_scope", "supersede", "pause", "resume",
 ]);
+
+export function isVersionedReportedGoalProgress(proposal) {
+  return proposal.action === 'progress_update' && proposal.state_family === 'goal' && proposal.draft?.statePhase === 'in_progress';
+}
+
+const writesStateVersion = proposal => NEW_STATE_ACTIONS.has(proposal.action) || isVersionedReportedGoalProgress(proposal);
+const usesPreferenceApplication = proposal => proposal.state_family === 'preference' && proposal.action !== 'dispute';
 
 export const REPORTED_STATE_REINFORCEMENT_PROVENANCE = "reported-state-reinforcement-v1";
 const SAME_STATE_ACTIONS = new Set(["reinforce", "progress_update"]);
@@ -107,14 +131,19 @@ export const REPORTED_STATE_TERMINAL_PHASES = Object.freeze([
 const PENDING_TRANSITION_ACTIONS = new Set([
   ...Object.keys(TERMINAL_ACTIONS), ...[...NEW_STATE_ACTIONS].filter(action => action !== 'create'),
 ]);
+const hasPendingTransition = proposal => PENDING_TRANSITION_ACTIONS.has(proposal.action) || isVersionedReportedGoalProgress(proposal);
 
 class ReportedStateInputChangedError extends Error {}
 
-export function isRepeatedReportedStateTransition(repository, proposal) {
-  const terminal = TERMINAL_ACTIONS[proposal.action];
-  const previous = proposal.previousMemoryId && repository.getMemory(proposal.previousMemoryId);
-  return Boolean(terminal && previous?.agent_id === proposal.agent_id && previous.status === 'superseded'
+export function isRepeatedReportedStateClosure(previous, action) {
+  const terminal = TERMINAL_ACTIONS[action];
+  return Boolean(terminal && previous?.status === 'superseded'
     && previous.state_phase === terminal.statePhase && previous.temporal_state === terminal.temporalState);
+}
+
+export function isRepeatedReportedStateTransition(repository, proposal) {
+  const previous = proposal.previousMemoryId && repository.getMemory(proposal.previousMemoryId);
+  return previous?.agent_id === proposal.agent_id && isRepeatedReportedStateClosure(previous, proposal.action);
 }
 
 function memoryLayer(stateFamily) {
@@ -123,10 +152,10 @@ function memoryLayer(stateFamily) {
   return "semantic";
 }
 
-function reportedProposalWorld(repository, proposal) {
-  const semantic = readStateAnalysisSemanticMemory(repository, proposal);
-  const selected = repository.getStateEvidenceObservation(proposal.agent_id, proposal.selectedObservationId);
+function reportedProposalWorld(repository, proposal, options) {
+  const semantic = readStateAnalysisSemanticMemory(repository, proposal, options);
   if (semantic) return memoryWorldScope(semantic);
+  const selected = repository.getStateEvidenceObservation(proposal.agent_id, proposal.selectedObservationId);
   if (!selected) throw new ReportedStateInputChangedError('Reported state lost its selected world evidence.');
   return selected.world;
 }
@@ -143,6 +172,7 @@ function currentState(repository, proposal, previousMemoryId = proposal.previous
     stateScopeKey: proposal.target_scope_key,
     includePending: true,
     includeHistorical: proposal.action !== "create",
+    includeDisputed: true,
     excludeMemoryId: provisionalStateId(proposal),
   });
   if ((current?.id || "") !== previousMemoryId) {
@@ -176,7 +206,22 @@ function carriedPreferenceObservation(repository, proposal, preview, observation
   });
 }
 
+export function reportedStateSpeakerMatches(detail, sourceIds, proposal) {
+  if (!detail) return false;
+  const { memory, roles, sources } = detail;
+  const evidence = { kind: memory.kind, subjectRole: memory.subject_role, subjectKey: memory.subject_key,
+    actorRoles: roles.map(role => ({ role: role.role, actorRole: role.actor_role, actorKey: role.actor_key })) };
+  const target = { subjectRole: proposal.subject_role, subjectKey: proposal.subject_key };
+  return sourceIds.length > 0 && sourceIds.every(id => {
+    const source = sources.find(item => item.id === id);
+    return source?.lifecycle === 'active' && evidenceSpeakerMatchesSubject(evidenceSourceSpeakerIdentity(source), evidence, target);
+  });
+}
+
 function reviewedEvidence(repository, proposal, legacyPreview = null) {
+  if (proposal.metadata.eventGoalEvidence && !eventGoalEvidenceIsCurrent(repository, proposal.agent_id, proposal.metadata.eventGoalEvidence)) {
+    throw new ReportedStateInputChangedError('The event supporting this goal transition has changed.');
+  }
   const evidenceSnapshot = proposal.metadata?.reportedStateEvidenceSnapshot;
   if (evidenceSnapshot?.version !== "reported-state-evidence-snapshot-v1"
     || !clean(evidenceSnapshot.selectedContent)
@@ -240,7 +285,11 @@ function reviewedEvidence(repository, proposal, legacyPreview = null) {
     }
   }
   if (!selected) throw new ReportedStateInputChangedError("Reported state proposal lost its selected evidence.");
-  if (proposal.state_family === 'preference' && selected.observation.payload?.analysisRequest
+  if (selected.observation.payload?.stateJudgment) {
+    if (!reportedStateSpeakerMatches(selected.detail, selected.observation.sourceIds, proposal)) {
+      throw new ReportedStateInputChangedError('Reported state evidence speaker changed after judgment.');
+    }
+  } else if (proposal.state_family === 'preference' && selected.observation.payload?.analysisRequest
     && !selected.detail.roles.some(role => role.role === 'speaker' && role.is_primary
       && role.actor_role === proposal.subject_role && role.actor_key === proposal.subject_key)) {
     throw new ReportedStateInputChangedError('A reported preference requires the subject’s own statement.');
@@ -250,7 +299,7 @@ function reviewedEvidence(repository, proposal, legacyPreview = null) {
     throw new ReportedStateInputChangedError('Reported state contributing evidence crosses incompatible worlds.');
   }
   const draft = proposal.draft || {};
-  if (NEW_STATE_ACTIONS.has(proposal.action) || ["reinforce", "add_scoped_exception"].includes(proposal.action)) {
+  if (writesStateVersion(proposal) || ["reinforce", "add_scoped_exception", "dispute"].includes(proposal.action)) {
     const selectedMemoryId = clean(selected.observation.memory_id || selected.observation.memoryId);
     if (!Array.isArray(draft.evidenceObservationIds)
       || !draft.evidenceObservationIds.includes(selected.observation.id)
@@ -314,22 +363,73 @@ function actorRoles(proposal, { provisional = false } = {}) {
   return roles;
 }
 
-function reportedStateContent(proposal, evidence, semantic) {
+function reportedStateContent(repository, proposal, evidence, semantic) {
+  if (isVersionedReportedGoalProgress(proposal)) {
+    const text = clean(proposal.draft.goalClaim.text);
+    const judgment = evidence.observation.payload?.stateJudgment;
+    return storedPersonText(text, judgment?.value === text ? judgment.valuePersonSpans : []);
+  }
   const values = proposal.state_family === "identity" ? proposal.draft?.identityClaim?.values : null;
-  if (values?.length > 1) {
-    return [clean(proposal.metadata?.target?.subjectLabel), clean(proposal.metadata?.target?.stateLabel)]
-      .filter(Boolean).join(" · ") + "：\n" + values.map(item => clean(item.valueScope)
-        ? clean(item.valueText) + " (" + clean(item.valueScope) + ")" : clean(item.valueText)).filter(Boolean).join("; ");
+  if (values?.length > 1 || values?.some(item => item.valuePersonSpans?.length || item.scopePersonSpans?.length)) {
+    const heading = [clean(proposal.metadata?.target?.subjectLabel), clean(proposal.metadata?.target?.stateLabel)]
+      .filter(Boolean).join(" · ");
+    const items = values.flatMap(item => {
+      const value = storedPersonText(clean(item.valueText), item.valuePersonSpans);
+      const scope = clean(item.valueScope);
+      if (scope) return [joinPersonText([value, ' (', storedPersonText(scope, item.scopePersonSpans), ')'])];
+      return clean(item.valueText) ? [value] : [];
+    });
+    return joinPersonText([heading + '：\n', joinPersonText(items, '; ')]);
   }
   if (semantic) return semantic.content;
-  const statements = [...new Set((evidence.contributions || []).map(item => clean(item.detail.memory.content)).filter(Boolean))];
-  return statements.length > 1 ? statements.join("\n") : evidence.contentSnapshot;
+  const statements = new Map();
+  for (const { detail: { memory, personSpans } } of evidence.contributions || []) {
+    const text = clean(memory.content);
+    if (!text) continue;
+    const value = stateMemoryText(repository, memory, 'content', text, personSpans?.content);
+    statements.set(JSON.stringify(value), value);
+  }
+  return statements.size > 1 ? joinPersonText([...statements.values()], '\n')
+    : stateMemoryText(repository, evidence.detail.memory, 'content', evidence.contentSnapshot, evidence.detail.personSpans?.content);
 }
 
 function stateCalendarMetadata(semantic, evidence) {
   const hasEventTime = semantic && (semantic.event_date || semantic.event_start || semantic.event_end);
   return hasEventTime ? modelCalendarFields(semantic, [])
     : modelCalendarFields(evidence.detail.memory, [], evidence.detail.sources);
+}
+
+function statePersonText(repository, proposal, memory, field, text) {
+  const drafted = proposal.draft?.[field];
+  if (drafted && typeof drafted === 'object') return drafted;
+  return stateMemoryText(repository, memory, field, text);
+}
+
+function stateMemoryText(repository, memory, field, text, personSpans) {
+  const original = memory?.[field];
+  if (typeof text !== 'string' || typeof original !== 'string' || (original !== text && original.trim() !== text)) return text;
+  const spans = personSpans ?? repository.listMemoryPersonSpans(memory.id)[field];
+  if (original === text || !spans.length) return storedPersonText(text, spans);
+  const start = original.length - original.trimStart().length;
+  return storedPersonText(text, spans.filter(span => span.start_utf16 >= start && span.end_utf16 <= start + text.length)
+    .map(span => ({ ...span, start_utf16: span.start_utf16 - start, end_utf16: span.end_utf16 - start })));
+}
+
+function reportedStateTarget(proposal, semantic) {
+  const target = semantic?.metadata?.stateTarget;
+  if (!target) return {};
+  const view = proposal.draft?.relationshipView;
+  if (!view?.relationType) return { stateTarget: target };
+  const entityId = proposal.draft.counterpart?.entityId;
+  return { stateTarget: { ...target, relationshipDimension: view.relationType, roleCode: view.roleCode,
+    direction: view.expressedDirection || target.direction,
+    ...(entityId && { counterpartEntityId: entityId }) } };
+}
+
+function publishedStateDraft(proposal) {
+  if (proposal.state_family !== 'relationship') return proposal.draft;
+  const { evidenceObservationIds, evidenceMemoryIds, evidenceSourceIds, ...state } = proposal.draft;
+  return state;
 }
 
 function materializeState(repository, proposal, evidence) {
@@ -346,13 +446,14 @@ function materializeState(repository, proposal, evidence) {
     .slice(0, 24)}`;
   const stateLabel = clean(proposal.metadata?.target?.stateLabel);
   const semantic = readStateAnalysisSemanticMemory(repository, proposal);
+  const extracted = readStateObservationExtractionFields(repository, evidence.observation);
   return repository.upsertMemory({
     id: memoryId,
     agentId: proposal.agent_id,
     kind: proposal.proposed_kind,
     layer: memoryLayer(proposal.state_family),
-    title: semantic?.title ?? stateLabel,
-    content: reportedStateContent(proposal, evidence, semantic),
+    title: statePersonText(repository, proposal, semantic, 'title', semantic?.title ?? stateLabel),
+    content: statePersonText(repository, proposal, semantic || pending, 'content', reportedStateContent(repository, proposal, evidence, semantic)),
     subjectRole: proposal.subject_role,
     subjectKey: proposal.subject_key,
     canonicalKey: proposal.canonical_key,
@@ -363,7 +464,7 @@ function materializeState(repository, proposal, evidence) {
     stateScopeKey: proposal.proposed_scope_key,
     statePhase: referenced ? pending.state_phase : proposal.state_phase,
     temporalState: referenced ? pending.temporal_state : proposal.temporal_state,
-    revisionAction: ["create", "add_scoped_exception"].includes(proposal.action)
+    revisionAction: proposal.action === 'dispute' ? 'contradict' : ["create", "add_scoped_exception"].includes(proposal.action)
       ? "add"
       : "update",
     eventDate: semantic?.event_date || null,
@@ -372,18 +473,20 @@ function materializeState(repository, proposal, evidence) {
     knownAt: semantic?.known_at || evidence.detail.memory.known_at || evidence.observation.observed_at,
     validFrom: validityStart,
     validTo: referenced ? pending.valid_to : null,
-    status: referenced && pending.status === "superseded" ? pending.status : "active",
+    status: proposal.action === 'dispute' ? 'disputed' : referenced && pending.status === "superseded" ? pending.status : "active",
     confidence: bounded(evidence.observation.confidence, 0.75),
-    importance: 0.6,
+    importance: extracted.importance ?? 0.6,
     actorRoles: actorRoles(proposal),
     metadata: {
       reportedStateProposalId: proposal.id,
+      ...(proposal.action === 'dispute' && { memoryDisputeSide: true }),
       ...stateCalendarMetadata(semantic, evidence),
+      ...extracted.metadata,
       reportedStateAction: proposal.action,
       reportedStateReviewVersion: proposal.review_version,
       reportedStateInputHash: proposal.input_hash,
-      reportedStateDraft: proposal.draft,
-      ...(semantic?.metadata?.stateTarget ? { stateTarget: semantic.metadata.stateTarget } : {}),
+      reportedStateDraft: publishedStateDraft(proposal),
+      ...reportedStateTarget(proposal, semantic),
       truthBoundary: proposal.metadata?.truthBoundary || {},
       ...(referenced && pending.metadata?.reportedStateTransitionId
         ? { reportedStateTransitionId: pending.metadata.reportedStateTransitionId } : {}),
@@ -391,26 +494,49 @@ function materializeState(repository, proposal, evidence) {
   });
 }
 
+function hasOriginalRelationshipSupport(repository, memory, view) {
+  const support = repository.database.prepare(`SELECT link.source_id AS id
+    FROM memory_reported_state_proposal_observations AS evidence
+    CROSS JOIN memory_state_observation_sources AS support ON support.observation_id = evidence.observation_id
+    CROSS JOIN memory_sources AS link ON link.memory_id = ? AND link.source_id = support.source_id
+    CROSS JOIN source_records AS source ON source.id = link.source_id AND source.lifecycle = 'active'
+    WHERE evidence.proposal_id = ? AND ${reportedStateEvidenceAvailable('link')}
+      AND json_extract(link.metadata_json, '$.sameStateConfirmation') IS NOT 1`);
+  for (const { id } of support.iterate(memory.id, memory.metadata.reportedStateProposalId || '')) {
+    if (!view || view.sourceIds.has(id)) return true;
+  }
+  return false;
+}
+
 function attachSelectedEvidence(repository, proposal, targetMemory, evidence, {
   challenged = false,
   provisional = false,
-  reuseExisting = false,
+  confirmation = false,
   edgeOnly = false,
 } = {}) {
-  if (!edgeOnly) {
+  const relationshipConfirmation = confirmation && proposal.state_family === 'relationship';
+  // Organization only treats confirmations as input once the original support is lost.
+  const before = !provisional && !edgeOnly && !(relationshipConfirmation && hasOriginalRelationshipSupport(repository,
+    targetMemory, executionEventSourceView(repository, proposal.agent_id)))
+    && readOrganizationInput(repository, proposal.agent_id, [targetMemory.id]);
+  if (!edgeOnly && !confirmation) {
     const related = [readStateAnalysisSemanticMemory(repository, proposal)?.id,
       ...(evidence.contributions || [evidence]).map(item => item.detail.memory.id)].filter(Boolean);
     const entityIds = [...new Set(related.flatMap(id => repository.listMemoryEntities(id).map(entity => entity.id)))];
     repository.linkMemoryEntities({ memoryId: targetMemory.id, entityIds });
   }
-  const existingDraft = reuseExisting ? readReportedStateDraft(targetMemory) : {};
+  const existingDraft = confirmation && !relationshipConfirmation ? readReportedStateDraft(targetMemory) : {};
   const existingObservations = new Set(existingDraft.evidenceObservationIds || []);
-  const existingSources = new Set(existingDraft.evidenceSourceIds || []);
+  const existingSources = new Set(confirmation && !relationshipConfirmation
+    ? repository.listMemorySources(targetMemory.id).map(source => source.id) : []);
+  const linkedSource = relationshipConfirmation && repository.database.prepare(`SELECT 1 FROM memory_sources AS link
+    WHERE memory_id = ? AND source_id = ? AND ${reportedStateEvidenceAvailable('link')} LIMIT 1`);
   for (const contribution of evidence.contributions || [evidence]) {
     if (existingObservations.has(contribution.observation.id)) continue;
     const sourceById = new Map(contribution.detail.sources.map((source) => [source.id, source]));
+    let linked = false;
     for (const sourceId of edgeOnly ? [] : contribution.observation.sourceIds) {
-      if (existingSources.has(sourceId)) continue;
+      if (linkedSource ? linkedSource.get(targetMemory.id, sourceId) : existingSources.has(sourceId)) continue;
       const source = sourceById.get(sourceId);
       repository.linkSource(targetMemory.id, sourceId, `reported_state_${proposal.action}`, {
         authority: clean(source?.authority) || "subject_firsthand",
@@ -422,9 +548,12 @@ function attachSelectedEvidence(repository, proposal, targetMemory, evidence, {
           stateFamily: proposal.state_family,
           action: proposal.action,
           observationId: contribution.observation.id,
+          ...(confirmation ? { sameStateConfirmation: true } : {}),
         },
       });
+      linked = true;
     }
+    if (relationshipConfirmation && !linked) continue;
     if (targetMemory.id !== contribution.detail.memory.id) {
       const key = {
         agentId: proposal.agent_id,
@@ -432,7 +561,7 @@ function attachSelectedEvidence(repository, proposal, targetMemory, evidence, {
         toMemoryId: contribution.detail.memory.id,
         relation: challenged ? "challenged_by" : "supported_by",
       };
-      if ((edgeOnly || reuseExisting) && repository.findEdge(key)) continue;
+      if ((edgeOnly || confirmation) && repository.findEdge(key)) continue;
       repository.upsertEdge({
         ...key,
         direction: "directed",
@@ -448,6 +577,7 @@ function attachSelectedEvidence(repository, proposal, targetMemory, evidence, {
       });
     }
   }
+  if (before) finishOrganizationInputMutation(repository, { agentId: proposal.agent_id, before });
 }
 
 function stateEvidenceProvenance(proposal, provisional = false) {
@@ -469,7 +599,7 @@ export function reportedStateMaterializedMemory(repository, proposal) {
 }
 
 export function withdrawnReportedPreferenceSources(repository, {
-  agentId, subjectRole, subjectKey, canonicalKey, stateLabel,
+  agentId, subjectRole, subjectKey, canonicalKey, stateLabel, world,
 }) {
   const rows = repository.database.prepare(`
     WITH withdrawn AS (
@@ -478,15 +608,28 @@ export function withdrawnReportedPreferenceSources(repository, {
         AND subject_role=? AND subject_key=?
         AND (canonical_key=? OR lower(trim(json_extract(metadata_json, '$.target.stateLabel')))=?)
     )
-    SELECT source.value AS id FROM withdrawn
+    SELECT withdrawn.id AS proposalId, source.value AS id FROM withdrawn
     JOIN json_each(COALESCE(json_extract(metadata_json, '$.reportedPreferenceApplication.sourceIds'),
       json_extract(metadata_json, '$.reportedStateReinforcement.sourceIds'))) source
     UNION
-    SELECT source.source_id AS id FROM withdrawn
+    SELECT withdrawn.id AS proposalId, source.source_id AS id FROM withdrawn
     JOIN memory_reported_state_proposal_observations link ON link.proposal_id=withdrawn.id AND link.evidence_role='selected'
     JOIN memory_state_observation_sources source ON source.agent_id=link.agent_id AND source.observation_id=link.observation_id
   `).all(agentId, subjectRole, subjectKey, canonicalKey, clean(stateLabel).toLowerCase());
-  return new Set(rows.map(row => row.id));
+  const matching = new Set();
+  for (const proposalId of new Set(rows.map(row => row.proposalId))) {
+    const proposal = repository.getReportedStateProposal(agentId, proposalId);
+    let proposalWorld;
+    try {
+      proposalWorld = reportedProposalWorld(repository, proposal, { includeDeleted: true });
+    } catch (error) {
+      if (!(error instanceof ReportedStateInputChangedError)) throw error;
+      const memory = reportedStateMaterializedMemory(repository, proposal);
+      if (memory?.agent_id === agentId && memory.metadata?.reportedStateProposalId === proposal.id) proposalWorld = memoryWorldScope(memory);
+    }
+    if (proposalWorld && memoryWorldsCompatible(world, proposalWorld, { allowRealSpaces: true })) matching.add(proposalId);
+  }
+  return new Set(rows.filter(row => matching.has(row.proposalId)).map(row => row.id));
 }
 
 function attachPreferenceSupport(repository, proposal, memory, evidence) {
@@ -497,6 +640,7 @@ function attachPreferenceSupport(repository, proposal, memory, evidence) {
     subjectKey: proposal.subject_key,
     canonicalKey: proposal.canonical_key,
     stateLabel: proposal.metadata?.target?.stateLabel,
+    world: memoryWorldScope(memory),
   });
   const addedSources = [];
   for (const contribution of evidence.contributions || [evidence]) {
@@ -510,7 +654,7 @@ function attachPreferenceSupport(repository, proposal, memory, evidence) {
       ...edgeKey, direction: 'directed', weight: 0.9,
       confidence: bounded(contribution.observation.confidence, 0.75),
       provenance: REPORTED_STATE_REINFORCEMENT_PROVENANCE,
-      metadata: { reportedStateProposalId: proposal.id, evidenceSourceIds },
+      metadata: { reportedStateProposalId: proposal.id, evidenceSourceIds, sameStateConfirmation: true },
     });
     for (const id of evidenceSourceIds) {
       usedSources.add(id);
@@ -521,7 +665,7 @@ function attachPreferenceSupport(repository, proposal, memory, evidence) {
 }
 
 function preferenceApplication(proposal) {
-  if (proposal.state_family !== 'preference') return null;
+  if (!usesPreferenceApplication(proposal)) return null;
   const legacy = proposal.metadata?.reportedStateReinforcement;
   return proposal.metadata?.reportedPreferenceApplication || (legacy && { ...legacy, status: 'reinforced' });
 }
@@ -530,11 +674,11 @@ export function reportedStateVersion(memory) {
   return canonicalHash([memory.subject_role, memory.subject_key, memory.canonical_key, memory.state_scope_key,
     memory.representation_layer, memory.state_family, memory.kind, memory.layer, memoryWorldScope(memory),
     memory.title, memory.content, memory.event_date, memory.event_start, memory.event_end, memory.valid_from,
-    readReportedStateDraft(memory).preferenceClaim]);
+    readReportedStateDraft(memory).preferenceClaim, ...(memory.metadata?.personTextRevision ? [memory.metadata.personTextRevision] : [])]);
 }
 
 export function appliedReportedPreferenceMemory(repository, proposal, { includeDeleted = false } = {}) {
-  if (proposal.state_family !== 'preference' || !proposal.resultMemoryId || proposal.review_state === 'dismissed') return null;
+  if (!usesPreferenceApplication(proposal) || !proposal.resultMemoryId || proposal.review_state === 'dismissed') return null;
   const memory = repository.getMemory(proposal.resultMemoryId);
   if (!memory || (!includeDeleted && memory.status === 'deleted') || memory.agent_id !== proposal.agent_id) return null;
   const application = preferenceApplication(proposal);
@@ -619,13 +763,14 @@ export function invalidateReportedPreferenceEvidence(repository, {
     )
     SELECT proposal.id FROM memory_reported_state_proposals proposal
     WHERE proposal.agent_id=? AND proposal.id IN proposals AND proposal.state_family='preference'
-      AND proposal.action<>'reinforce'
+      AND proposal.action NOT IN ('reinforce', 'dispute')
       AND (proposal.result_memory_id IS NOT NULL
         OR json_type(proposal.metadata_json, '$.reportedPreferenceApplication.suspendedMemoryId')='text')
       AND proposal.review_state IN ('pending','accepted')
     ORDER BY proposal.created_at DESC, proposal.id DESC
   `).all(ids, agentId, agentId, Number(evidenceOnly), agentId);
   const changed = new Set(memoryIds);
+  const affectedRoots = [];
   for (const { id } of affected) {
     const proposal = repository.getReportedStateProposal(agentId, id);
     const application = preferenceApplication(proposal);
@@ -638,7 +783,7 @@ export function invalidateReportedPreferenceEvidence(repository, {
     if (application) {
       const { suspendedMemoryId, ...record } = application;
       if (reversible && lostEvidence && !lostResult) {
-        const eligible = memory?.status === 'active' && Boolean(application.version);
+        const eligible = isCurrentStateVersion(memory) && Boolean(application.version);
         if (eligible || suspendedMemoryId) record.suspendedMemoryId = eligible ? memory.id : suspendedMemoryId;
       }
       metadata = { ...metadata, reportedPreferenceApplication: record };
@@ -647,21 +792,23 @@ export function invalidateReportedPreferenceEvidence(repository, {
       SET result_memory_id=NULL, metadata_json=?, updated_at=? WHERE agent_id=? AND id=?`)
       .run(JSON.stringify(metadata), new Date().toISOString(), agentId, id);
     undoReportedPreference(repository, proposal, memory, 'system', 'Reported preference evidence changed.', erasing);
+    if (!erasing && memory?.state_scope_key === ROOT_STATE_SCOPE_KEY) affectedRoots.push(memory);
   }
+  for (const memory of affectedRoots) reconcilePromotionAgainstReport(repository, memory, { allowCreate: true });
 }
 
-export function stateAnalysisSemanticMemoryMatches(memory, { agentId, requestId, snapshot = null }) {
-  return Boolean(memory && memory.agent_id === agentId && memory.status !== 'deleted'
+export function stateAnalysisSemanticMemoryMatches(memory, { agentId, requestId, snapshot = null, includeDeleted = false }) {
+  return Boolean(memory && memory.agent_id === agentId && (includeDeleted || memory.status !== 'deleted')
     && memory.metadata?.stateAnalysisDraft === true && memory.metadata.stateAnalysisRequestId === requestId
     && (!snapshot || (memory.title === snapshot.title && memory.content === snapshot.content)));
 }
 
-export function readStateAnalysisSemanticMemory(repository, proposal) {
+export function readStateAnalysisSemanticMemory(repository, proposal, { includeDeleted = false } = {}) {
   const id = proposal.metadata?.semanticMemoryId;
   if (!id) return null;
   const memory = repository.getMemory(id);
   if (!stateAnalysisSemanticMemoryMatches(memory, { agentId: proposal.agent_id,
-    requestId: proposal.metadata.stateAnalysisRequestId, snapshot: proposal.metadata.semanticMemorySnapshot || {} })) {
+    requestId: proposal.metadata.stateAnalysisRequestId, snapshot: proposal.metadata.semanticMemorySnapshot || {}, includeDeleted })) {
     throw new ReportedStateInputChangedError('State analysis semantic memory is no longer available.');
   }
   return memory;
@@ -671,12 +818,13 @@ export function materializeReportedStateProposal(repository, { agentId, proposal
   const proposal = repository.getReportedStateProposal(clean(agentId), proposalId);
   if (!proposal) throw new Error("Reported state proposal does not exist for this Agent.");
   if (proposal.review_state !== "pending") return { status: "skipped", proposal, memory: null };
+  if (proposal.action === 'dispute') return applyReportedStateProposal(repository, { agentId, proposalId });
   if (proposal.state_family === 'preference') return repository.transaction(() =>
     applyReportedPreference(repository, repository.getReportedStateProposal(proposal.agent_id, proposal.id)));
   if (proposal.metadata?.reportedStateApplication) return { status: 'existing', proposal,
     memory: appliedReportedStateMemory(repository, proposal) };
   const existing = repository.getMemory(provisionalStateId(proposal));
-  if (existing && (existing.status === 'deleted' || !PENDING_TRANSITION_ACTIONS.has(proposal.action) || existing.metadata?.reportedStateTransition || existing.metadata?.reportedStateConfirmation)) {
+  if (existing && (existing.status === 'deleted' || !hasPendingTransition(proposal) || existing.metadata?.reportedStateTransition || existing.metadata?.reportedStateConfirmation)) {
     return { status: "existing", proposal, memory: existing };
   }
   return repository.transaction(() => {
@@ -685,7 +833,7 @@ export function materializeReportedStateProposal(repository, { agentId, proposal
     const terminal = TERMINAL_ACTIONS[proposal.action];
     let transition = null;
     let confirmation = null;
-    if (PENDING_TRANSITION_ACTIONS.has(proposal.action)) {
+    if (hasPendingTransition(proposal)) {
       const current = currentState(repository, proposal);
       if (!current) throw new Error("Reported state transition lost its reviewed current state.");
       if (isRepeatedReportedStateTransition(repository, proposal)) {
@@ -702,12 +850,14 @@ export function materializeReportedStateProposal(repository, { agentId, proposal
       }
     }
     const semantic = readStateAnalysisSemanticMemory(repository, proposal);
+    const extracted = readStateObservationExtractionFields(repository, evidence.observation);
     const memory = repository.upsertMemory({
       id: provisionalStateId(proposal), agentId: proposal.agent_id,
       kind: proposal.proposed_kind || previous?.kind,
       layer: "provisional", status: "archived",
-      title: semantic?.title ?? (clean(proposal.metadata?.target?.stateLabel) || previous?.title || ""),
-      content: reportedStateContent(proposal, evidence, semantic),
+      title: statePersonText(repository, proposal, semantic || previous, 'title',
+        semantic?.title ?? (clean(proposal.metadata?.target?.stateLabel) || previous?.title || "")),
+      content: statePersonText(repository, proposal, semantic, 'content', reportedStateContent(repository, proposal, evidence, semantic)),
       subjectRole: proposal.subject_role, subjectKey: proposal.subject_key,
       canonicalKey: proposal.canonical_key, evidenceMode: "explicit",
       ...reportedProposalWorld(repository, proposal),
@@ -720,15 +870,16 @@ export function materializeReportedStateProposal(repository, { agentId, proposal
       eventEnd: semantic?.event_end || null,
       knownAt: semantic?.known_at || evidence.detail.memory.known_at || evidence.observation.observed_at,
       validFrom: proposal.draft?.validFrom || evidence.observation.observed_at,
-      confidence: bounded(evidence.observation.confidence, 0.75), importance: 0.6,
+      confidence: bounded(evidence.observation.confidence, 0.75), importance: extracted.importance ?? 0.6,
       actorRoles: actorRoles({ ...proposal, proposed_kind: proposal.proposed_kind || previous?.kind }, { provisional: true }),
       metadata: {
         provisional: true, reviewState: "pending", epistemicStatus: "reported_state",
         ...stateCalendarMetadata(semantic, evidence),
+        ...extracted.metadata,
         reportedStateProposalId: proposal.id, reportedStateAction: proposal.action,
         reportedStatePreviousMemoryId: proposal.previousMemoryId,
-        reportedStateDraft: proposal.draft,
-        ...(semantic?.metadata?.stateTarget ? { stateTarget: semantic.metadata.stateTarget } : {}),
+        reportedStateDraft: publishedStateDraft(proposal),
+        ...reportedStateTarget(proposal, semantic),
           ...(transition ? { reportedStateTransition: transition } : {}),
           ...(confirmation ? { reportedStateConfirmation: confirmation } : {}),
       },
@@ -753,16 +904,17 @@ export function materializePendingReportedStateProposals(repository, { agentId, 
     SELECT proposal.id FROM memory_reported_state_proposals proposal
     WHERE proposal.agent_id = ? AND proposal.review_state = 'pending' AND (? = '' OR proposal.action = ?)
       AND (? = '' OR proposal.state_family = ?)
-      AND ((proposal.state_family = 'preference'
+      AND ((proposal.state_family = 'preference' AND proposal.action <> 'dispute'
           AND proposal.result_memory_id IS NULL
           AND json_type(proposal.metadata_json, '$.reportedPreferenceApplication') IS NULL
           AND json_type(proposal.metadata_json, '$.reportedStateReinforcement') IS NULL)
-        OR (proposal.state_family <> 'preference' AND proposal.result_memory_id IS NULL
+        OR ((proposal.state_family <> 'preference' OR proposal.action = 'dispute') AND proposal.result_memory_id IS NULL
           AND json_type(proposal.metadata_json, '$.reportedStateApplication') IS NULL
           AND NOT EXISTS (SELECT 1 FROM memory_nodes memory WHERE memory.agent_id = proposal.agent_id
         AND memory.layer = 'provisional'
         AND json_extract(memory.metadata_json, '$.reportedStateProposalId') = proposal.id
-        AND (proposal.action NOT IN (${[...PENDING_TRANSITION_ACTIONS].map(() => '?').join(',')})
+        AND ((proposal.action NOT IN (${[...PENDING_TRANSITION_ACTIONS].map(() => '?').join(',')})
+          AND NOT (proposal.action='progress_update' AND proposal.state_phase='in_progress'))
           OR memory.status = 'deleted'
             OR json_extract(memory.metadata_json, '$.reportedStateTransition') IS NOT NULL
           OR json_extract(memory.metadata_json, '$.reportedStateConfirmation') IS NOT NULL))))
@@ -781,12 +933,14 @@ export function materializePendingReportedStateProposals(repository, { agentId, 
 }
 
 export function recordStateClosure(repository, proposal, current, close) {
+  const before = readOrganizationInput(repository, proposal.agent_id, [current.id]);
   const closed = close();
   repository.updateMemoryMetadata({ agentId: proposal.agent_id, memoryId: current.id,
-    metadata: { ...current.metadata, reportedStateTransitionId: proposal.id },
+    metadata: { ...closed.metadata, reportedStateTransitionId: proposal.id },
     reason: "Record reported state transition ownership." });
+  finishOrganizationInputMutation(repository, { agentId: proposal.agent_id, before });
   const fields = memory => ({
-    layer: memory.layer, status: memory.status, state_phase: memory.state_phase,
+    layer: memory.layer, status: isCurrentDisputeAnchor(memory) ? 'active' : memory.status, state_phase: memory.state_phase,
     temporal_state: memory.temporal_state, valid_to: memory.valid_to,
     transitionId: memory.metadata?.reportedStateTransitionId || '',
   });
@@ -819,7 +973,7 @@ function finish(repository, proposal, { memory, status, previous }, resolvedBy, 
 
 function rejectUnsafeRootTransition(repository, proposal, current) {
   if (!current || current.state_scope_key !== ROOT_STATE_SCOPE_KEY) return;
-  const changesRootLifecycle = NEW_STATE_ACTIONS.has(proposal.action)
+  const changesRootLifecycle = writesStateVersion(proposal)
     || Boolean(TERMINAL_ACTIONS[proposal.action])
     || proposal.action === "correct_attribution";
   if (!changesRootLifecycle) return;
@@ -861,17 +1015,23 @@ function linkReportedPreferenceScopes(repository, memory, { proposalId, erasing 
     canonicalKey: memory.canonical_key, representationLayer: 'reported',
   };
   const isRoot = memory.state_scope_key === ROOT_STATE_SCOPE_KEY;
-  const root = isRoot ? memory : repository.getCurrentCanonicalMemory({ ...target, stateFamily: 'preference' });
-  if (root?.status !== 'active' || erasing?.has(root.id)) return;
-  const scopes = isRoot ? repository.findCanonicalMemories(target)
+  const root = isRoot ? memory : repository.getCurrentCanonicalMemory({ ...target, stateFamily: 'preference', includeDisputed: true });
+  if (!isCurrentStateVersion(root) || erasing?.has(root.id)) return;
+  const scopes = isRoot ? repository.findCanonicalMemories({ ...target, statuses: ['active', 'disputed'] })
     .filter(state => state.state_family === 'preference' && state.state_scope_key.startsWith('scope:')) : [memory];
   for (const scoped of scopes) {
-    if (erasing?.has(scoped.id)) continue;
+    if (!isCurrentStateVersion(scoped) || scoped.metadata?.memoryDisputeSide || erasing?.has(scoped.id)) continue;
     linkScopedState(repository, scoped, root, {
       proposalId: proposalId || scoped.metadata?.reportedStateProposalId,
       confidence: scoped.confidence, provenance: 'reported-preference-proposal-v1',
     });
   }
+}
+
+function reconcilePromotionAgainstReport(repository, memory, { allowCreate = false } = {}) {
+  if (memory?.state_family !== 'preference' || memory.state_scope_key !== ROOT_STATE_SCOPE_KEY) return;
+  reconcilePreferenceEstablishedPromotion(repository, { ...memoryWorldScope(memory), agentId: memory.agent_id,
+    subjectRole: memory.subject_role, subjectKey: memory.subject_key, canonicalKey: memory.canonical_key }, { allowCreate });
 }
 
 function applyReportedState(repository, proposal, evidence, pending = repository.getMemory(provisionalStateId(proposal)), suspended = null) {
@@ -881,7 +1041,7 @@ function applyReportedState(repository, proposal, evidence, pending = repository
     if (!isRepeatedReportedStateTransition(repository, proposal) || memory.valid_to !== confirmation.validTo) {
       throw new Error('Reported state confirmation changed after review.');
     }
-    attachSelectedEvidence(repository, proposal, memory, evidence);
+    attachSelectedEvidence(repository, proposal, memory, evidence, { confirmation: true });
     return { status: 'reinforced', memory, previous: memory };
   }
   let transition = pending?.metadata?.reportedStateTransition;
@@ -909,6 +1069,20 @@ function applyReportedState(repository, proposal, evidence, pending = repository
   }
   if (!current) throw new Error('Reported state transition lost its reviewed current state.');
 
+  if (proposal.action === 'dispute') {
+    if (!isCurrentStateVersion(current)) {
+      throw new ReportedStateInputChangedError('Dispute requires an open reported state.');
+    }
+    const memory = materialize();
+    attachSelectedEvidence(repository, proposal, memory, evidence);
+    recordMemoryDispute(repository, { anchor: current, side: memory, proposalId: proposal.id, confidence: memory.confidence });
+    refreshMemoryDisputes(repository, proposal.agent_id, [memory.id]);
+    reconcilePromotionAgainstReport(repository, current);
+    enqueueMemoryMaintenanceTasks({ repository, agentId: proposal.agent_id, memoryIds: [memory.id],
+      batchId: `reported-dispute:${proposal.id}`, taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding] });
+    return { status: 'disputed', memory: repository.getMemory(memory.id), previous: repository.getMemory(current.id) };
+  }
+
   if (proposal.action === 'add_scoped_exception') {
     const existingException = repository.getCurrentCanonicalMemory({
       ...reportedProposalWorld(repository, proposal),
@@ -919,6 +1093,7 @@ function applyReportedState(repository, proposal, evidence, pending = repository
       representationLayer: 'reported',
       stateFamily: proposal.state_family,
       stateScopeKey: proposal.proposed_scope_key,
+      includeDisputed: true,
     });
     if (existingException) {
       throw new ReportedStateInputChangedError('This reported-state scope already has a current exception; rebuild against that scope.');
@@ -934,12 +1109,14 @@ function applyReportedState(repository, proposal, evidence, pending = repository
   rejectUnsafeRootTransition(repository, proposal, current);
   if (isReportedPreferenceReinforcement(proposal)) return attachPreferenceSupport(repository, proposal, current, evidence);
 
-  if (SAME_STATE_ACTIONS.has(proposal.action)) {
-    attachSelectedEvidence(repository, proposal, current, evidence, { reuseExisting: true });
-    const draft = readReportedStateDraft(current);
+  if (SAME_STATE_ACTIONS.has(proposal.action) && !isVersionedReportedGoalProgress(proposal)) {
+    attachSelectedEvidence(repository, proposal, current, evidence, { confirmation: true });
+    if (proposal.state_family === 'relationship') return { status: 'reinforced', memory: current, previous: current };
+    const latest = repository.getMemory(current.id);
+    const draft = readReportedStateDraft(latest);
     if (EVIDENCE_FIELDS.some(field => (proposal.draft[field] || []).some(id => !draft[field]?.includes(id)))) {
       repository.updateMemoryMetadata({ agentId: proposal.agent_id, memoryId: current.id,
-        metadata: { ...current.metadata, reportedStateDraft: { ...draft,
+        metadata: { ...latest.metadata, reportedStateDraft: { ...draft,
           ...Object.fromEntries(EVIDENCE_FIELDS.map(field => [field,
             [...new Set([...(draft[field] || []), ...(proposal.draft[field] || [])])]])),
         } }, reason: 'Retain accepted state confirmation evidence.' });
@@ -947,7 +1124,7 @@ function applyReportedState(repository, proposal, evidence, pending = repository
     return { status: proposal.action === 'reinforce' ? 'reinforced' : 'progress-recorded', memory: current, previous: current };
   }
 
-  if (NEW_STATE_ACTIONS.has(proposal.action)) {
+  if (writesStateVersion(proposal)) {
     const memory = materialize();
     attachSelectedEvidence(repository, proposal, memory, evidence);
     if (current.status !== 'superseded') {
@@ -972,8 +1149,9 @@ function applyReportedState(repository, proposal, evidence, pending = repository
 
   const terminal = TERMINAL_ACTIONS[proposal.action];
   if (terminal) {
-    attachSelectedEvidence(repository, proposal, current, evidence);
-    if (isRepeatedReportedStateTransition(repository, proposal)) return { status: 'reinforced', memory: current, previous: current };
+    const repeated = isRepeatedReportedStateTransition(repository, proposal);
+    attachSelectedEvidence(repository, proposal, current, evidence, { confirmation: repeated });
+    if (repeated) return { status: 'reinforced', memory: current, previous: current };
     transition = recordStateClosure(repository, proposal, current, () => repository.closeReportedMemoryState({
       agentId: proposal.agent_id, memoryId: current.id, stateFamily: proposal.state_family,
       statePhase: terminal.statePhase, temporalState: terminal.temporalState,
@@ -1022,14 +1200,14 @@ function applyReportedPreference(repository, proposal, suspended = null) {
     .run(resultMemoryId, JSON.stringify(application), new Date().toISOString(), proposal.agent_id, proposal.id, proposal.review_state);
   if (updated.changes !== 1) throw new Error('Reported preference changed while it was being applied.');
   removeProvisionalState(repository, proposal, 'system', 'Reported preference applied.', memory.id);
-  if (createsVersion && memory.status === 'active') {
+  if (createsVersion && isCurrentStateVersion(memory)) {
     linkReportedPreferenceScopes(repository, memory, { proposalId: proposal.id });
     const maintenance = { repository, agentId: proposal.agent_id, memoryIds: [memory.id] };
-    syncMemoryRelationshipMemberships(maintenance);
     updateAssociationGraph(maintenance);
     enqueueMemoryMaintenanceTasks({ ...maintenance, batchId: `reported-preference:${proposal.id}`,
       taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding, MAINTENANCE_TASK_TYPES.structureProposal] });
   }
+  if (resultMemoryId) reconcilePromotionAgainstReport(repository, memory);
   return { status: 'created', proposal: repository.getReportedStateProposal(proposal.agent_id, proposal.id), memory: resultMemoryId ? memory : null };
 }
 
@@ -1064,7 +1242,7 @@ function recordReportedStateSuspension(repository, proposal, transition, version
   const available = versions.flatMap(({ memory, before }) => {
     const previousVersion = reportedStateVersion(memory);
     if (memory.id === transition.memoryId) return [{ transition: original, previousVersion }];
-    if (!NEW_STATE_ACTIONS.has(proposal.action)) return [];
+    if (!writesStateVersion(proposal)) return [];
     const applied = { ...transition.applied, layer: before.layer, state_phase: before.state_phase };
     return [{ transition: { memoryId: memory.id, before, applied }, previousVersion }];
   });
@@ -1171,12 +1349,12 @@ function undoReportedPreference(repository, proposal, memory, actor, reason, era
     repository.setMemoryDeleted({ agentId: proposal.agent_id, memoryId: memory.id, actor, reason });
   }
   const restored = restorePreviousReportedState(repository, proposal, application?.transition, { actor, reason, erasing })?.memory || null;
-  if (restored?.status === 'active') linkReportedPreferenceScopes(repository, restored, { erasing });
+  if (isCurrentStateVersion(restored)) linkReportedPreferenceScopes(repository, restored, { erasing });
   return restored;
 }
 
 export function appliedReportedStateMemory(repository, proposal, { includeSuspended = false } = {}) {
-  if (proposal.state_family === 'preference') return appliedReportedPreferenceMemory(repository, proposal);
+  if (usesPreferenceApplication(proposal)) return appliedReportedPreferenceMemory(repository, proposal);
   const application = proposal.metadata?.reportedStateApplication;
   if (!application || !proposal.resultMemoryId || proposal.review_state === 'dismissed'
     || (!includeSuspended && proposal.metadata.reportedStateTransitionSuspended)) return null;
@@ -1190,14 +1368,14 @@ export function appliedReportedStateMemory(repository, proposal, { includeSuspen
 
 export function withdrawableReportedStateMemory(repository, proposal) {
   return appliedReportedStateMemory(repository, proposal, { includeSuspended: true })
-    || (proposal.state_family === 'preference' ? suspendedReportedPreferenceMemory(repository, proposal) : null);
+    || (usesPreferenceApplication(proposal) ? suspendedReportedPreferenceMemory(repository, proposal) : null);
 }
 
 export function applyReportedStateProposal(repository, { agentId, proposalId } = {}) {
   return repository.transaction(() => {
     const proposal = repository.getReportedStateProposal(agentId, proposalId);
     if (!proposal || proposal.review_state !== 'pending') throw new Error('Reported state is not awaiting application.');
-    if (proposal.state_family === 'preference') return applyReportedPreference(repository, proposal);
+    if (usesPreferenceApplication(proposal)) return applyReportedPreference(repository, proposal);
     if (proposal.metadata?.reportedStateApplication) return { status: 'existing', proposal,
       memory: appliedReportedStateMemory(repository, proposal) };
     const evidence = reviewedEvidence(repository, proposal);
@@ -1206,7 +1384,7 @@ export function applyReportedStateProposal(repository, { agentId, proposalId } =
     const additive = memory.id === effect.previous?.id;
     const before = readReportedStateDraft(effect.previous);
     const after = readReportedStateDraft(memory);
-    const added = additive ? Object.fromEntries(EVIDENCE_FIELDS
+    const added = additive && proposal.state_family !== 'relationship' ? Object.fromEntries(EVIDENCE_FIELDS
       .map(field => [field, (after[field] || []).filter(id => !before[field]?.includes(id))])) : undefined;
     const application = { status: effect.status,
       ...(!additive ? { version: reportedStateVersion(memory) } : { added }),
@@ -1243,6 +1421,28 @@ export function recoverAutomaticallyReviewedStates(repository, agentId) {
   });
 }
 
+function withdrawRelationshipConfirmation(repository, proposal, memory) {
+  const observations = proposal.metadata.reportedStateEvidenceSnapshot.observations;
+  const sourceIds = observations.flatMap(item => item.sourceFingerprints.map(source => source.id));
+  const evidenceIds = observations.map(item => item.memoryId);
+  const sources = repository.database.prepare(`DELETE FROM memory_sources WHERE memory_id = ?
+    AND source_id IN (SELECT value FROM json_each(?)) AND relation = 'reported_state_reinforce'
+    AND json_extract(metadata_json, '$.reportedStateProposalId') = ?
+    RETURNING source_id AS id, ${reportedStateEvidenceAvailable('memory_sources')} AS available`)
+    .all(memory.id, JSON.stringify(sourceIds), proposal.id);
+  repository.database.prepare(`DELETE FROM memory_edges WHERE agent_id = ? AND from_memory_id = ?
+    AND to_memory_id IN (SELECT value FROM json_each(?)) AND relation = 'supported_by'
+    AND json_extract(metadata_json, '$.reportedStateProposalId') = ?`)
+    .run(proposal.agent_id, memory.id, JSON.stringify(evidenceIds), proposal.id);
+  if (!sources.length) return;
+  const view = executionEventSourceView(repository, proposal.agent_id);
+  if (hasOriginalRelationshipSupport(repository, memory, view) || suspendUnsupportedReportedState(repository, memory)) return;
+  if ((!view || view.memoryIds.has(memory.id))
+    && sources.some(source => source.available && (!view || view.sourceIds.has(source.id)))) {
+    invalidateChangedOrganizationInput(repository, proposal.agent_id, [memory.id]);
+  }
+}
+
 function undoReportedState(repository, proposal, memory, actor, reason) {
   const application = proposal.metadata?.reportedStateApplication;
   if (!memory || !application) return null;
@@ -1250,6 +1450,11 @@ function undoReportedState(repository, proposal, memory, actor, reason) {
     repository.setMemoryDeleted({ agentId: proposal.agent_id, memoryId: memory.id, actor, reason });
     if (memory.status !== 'active' && memory.metadata.reportedStateSuspendedStatus !== 'active') return null;
   } else {
+    if (proposal.state_family === 'relationship' && proposal.action === 'reinforce' && !application.transition) {
+      withdrawRelationshipConfirmation(repository, proposal, memory);
+      return null;
+    }
+    const before = readOrganizationInput(repository, proposal.agent_id, [memory.id]);
     const owner = `json_extract(metadata_json, '$.reportedStateProposalId') = ?`;
     const observation = `json_extract(metadata_json, '$.observationId') AS observationId`;
     const sources = repository.database.prepare(`DELETE FROM memory_sources WHERE memory_id = ? AND ${owner}
@@ -1258,12 +1463,12 @@ function undoReportedState(repository, proposal, memory, actor, reason) {
       RETURNING relation, to_memory_id AS memoryId, ${observation}`).all(proposal.agent_id, memory.id, proposal.id);
     // Legacy applications recorded the owner on their links but not the draft
     // delta. Recover only contributions we can attribute to those links.
-    const additions = application.added || {
+    const additions = proposal.state_family !== 'relationship' && (application.added || {
       evidenceObservationIds: [...sources, ...edges].map(row => row.observationId).filter(Boolean),
       evidenceMemoryIds: edges.filter(row => row.relation === 'supported_by').map(row => row.memoryId),
       evidenceSourceIds: sources.map(row => row.sourceId),
-    };
-    if (Object.values(additions).some(ids => ids.length)) {
+    });
+    if (additions && Object.values(additions).some(ids => ids.length)) {
       const surviving = repository.database.prepare(`SELECT source_id AS sourceId, NULL AS memoryId, ${observation}
         FROM memory_sources WHERE memory_id = ?
         UNION ALL SELECT NULL, to_memory_id, ${observation} FROM memory_edges
@@ -1281,6 +1486,7 @@ function undoReportedState(repository, proposal, memory, actor, reason) {
         metadata: { ...memory.metadata, reportedStateDraft: draft }, actor, reason });
     }
     reconcileReportedStateEvidence(repository, { agentId: proposal.agent_id, resultMemoryIds: [memory.id] });
+    finishOrganizationInputMutation(repository, { agentId: proposal.agent_id, before });
   }
   return restoreWithdrawnReportedState(repository, proposal, application.transition, actor, reason);
 }
@@ -1315,16 +1521,17 @@ export function resolveReportedStateProposal(repository, {
         agentId: normalizedAgentId, proposalId: proposal.id, resolution: 'dismissed', resolvedBy, note,
       });
       removeProvisionalState(repository, proposal, resolvedBy, reason);
-      const reversible = owned && (applied || proposal.state_family !== 'preference' || proposal.action === 'reinforce');
-      const restored = reversible ? (proposal.state_family === 'preference'
+      const reversible = owned && (applied || !usesPreferenceApplication(proposal) || proposal.action === 'reinforce');
+      const restored = reversible ? (usesPreferenceApplication(proposal)
         ? undoReportedPreference(repository, proposal, owned, resolvedBy, reason)
         : undoReportedState(repository, proposal, owned, resolvedBy, reason))
         : restoreWithdrawnReportedState(repository, proposal, transition, resolvedBy, reason);
+      reconcilePromotionAgainstReport(repository, owned, { allowCreate: true });
       return { status: 'dismissed', proposal: resolved, memory: null, restored,
         previous: proposal.previousMemoryId ? repository.getMemory(proposal.previousMemoryId) : null };
     }
 
-    if (proposal.state_family === 'preference') {
+    if (usesPreferenceApplication(proposal)) {
       const result = applied ? { proposal, memory: applied } : applyReportedPreference(repository, proposal);
       if (!result.memory) throw new Error('Reported preference has no active result to confirm.');
       return finish(repository, result.proposal, {

@@ -1,5 +1,6 @@
+import { KINSHIP_ROLE_ALIASES, personRoleCode, personNameTerms } from '@suzu-memory/core';
 export { resolveTemporalQuery } from './temporal-query.mjs';
-import { replaceQuotedText } from './query-text.mjs';
+import { maskQuotedText, replaceQuotedText } from './query-text.mjs';
 
 function normalize(value) {
   return String(value || "").normalize("NFKC").toLowerCase().replace(/’/gu, "'").replace(/\s+/gu, " ").trim();
@@ -18,7 +19,9 @@ function normalizedQueryKey(value) {
 const NAMING_QUESTION_PATTERN = "(?:叫\\s*(?:什么|啥)\\s*(?:名字|名称|名)?|(?:名字|名称|名)\\s*(?:是|叫)\\s*(?:什么|啥))";
 const NAMING_QUESTION_SUFFIX = new RegExp(`${NAMING_QUESTION_PATTERN}$`, "u");
 const NAMING_QUESTION_SPACING = new RegExp(`\\s*${NAMING_QUESTION_PATTERN}`, "gu");
+const LITERAL_FORM_QUESTION_SUFFIX = /(?<=\p{Script=Han})(?:[你您](?:还)?(?:记得|知道))?\s*(?:怎么|咋|如何)(?:拼写|写|读|念|拼)(?:吗|呢|啊|呀|吧)?(?=\s|$)/gu;
 let chineseWordSegmenter;
+const chineseWords = text => (chineseWordSegmenter ||= new Intl.Segmenter('zh', { granularity: 'word' })).segment(text);
 
 function normalizeNamingQuestionSpacing(value) {
   return value.replace(NAMING_QUESTION_SPACING, suffix => suffix.replace(/\s+/gu, ""));
@@ -32,9 +35,8 @@ function stripRecallSubjectPrefix(value) {
   else if (value[offset] === "的") offset++;
   else if (value[offset] === "家") {
     // Bare 家 is possessive only at a word boundary.
-    chineseWordSegmenter ||= new Intl.Segmenter("zh", { granularity: "word" });
     const boundary = offset + 1;
-    for (const segment of chineseWordSegmenter.segment(value)) {
+    for (const segment of chineseWords(value)) {
       const end = segment.index + segment.segment.length;
       if (end < boundary) continue;
       if (end === boundary) offset = boundary;
@@ -51,12 +53,16 @@ const LATIN_WORD_PATTERN = /[\p{Script=Latin}\p{N}][\p{Script=Latin}\p{M}\p{N}_.
 export function boundedOccurrences(text, value) {
   // Apostrophe typography does not change a name. Both replacements preserve
   // UTF-16 offsets, so callers can still slice the original text safely.
-  const term = normalize(value);
-  const searchText = text.replace(/’/gu, "'");
+  return normalizedBoundedOccurrences(text.replace(/’/gu, "'"), normalize(value));
+}
+
+export { normalize as normalizeOccurrenceTerm };
+
+export function normalizedBoundedOccurrences(searchText, term) {
   if (!term) return [];
   const indexes = [];
   let cursor = 0;
-  while (cursor < text.length) {
+  while (cursor < searchText.length) {
     const index = searchText.indexOf(term, cursor);
     if (index < 0) break;
     const before = searchText[index - 1] || "";
@@ -156,8 +162,9 @@ export function recallCorePhrases(query) {
     const english = englishCorePhrase(protectedQuery);
     return english ? [restoreTopics(english)].filter(Boolean) : [];
   }
-  let text = normalizeNamingQuestionSpacing(normalize(protectedQuery)).replace(/[，。！？、,.!?：:；;“”「」『』"'（）()【】\[\]]+/gu, " ");
-  for (const phrase of [
+  let text = normalizeNamingQuestionSpacing(normalize(protectedQuery)).replace(/[，。！？、,.!?：:；;“”「」『』"'（）()【】\[\]]+/gu, " ")
+    .replace(LITERAL_FORM_QUESTION_SUFFIX, ' ');
+  const boilerplate = [
     "聊了些什么", "聊了什么", "聊过什么", "聊什么", "做了些什么", "干了些什么", "做了什么", "干了什么", "发生了什么", "有什么事情",
     "有什么事", "干啥了", "做啥了", "干什么", "做什么", "去了哪里", "去哪里了",
     "当时说了什么", "原话怎么说", "说过什么关于", "说过什么", "我是怎么说的", "我怎么说的", "怎么说的", "你为什么会觉得", "你为什么觉得", "为什么会觉得", "为什么觉得", "你为什么会认为", "你为什么认为", "为什么会认为", "为什么认为", "为什么会判断", "为什么判断", "为什么会说", "为什么说", "为什么会", "为什么", "为何", "怎么会",
@@ -171,7 +178,10 @@ export function recallCorePhrases(query) {
     "多久以前", "多久之前", "哪一天", "哪天", "几号", "上一次", "上次", "那一次", "那次",
     "那句话", "这句话", "那一句", "这一句", "那句", "这句",
     "之前", "以前", "当时", "后来", "结果", "经过", "记得", "回忆", "发生", "原话", "关于", "的话",
-  ]) text = text.replaceAll(phrase, " ");
+  ];
+  const short = new Set(boilerplate.filter(phrase => phrase.length < 3));
+  for (const phrase of boilerplate) if (!short.has(phrase)) text = text.replaceAll(phrase, ' ');
+  text = [...chineseWords(text)].map(({ segment }) => short.has(segment) ? ' ' : segment).join('');
   const phrases = text.split(/\s+/u)
     .map((part) => stripRecallSubjectPrefix(part)
       .replace(/^(?:去过|去)/u, "")
@@ -189,6 +199,37 @@ export function recallCorePhrases(query) {
 export function planVectorQuery(query) { return { text: normalize(retrievalQueryText(query)), source: 'original' }; }
 
 const STOP_CHARACTERS = new Set("我你他她它的是了在和也就都还又把被有去来吗呢啊呀吧这那".split(""));
+const QUESTION_WORDS = new Set(['为什么', '为何', '什么', '怎么', '怎样', '如何', '哪个', '哪些', '哪里', '是否', '谁',
+  '啥', '在哪', '在哪儿', '怎么回事']);
+const DISCOURSE_WORDS = new Set(['刚才', '最近', '帮我', '一下', '有没有', '一下子', '分别', '通常', '来着',
+  '一遍', '个', '回', '次', '遍', '哪', '哪儿']);
+
+export function segmentedRecallTerms(value) {
+  const text = normalize(value);
+  const terms = [...chineseWords(text)].filter(part => part.isWordLike && /^\p{Script=Han}+$/u.test(part.segment))
+    .map(part => ({ ...part, word: part.segment }));
+  const usable = ({ word }) => !QUESTION_WORDS.has(word) && !DISCOURSE_WORDS.has(word)
+    && !/^第[一二三四五六七八九十百零\d]+(?:次|回|遍)?$/u.test(word)
+    && ![...word].every(character => STOP_CHARACTERS.has(character));
+  const result = (text.match(LATIN_WORD_PATTERN) || []).map(term => normalizeEnglishLexicalTerm(term)).filter(Boolean);
+  const compounds = [];
+  for (const [index, part] of terms.entries()) {
+    if (!usable(part)) continue;
+    const { word } = part;
+    if (Array.from(word).length >= 2) result.push(word);
+    // Names and compounds can straddle more than one dictionary boundary.
+    // Use whole adjacent words and stop at a separator or question word.
+    let compound = word;
+    for (let next = index + 1; next < terms.length; next++) {
+      const continuation = terms[next];
+      if (!usable(continuation) || continuation.index !== part.index + compound.length) break;
+      compound += continuation.word;
+      if (Array.from(compound).length > 4) break;
+      compounds.push(compound);
+    }
+  }
+  return [...new Set([...result.sort((a, b) => b.length - a.length), ...compounds.sort((a, b) => b.length - a.length)])];
+}
 
 function lexicalTextTerms(value, allowStopWords = false) {
   const text = normalize(value);
@@ -287,10 +328,19 @@ function englishDocumentForms(document, allowedWords) {
     .flatMap(term => ENGLISH_STOP_WORDS.has(term) ? [term] : englishTermForms(term)));
 }
 
-export function prepareLexicalQuery(query, { personNames = [] } = {}) {
+export function prepareLexicalQuery(query, { personNames = [], roleNames = [] } = {}) {
   query = retrievalQueryText(query);
   const phrases = recallCorePhrases(query);
   const queryText = phrases.length ? phrases.join(" ") : query;
+  // A multiline or multi-sentence request may have a complete short topic of
+  // its own. An embedded two-character word in a longer clause is insufficient.
+  const clauses = [...maskQuotedText(query).matchAll(/[^\r\n。！？!?；;]+/gu)]
+    .filter(match => match[0].trim());
+  const exactShortTopics = clauses.length > 1 ? clauses.flatMap(match => {
+    const clause = query.slice(match.index, match.index + match[0].length);
+    const [topic, extra] = recallCorePhrases(clause);
+    return !extra && /^\p{Script=Han}{2}$/u.test(topic || '') ? [topic] : [];
+  }) : [];
   const literalTopics = [];
   replaceQuotedText(query, quote => { literalTopics.push(normalize(quote.slice(1, -1))); return quote; });
   const literalTerms = literalTopics.flatMap(topic => lexicalTextTerms(topic, true));
@@ -304,14 +354,18 @@ export function prepareLexicalQuery(query, { personNames = [] } = {}) {
   const normalizedQuery = normalize(queryText).replace(/[^\p{L}\p{N}]+/gu, '');
   const text = normalize(queryText);
   const ignoredSpans = [];
-  const ignoredLabels = [...personNames.map(normalize).filter(name => name.length >= 2),
-    ...['为什么', '为何', '什么', '怎么', '怎样', '如何', '哪个', '哪些', '哪里', '是否', '谁']
-      .filter(label => !literalTopics.some(topic => topic.includes(label)))];
-  for (const name of new Set(ignoredLabels)) {
+  const plainOffset = at => text.slice(0, at).replace(/[^\p{L}\p{N}]+/gu, '').length;
+  for (const { segment, index } of chineseWords(text)) {
+    if (QUESTION_WORDS.has(segment) && !literalTopics.some(topic => topic.includes(segment))) {
+      ignoredSpans.push({ start: plainOffset(index), length: segment.length });
+    }
+  }
+  const subjectLabels = new Set([...personNames.map(normalize).filter(name => name.length >= 2), ...roleNames.map(normalize).filter(Boolean)]);
+  for (const name of subjectLabels) {
     const occurrences = /[a-z]/u.test(name) ? boundedOccurrences(text, name)
       : [...text.matchAll(new RegExp(name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))].map(match => match.index);
     for (const at of occurrences) {
-      ignoredSpans.push({ start: text.slice(0, at).replace(/[^\p{L}\p{N}]+/gu, '').length,
+      ignoredSpans.push({ start: plainOffset(at),
         length: name.replace(/[^\p{L}\p{N}]+/gu, '').length });
     }
   }
@@ -323,10 +377,19 @@ export function prepareLexicalQuery(query, { personNames = [] } = {}) {
   })));
   const topicTermSet = new Set(termSpans.filter(span => span.scoringStarts.length).map(span => span.term));
   const topicTerms = Object.freeze(queryTerms.filter(term => topicTermSet.has(term)));
-  if (!topicTerms.length && personNames.length) return prepareLexicalQuery(query);
-  const englishForms = Object.freeze(Object.fromEntries(queryTerms.filter(term => /^\p{Script=Latin}/u.test(term))
+  if (!topicTerms.length && (personNames.length || roleNames.length)) {
+    return Object.freeze({ ...prepareLexicalQuery(query), subjectOnly: true });
+  }
+  const englishForms = Object.freeze(Object.fromEntries(queryTerms.filter(term => /^[\p{Script=Latin}\p{N}]/u.test(term))
     .map(term => [term, Object.freeze(ENGLISH_STOP_WORDS.has(term) ? [term] : englishTermForms(term))])));
-  return Object.freeze({ queryTerms, normalizedQuery, termSpans, topicTerms, englishForms });
+  const eligible = new Uint8Array(normalizedQuery.length);
+  for (const { term, width, scoringStarts } of termSpans) for (const start of scoringStarts) {
+    if (englishForms[term]) eligible[start] = 1;
+    else eligible.fill(1, start, start + width);
+  }
+  const eligibleWidth = eligible.reduce((total, value) => total + value, 0);
+  return Object.freeze({ queryTerms, normalizedQuery, termSpans, topicTerms, englishForms, eligibleWidth,
+    exactShortTopics: Object.freeze(exactShortTopics) });
 }
 
 export function lexicalScore(query, document) {
@@ -341,6 +404,7 @@ export function lexicalScore(query, document) {
   let admissionOverlap = 0;
   const occupied = new Uint8Array(normalizedQuery.length);
   const selected = new Set();
+  let coveredWidth = 0, shortWidth = 0;
   const spans = prepared.termSpans || lexicalTermSpans(queryTerms, normalizedQuery);
   for (const { term, width = term.length, starts, scoringStarts = starts } of spans) {
     const forms = prepared.englishForms?.[term];
@@ -352,6 +416,8 @@ export function lexicalScore(query, document) {
     const start = scoringStarts.find(at => !occupied.subarray(at, at + width).some(Boolean));
     if (start === undefined) continue;
     occupied.fill(1, start, start + width);
+    coveredWidth += forms ? 1 : width;
+    if (width < 3) shortWidth += forms ? 1 : width;
     selected.add(term);
     score += Math.max(1, Array.from(term).length - 1);
   }
@@ -364,10 +430,65 @@ export function lexicalScore(query, document) {
     && (!englishWords || queryTerms.every(term => !prepared.englishForms?.[term]
       || prepared.englishForms[term].some(form => englishWords.has(form))));
   if (exactPhrase) { score += 8; admissionScore += 8; }
-  return { score, overlap, exactPhrase, queryTerms, matchedTerms, admissionScore, admissionOverlap };
+  const denominator = Math.max(1, prepared.eligibleWidth ?? normalizedQuery.length);
+  return { score, overlap, exactPhrase, queryTerms, matchedTerms, admissionScore, admissionOverlap,
+    coverage: coveredWidth / denominator, shortCoverage: shortWidth / denominator };
 }
 
 export function lexicalCoverage(match) {
   return match.exactPhrase ? 1
-    : Math.min(1, match.overlap / Math.max(1, match.queryTerms.length));
+    : Math.min(1, match.coverage ?? match.overlap / Math.max(1, match.queryTerms.length));
+}
+
+const parents = new Set(['爸妈', '父母']);
+const roleCode = value => PERSON_ROLE_TERMS.has(value) ? personRoleCode(value) : '';
+const PERSON_ROLE_TERMS = new Set([...KINSHIP_ROLE_ALIASES.values()].flat());
+function holderBefore(text, start) {
+  const prefix = text.slice(0, start);
+  if (/(?:我(?:家)?的?\s*|\bmy\s+)$/u.test(prefix)) return { owner: 'speaker' };
+  if (/(?:你(?:家)?的?\s*|\byour\s+)$/u.test(prefix)) return { owner: 'addressee' };
+  const possessive = /(?:的|['’]s)\s*$/u.exec(prefix);
+  if (possessive) return { owner: 'named', before: prefix.slice(0, possessive.index).trimEnd(), ownerEnd: start };
+  if (/(?:[他她它](?:们)?\s*|\b(?:his|her|their)\s+)$/u.test(prefix)) return null;
+  return { owner: 'bare' };
+}
+
+export function queryRoleMentions(query) {
+  const text = maskQuotedText(query);
+  const segments = [...chineseWords(text)].filter(word => word.isWordLike);
+  const result = [];
+  for (let index = 0; index < segments.length; index++) {
+    const word = segments[index];
+    let label = word.segment;
+    const prefix = /^(?:[我你](?:家)?的?)(?=.)/u.exec(label)?.[0] || '';
+    if (prefix) label = label.slice(prefix.length);
+    const start = word.index + prefix.length;
+    const next = segments[index + 1];
+    if ((label === '爸' && next?.segment === '妈' || label === '父' && next?.segment === '母')
+      && next.index === start + label.length) {
+      label += next.segment;
+      index++;
+    }
+    if (!parents.has(label) && !roleCode(label)) continue;
+    const holder = holderBefore(text, start);
+    if (!holder) continue;
+    if (parents.has(label)) {
+      result.push({ ...holder, role: 'father', label: label[0], lexicalLabel: label, start, end: start + 1 },
+        { ...holder, role: 'mother', label: label[1], lexicalLabel: label, start: start + 1, end: start + 2 });
+    } else {
+      result.push({ ...holder, role: roleCode(label), label, lexicalLabel: label, start, end: start + label.length });
+    }
+  }
+  return result;
+}
+
+
+export function personQueryNames(query) {
+  const text = normalize(maskQuotedText(query));
+  const names = new Set([text, ...recallCorePhrases(text), ...segmentedRecallTerms(text), ...personNameTerms(text)]);
+  for (const mention of queryRoleMentions(text)) if (mention.owner === 'named') {
+    const clause = mention.before.split(/[，。！？、,.!?：:；;\n]/u).at(-1);
+    for (const { index } of chineseWords(clause)) names.add(clause.slice(index));
+  }
+  return [...names].filter(Boolean);
 }

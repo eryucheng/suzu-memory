@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { MemoryRepository, openMemoryDatabase, createPersonTextAccessor } from '@suzu-memory/core';
+import { fitRecallRecords } from '@suzu-memory/retriever';
 import { createMemorySearchSession } from '@suzu-memory/service';
 import { answerWithMemoryTools } from '../src/memory-tool-answer.mjs';
 
@@ -73,4 +75,69 @@ test('a batch of tool calls cannot exceed the search-call limit', async () => {
   assert.equal(reads, 2);
   assert.equal(result.search.calls, 2);
   assert.equal(result.messages.filter(message => message.role === 'tool').length, 3);
+});
+
+function pagingFixture(t) {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'page-test';
+  const user = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'reader', displayName: '读者甲' }).entity;
+  const companion = repository.ensureActorEntity({ agentId, actorRole: 'agent', actorKey: 'agent', displayName: '助手乙' }).entity;
+  return { repository, agentId, user, companion };
+}
+
+test('tool paging keeps a stable number domain, and each page only includes visible people', async t => {
+  const { repository, agentId, user, companion } = pagingFixture(t);
+  const prefix = '人物甲订了票。' + '甲'.repeat(46);
+  const text = prefix + '人物乙办理了退款。';
+  const document = { text, personSpans: [{ start_utf16: 0, end_utf16: 3, entity_id: user.id },
+    { start_utf16: prefix.length, end_utf16: prefix.length + 3, entity_id: companion.id }] };
+  const offsets = [];
+  const memory = { agentId, withRepository: read => read(repository), async search(_, options) {
+    offsets.push(options.options.recordOffsets.ticket?.offset || 0);
+    return { status: 'ready', records: [{ memoryId: 'ticket', textVersion: '1', sourceTextLength: text.length,
+      textOffset: offsets.at(-1), document }] };
+  } };
+  const session = createMemorySearchSession({ maximumContextChars: 112, maximumSearches: 6, memory });
+  t.after(() => session.close());
+  const first = await session.execute({ query: '门票' });
+  assert.match(first.text, /⟦P1⟧订了票/u);
+  assert.match(first.text, /"P1":\["用户","读者甲"\]/u);
+  assert.doesNotMatch(first.text, /助手乙/u);
+  const pages = [];
+  for (let index = 0; index < 5; index++) {
+    const page = await session.execute({ query: '门票', anchors: ['m1'] });
+    assert.ok(page.text.length <= 112);
+    pages.push(page);
+    if (page.records[0]?.nextOffset === null) break;
+  }
+  const last = pages.at(-1);
+  assert.match(last.text, /⟦P2⟧办理了退款/u);
+  assert.match(last.text, /"P2":\["助手","助手乙"\]/u);
+  assert.doesNotMatch(last.text, /读者甲/u);
+  assert.equal(session.decodeReply('⟦P2⟧帮⟦P1⟧退款。P20、P2-Max、\\⟦P1\\⟧'), '助手乙帮读者甲退款。P20、P2-Max、⟦P1⟧');
+  assert.ok(offsets[1] > 0 && first.text.length <= 112);
+  const fresh = createMemorySearchSession({ maximumContextChars: 112, memory });
+  assert.match((await fresh.execute({ query: '门票' })).text, /⟦P1⟧/u);
+  fresh.close();
+});
+
+test('record paging splits ordinary graphemes and treats a declared person range as one atom', () => {
+  const prefix = 'P2-Max、P20、⟦、👩🏽‍🔧、';
+  const text = prefix + '未命名人物办理退款。';
+  const end = prefix.length + '未命名人物'.length;
+  const document = { text, personSpans: [{ start_utf16: prefix.length, end_utf16: end, entity_id: 'target' }] };
+  const label = '记忆编号：ticket\n';
+  const accessor = createPersonTextAccessor(document);
+  for (let budget = 0; budget <= text.length + 2; budget++) {
+    const fitted = fitRecallRecords([{ memoryId: 'ticket', document }], label.length + budget);
+    assert.ok(fitted.text.length <= label.length + budget);
+    if (!fitted.records.length) continue;
+    const offset = fitted.records[0].nextOffset ?? text.length;
+    assert.ok(accessor.boundaries.includes(offset));
+    assert.equal(fitted.text.slice(label.length).replace(/…$/u, ''), text.slice(0, offset));
+  }
+  const cut = fitRecallRecords([{ memoryId: 'ticket', document }], label.length + prefix.length + 3);
+  assert.equal(cut.records[0].nextOffset, prefix.length);
+  assert.equal(cut.text, label + prefix + '…');
 });

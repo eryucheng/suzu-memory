@@ -146,7 +146,7 @@ test('vague topic recall preserves the caller’s full query for semantic search
 
 test('topicless recent recall returns local dated memories in reverse date order', async t => {
   const recall = fixture(t, [
-    { id: 'old', eventDate: '2026-09-13' }, { id: 'recent', eventDate: '2026-10-20' },
+    { id: 'old', eventDate: '2026-09-13', importance: 1 }, { id: 'recent', eventDate: '2026-10-20', importance: 0.1 },
     { id: 'newest', eventDate: '2026-10-22', content: '讨论过猫咪。' },
     { id: 'future', eventDate: '2026-12-01' },
   ]);
@@ -154,8 +154,16 @@ test('topicless recent recall returns local dated memories in reverse date order
   assert.deepEqual(recent.candidates.map(c => c.memoryId), ['newest', 'recent']);
   assert.match(recent.context, /2026-10-22/);
   assert.match(recent.context, /2026-10-20/);
-  const latest = await recall('上次聊过灯塔博物馆吗');
-  assert.ok(latest.candidates.some(c => c.memoryId === 'recent'));
+  const latest = await recall('上次聊过灯塔博物馆吗', { maximumContextMemories: 1 });
+  const typedLatest = await recall('上次聊过灯塔博物馆吗', { maximumContextMemories: 1 },
+    { time: { order: 'latest', topic: '灯塔博物馆' } });
+  for (const result of [latest, typedLatest]) {
+    assert.equal(result.candidates[0].memoryId, 'recent');
+    assert.ok(result.candidates.find(c => c.memoryId === 'old').score > result.candidates[0].score);
+    assert.ok(!result.candidates.some(c => c.memoryId === 'future'));
+    assert.deepEqual(result.records.map(record => record.memoryId), ['recent']);
+  }
+  assert.equal(typedLatest.temporal.source, 'tool-arguments');
 });
 
 test('raw evidence retains ordinary matches when an exact date is only a bonus', async t => {

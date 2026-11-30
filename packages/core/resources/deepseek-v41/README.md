@@ -1,0 +1,1 @@
+Tokenizer data from [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/main), distributed under the accompanying MIT license. `tokenizer.json.gz` contains the upstream `tokenizer.json` (uncompressed SHA-256 `c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b`).

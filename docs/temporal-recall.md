@@ -2,7 +2,13 @@
 
 日期统一使用 `MemoryService` 的 `defaults.retrieval.timeZone`，默认 `Asia/Shanghai`。同一配置用于抽取输入、片段日期合并、结构候选、偏好证据日期与召回。数据库保留原始时间戳；已有的 `YYYY-MM-DD` 日历日期保持其字面含义。
 
-## 时间解析
+## 模型检索工具
+
+`suzu_memory_search` 的 `query` 保存完整问题。日历条件由模型填在 `time`，程序用查询时钟和检索时区换算。区间的起点使用与单日相同的字段，`through` 填结束日或周期，包含末日。例如「下周三到周五」使用 `{"unit":"week","offset":1,"weekday":3,"through":{"unit":"week","offset":1,"weekday":5},"topic":""}`。已知完整日期用 `date` 填 `YYYY-MM-DD`。`order: "latest"` 表示「上次」，`order: "recent"` 表示「最近」。
+
+`topic` 填去掉时间条件后要查的人或事。有话题时按话题召回，再应用时间排序。空话题直接查日期，无需生成查询向量。模型工具的 `time` 缺失、为 `null` 或无法计算时，完整 `query` 直接走普通检索。其他接入可用 `MemoryService.search(query, { time, now })`、HTTP `POST /v1/search` 的 `time` 或宿主 `recall.time`。直接调用这些接口时，省略 `time` 沿用文本时间解析。
+
+## 文本时间解析
 
 `resolveTemporalQuery(query, now, timeZone)` 返回 `matched`、`expression`、`remainingQuery`、`precision`、`coreWindow`、`toleranceWindow` 与 `ordering`。窗口包含 `startDate`、`endDate`，边界均为本地日期且包含端点。顶层 `startDate`、`endDate` 对应核心窗口；无窗口时为 `null`。
 
@@ -55,4 +61,4 @@
 
 没有话题的“以前／之前／很久以前”不设置日期截止点，而是覆盖不同历史时期：先取重要度最高的记忆，同重要度取较早者，再依次选择与已选日期距离最大的记忆，优先填满现有候选与上下文名额。这样密集的新对话不会占满所有位置。有话题时仍按话题相关性召回，不使用历史覆盖排序。
 
-事件比较 `event_date`，缺失时比较 `event_start` 的本地日期；状态比较 `known_at`，缺失时使用 `valid_from`；原话比较发言时间的本地日期。上下文保留实际日期，状态记录日期与状态生效时间分别说明。
+事件比较 `event_date`，缺失时比较 `event_start` 的本地日期。日期待定的事件范围须被查询范围完整覆盖才算日期匹配。明确持续的事件在重叠日期即可匹配。状态比较 `known_at`，缺失时使用 `valid_from`。原话比较发言时间的本地日期。上下文保留实际日期，状态记录日期与状态生效时间分别说明。

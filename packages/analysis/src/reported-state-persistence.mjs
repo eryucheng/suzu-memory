@@ -82,7 +82,7 @@ export function proposeReportedStateFromReview({
     consideredObservationIds = additions.map(item => item.id);
     if (!consideredObservationIds.includes(selectedObservationId)) selectedObservationId = consideredObservationIds[0];
     proposedState = { ...proposedState, evidenceObservationIds: consideredObservationIds,
-      evidenceMemoryIds: [...new Set(additions.map(item => item.memoryId))],
+      evidenceMemoryIds: [...new Set(additions.map(item => item.memoryId ?? item.memory_id))],
       evidenceSourceIds: [...new Set(additions.flatMap(item => item.sourceIds))] };
   }
   const normalizedReviewVersion = clean(reviewVersion);
@@ -122,7 +122,7 @@ export function proposeReportedStateFromReview({
       truthBoundary: reviewResult.truthBoundary || {},
     },
   });
-  const application = proposal.review_state === 'pending' && stateFamily !== 'preference'
+  const application = proposal.review_state === 'pending' && stateFamily !== 'preference' && action !== 'dispute'
     ? applyAutomaticReportedState({ repository, agentId: snapshot.agentId, proposalId: proposal.id })
     : null;
   const applied = application?.resolution

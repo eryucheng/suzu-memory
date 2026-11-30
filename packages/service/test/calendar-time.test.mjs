@@ -3,9 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildPreferenceEvidenceSnapshot, simulatePreferenceFormation } from '@suzu-memory/analysis';
+import { buildPreferenceEvidenceSnapshot, preferenceProofCounts } from '@suzu-memory/analysis';
 import { proposeStructuresForBatch } from '@suzu-memory/structurer';
-import { DEFAULT_PREFERENCE_FORMATION_POLICY } from '../../analysis/src/inferred-preference.mjs';
 import { createMemoryService } from '../src/index.mjs';
 
 for (const [timeZone, timestamp, day] of [
@@ -49,12 +48,10 @@ for (const [timeZone, timestamp, day] of [
     assert.deepEqual(structure.rejected, []);
     assert.equal(structure.proposed.length, 1);
     assert.equal(repository.getMemory(structure.proposed[0].result_memory_id).event_date, day);
-    const preview = simulatePreferenceFormation({ timeZone: repository.timeZone,
-      subjectRole: 'user', subjectKey: 'user', canonicalKey: 'user:preference:cats',
-      policy: DEFAULT_PREFERENCE_FORMATION_POLICY, evidence: [{ memoryId: 'morning-a',
-        evidenceGroupId: 'group-a', contextId: `day:${day}`, subjectRole: 'user', subjectKey: 'user',
-        eventTime: timestamp, signal: 'explicit_preference', confidence: 0.95 }] });
-    assert.equal(preview.evidence[0].day, day);
+    const sameDay = timeZone === 'Asia/Shanghai' ? '2026-10-22T03:30:00Z' : '2026-08-03T23:30:00Z';
+    const proof = preferenceProofCounts([{ evidenceGroupId:'a',observedAt:timestamp,signal:'active_choice' },
+      { evidenceGroupId:'b',observedAt:sameDay,signal:'active_choice'}],repository.timeZone);
+    assert.equal(proof.distinctSupportDays,1);
   });
   assert.equal(service.withRepository(repository => repository.getMemory('episode').event_date, { readOnly: true }), day);
 });

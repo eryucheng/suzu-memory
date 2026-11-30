@@ -1,0 +1,18 @@
+export const KINSHIP_ROLE_ALIASES = new Map([
+  ['mother', ['母亲', '妈妈', '妈', 'mother', 'mom', 'mum']],
+  ['father', ['父亲', '爸爸', '爸', 'father', 'dad']],
+  ['stepmother', ['继母', '继妈', 'stepmother', 'stepmom']],
+  ['stepfather', ['继父', '继爸', 'stepfather', 'stepdad']],
+  ['paternal grandmother', ['祖母', '奶奶']],
+  ['paternal grandfather', ['祖父', '爷爷']],
+  ['maternal grandmother', ['外祖母', '外婆', '姥姥']],
+  ['maternal grandfather', ['外祖父', '外公', '姥爷']],
+  ['older brother', ['哥哥', '哥', '大哥']],
+  ['younger brother', ['弟弟', '弟']],
+  ['older sister', ['姐姐', '姐']],
+  ['younger sister', ['妹妹', '妹']],
+  ['older male cousin', ['表哥']],
+  ['younger male cousin', ['表弟']],
+  ['older female cousin', ['表姐']],
+  ['younger female cousin', ['表妹']],
+]);

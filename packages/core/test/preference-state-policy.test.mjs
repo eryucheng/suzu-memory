@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import os from 'node:os';
+import path from 'node:path';
 import test from "node:test";
+import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
 
 import {
   MemoryRepository,
+  appliedPreferenceStateMemory,
   openMemoryDatabase,
   proposePreferenceState,
   resolvePreferenceStateProposal,
@@ -18,6 +22,7 @@ function evidenceMemory(repository, {
   content,
   source,
   occurredAt,
+  world,
 } = {}) {
   const sourceRecord = repository.upsertSource({
     agentId: "agent-test",
@@ -36,6 +41,7 @@ function evidenceMemory(repository, {
     subjectRole: "user",
     subjectKey: "user",
     reality: "real",
+    ...world,
     evidenceMode: "observed",
     temporalState: "historical",
     eventStart: occurredAt,
@@ -62,6 +68,28 @@ function label(evidence, signal, direction, overrides = {}) {
     ...overrides,
   };
 }
+
+test('v63 preserves ownership and dismissal of a materialized inferred preference', () => {
+  const filename = path.join(createTestDirectory(path.join(os.tmpdir(), 'preference-v63-')), 'memory.db');
+  const database = closeAfterTests(openMemoryDatabase(filename));
+  const repository = new MemoryRepository(database);
+  const agentId = 'agent-test';
+  const choice = evidenceMemory(repository, { id: 'dusk-puzzle-choice', content: 'The character chose the astronomy puzzle.',
+    source: 'I chose the astronomy puzzle.', occurredAt: '2026-07-10T12:00:00.000Z',
+    world: { reality: 'fictional', worldId: 'novel', worldFrame: 'physical' } });
+  const proposal = proposePreferenceState(repository, { agentId, subjectRole: 'user', subjectKey: 'user',
+    canonicalKey: 'user:preference:astronomy-puzzles', subjectLabel: 'Player', objectLabel: 'Astronomy puzzles',
+    proposedLevel: 'selection_tendency', previewStatus: 'selection-tendency', policyVersion: 'preference-test-v1',
+    evidence: [label(choice, 'active_choice', 'support')] });
+  assert.equal(appliedPreferenceStateMemory(repository, proposal)?.world_frame, 'physical');
+  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  const repo = new MemoryRepository(closeAfterTests(openMemoryDatabase(filename)));
+  const upgraded = repo.getPreferenceStateProposal(agentId, proposal.id);
+  const result = appliedPreferenceStateMemory(repo, upgraded);
+  assert.deepEqual([result?.id, result?.world_frame], [proposal.resultMemoryId, 'fictional']);
+  resolvePreferenceStateProposal(repo, { agentId, proposalId: proposal.id, action: 'dismiss' });
+  assert.equal(repo.getMemory(result.id).status, 'deleted');
+});
 
 function currentStablePreference(repository) {
   return repository.upsertMemory({

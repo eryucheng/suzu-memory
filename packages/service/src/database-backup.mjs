@@ -340,7 +340,7 @@ function rebindAgentScope(database, { sourceAgentId, targetAgentId }) {
     // Deferring them lets every scoped table move in one atomic transaction.
     database.exec("PRAGMA defer_foreign_keys = ON");
     for (const { table, columns } of tables) {
-      if (!columns.some((column) => column.name === "agent_id")) continue;
+      if (table === "association_graph_changes" || !columns.some((column) => column.name === "agent_id")) continue;
       const quotedTable = sqlIdentifier(table);
       const quotedAgentId = sqlIdentifier("agent_id");
       database.prepare(`
@@ -370,6 +370,12 @@ function rebindAgentScope(database, { sourceAgentId, targetAgentId }) {
       const participantsJson = JSON.stringify(participants);
       if (hash !== input.input_hash || participantsJson !== input.participants_json) updateInput.run(hash, participantsJson, input.id, target);
     }
+    // Rebinding edges can already have queued the same changes under the target Agent.
+    database.prepare(`
+      INSERT OR IGNORE INTO association_graph_changes (agent_id, scope, value)
+      SELECT ?, scope, value FROM association_graph_changes WHERE agent_id = ?
+    `).run(target, source);
+    database.prepare("DELETE FROM association_graph_changes WHERE agent_id = ?").run(source);
     for (const trigger of immutableTriggers) database.exec(trigger.sql);
     const violations = database.prepare("PRAGMA foreign_key_check").all();
     if (violations.length) {

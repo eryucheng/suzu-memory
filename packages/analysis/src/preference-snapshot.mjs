@@ -1,9 +1,10 @@
-import { commonMemoryWorld, isCurrentEvidenceSource, memoryWorldScope } from '@suzu-memory/core';
+import { commonMemoryWorld, evidenceSourceSpeakerIdentity, extractedMemoryWorld, isCurrentEvidenceSource,
+  memoryWorldScope, memoryWorldsCompatible, preferenceEvidenceContext } from '@suzu-memory/core';
 import { stateAnalysisBudgetError } from "./request-budget.mjs";
-import { analysisEvidenceOutputLanguage, SOURCE_RECORD_OUTPUT_LANGUAGE } from './source-material.mjs';
-import { createHash } from "node:crypto";
+import { analysisEvidenceOutputLanguage, SOURCE_RECORD_OUTPUT_LANGUAGE, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
+import { DEFAULT_MEMORY_TIME_ZONE, DIRECT_INGESTION_MEMORY_KINDS, executionEventSourceView, modelCalendarFields } from "@suzu-memory/core";
 
-import { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, DIRECT_INGESTION_MEMORY_KINDS, executionEventSourceView, modelCalendarFields } from "@suzu-memory/core";
+export { currentPreferenceBehavior, preferenceEvidenceContext, preferenceObservationProof } from '@suzu-memory/core';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -26,17 +27,6 @@ function requireCompleteText(value, maximum, label) {
   return text;
 }
 
-function dayOf(value, timeZone) {
-  const text = clean(value);
-  if (/^\d{4}-\d{2}-\d{2}$/u.test(text)) return text;
-  return dateKeyInTimeZone(text, timeZone);
-}
-
-function stableSourceGroup(sourceIds) {
-  const signature = [...sourceIds].sort().join("\u001f");
-  return `sources:${createHash("sha256").update(signature).digest("hex").slice(0, 24)}`;
-}
-
 function episodeIdsForMemory(repository, agentId, memoryId, sourceView) {
   const graph = repository.expand(agentId, [memoryId], {
     maxDepth: 1,
@@ -48,33 +38,6 @@ function episodeIdsForMemory(repository, agentId, memoryId, sourceView) {
     .filter((memory) => memory.id !== memoryId && memory.kind === "episode" && memory.status === "active")
     .map((memory) => memory.id)
     .sort();
-}
-
-export function preferenceEvidenceContext(memory, sources, episodeIds, timeZone) {
-  if (episodeIds.length) {
-    const id = `episode:${episodeIds[0]}`;
-    return { evidenceGroupId: id, contextId: id, contextBasis: "reviewed-episode" };
-  }
-  const sourceIds = sources.map((source) => source.id).sort();
-  const evidenceGroupId = sourceIds.length ? stableSourceGroup(sourceIds) : `memory:${memory.id}`;
-  const spaces = uniqueStrings(sources.map(source =>
-    (source.metadata?.eventMetadata?.eventSource || source.metadata?.eventSource)?.spaceId));
-  if (spaces.length === 1) {
-    return { evidenceGroupId, contextId: `space:${spaces[0]}`, contextBasis: "interaction-space" };
-  }
-  const memoryTime = modelCalendarFields(memory, ['eventDate', 'eventStart'], sources);
-  const sourceTimes = sources.map(source => modelCalendarFields(source, ['occurredAt', 'knownAt']));
-  const contextDay = dayOf(
-    memoryTime.eventDate || memoryTime.eventStart
-      || sourceTimes.find(source => source.occurredAt)?.occurredAt
-      || sourceTimes.find(source => source.knownAt)?.knownAt,
-    timeZone,
-  );
-  return {
-    evidenceGroupId,
-    contextId: contextDay ? `day:${contextDay}` : "",
-    contextBasis: contextDay ? "natural-day" : "unknown",
-  };
 }
 
 function unifyEpisodeContextGroups(memories) {
@@ -143,6 +106,7 @@ export function buildPreferenceEvidenceSnapshot({
   allowUtteranceEvidence = false,
   allowedSourceIds = [],
   analysisRequestId = "",
+  world: requestedWorld = null,
 } = {}) {
   if (!repository) throw new Error("Preference evidence snapshot requires a repository.");
   const normalizedAgentId = clean(agentId);
@@ -171,6 +135,19 @@ export function buildPreferenceEvidenceSnapshot({
     || !sourceBoundary.size || [...sourceBoundary].some(id => !analysisRequest.sourceIds.includes(id)))) {
     throw new Error("State analysis snapshot exceeds its fixed request target or evidence boundary.");
   }
+  const semantic = analysisRequest ? repository.getStateAnalysisRequestSemanticMemory(normalizedAgentId, analysisRequest.id) : null;
+  if (semantic && (semantic.agent_id !== normalizedAgentId || semantic.status === 'deleted'
+    || semantic.metadata?.stateAnalysisDraft !== true || semantic.metadata?.stateAnalysisRequestId !== analysisRequest.id)) {
+    throw new Error('Preference snapshot semantic draft does not match its fixed request.');
+  }
+  const decision = analysisRequest && !semantic
+    ? repository.getIngestionDecisionByBatchCandidate(normalizedAgentId, analysisRequest.batch_id, analysisRequest.candidate_index) : null;
+  const requestEvidenceWorld = analysisRequest && !semantic
+    ? commonMemoryWorld(analysisRequest.memoryIds.map(id => repository.getMemory(id))) : null;
+  const fixedWorld = analysisRequest?.metadata?.stateJudgmentRecovery?.world
+    ?? (semantic ? memoryWorldScope(semantic) : requestEvidenceWorld && extractedMemoryWorld(decision?.candidate, requestEvidenceWorld))
+    ?? (requestedWorld ? memoryWorldScope(requestedWorld) : null);
+  const filterWorld = fixedWorld ?? { reality: 'real' };
   const memories = [];
   const excluded = [];
 
@@ -191,8 +168,10 @@ export function buildPreferenceEvidenceSnapshot({
       excluded.push({ id, reason: "not-direct-memory" });
       continue;
     }
-    if (memory.reality !== "real") {
-      excluded.push({ id, reason: "reality-not-real" });
+    // A request can cite actual speech as evidence for the world it describes.
+    const evidenceWorld = requestBoundUtterance && analysisRequest ? extractedMemoryWorld(filterWorld, memory) : memory;
+    if (!memoryWorldsCompatible(filterWorld, evidenceWorld, { allowRealSpaces: true })) {
+      excluded.push({ id, reason: filterWorld.reality === 'real' && memory.reality !== 'real' ? 'reality-not-real' : 'incompatible-world' });
       continue;
     }
     const detail = repository.getMemoryDetail(normalizedAgentId, id);
@@ -210,18 +189,20 @@ export function buildPreferenceEvidenceSnapshot({
     }
     for (const source of sources) {
       if (!sourceRecords.has(source.id)) {
+        const speakerIdentity = evidenceSourceSpeakerIdentity(source);
         sourceRecords.set(source.id, {
           [SOURCE_RECORD_OUTPUT_LANGUAGE]: analysisEvidenceOutputLanguage(source),
           id: source.id,
           sourceKind: source.source_kind,
           ...modelCalendarFields(source, ['occurredAt', 'knownAt', 'recordedAt']),
           speaker: source.speaker,
+          ...(speakerIdentity ? { speakerIdentity } : {}),
           content: requireCompleteText(source.content, sourceCharLimit, `Source ${source.id}`),
         });
       }
     }
     const episodeIds = episodeIdsForMemory(repository, normalizedAgentId, memory.id, sourceView);
-    const identity = preferenceEvidenceContext(memory, sources, episodeIds, timeZone);
+    const identity = preferenceEvidenceContext(repository, memory, sources, episodeIds, { timeZone, sourceView });
     memories.push({
       id: memory.id,
       kind: memory.kind,
@@ -241,20 +222,15 @@ export function buildPreferenceEvidenceSnapshot({
       ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'knownAt'], sources),
       actorRoles: detail.roles.map(roleView),
       sourceIds: sources.map((source) => source.id),
-      sourcesTruncated: false,
       episodeIds,
       ...identity,
     });
   }
 
   unifyEpisodeContextGroups(memories);
-  const semantic = analysisRequest ? repository.getStateAnalysisRequestSemanticMemory(analysisRequest.agent_id, analysisRequest.id) : null;
-  if (semantic && (semantic.agent_id !== normalizedAgentId || semantic.status === 'deleted'
-    || semantic.metadata?.stateAnalysisDraft !== true || semantic.metadata?.stateAnalysisRequestId !== analysisRequest.id)) {
-    throw new Error('Preference snapshot semantic draft does not match its fixed request.');
-  }
-  const world = semantic ? memoryWorldScope(semantic) : commonMemoryWorld(memories);
+  const world = fixedWorld ?? commonMemoryWorld(memories);
   const snapshot = {
+    [STATE_ANALYSIS_TIME_ZONE]: timeZone,
     schemaVersion: 1,
     world,
     target: {
@@ -264,21 +240,6 @@ export function buildPreferenceEvidenceSnapshot({
     },
     memories,
     sourceRecords: [...sourceRecords.values()],
-    inputPolicy: {
-      memoryNarratorActorKey: normalizedAgentId,
-      firstPersonInMemoryRefersToOwner: true,
-      firstPersonInUtterancesAndSourcesRefersToSpeaker: true,
-      targetIsFixedByCaller: true,
-      candidateMemoriesAreBounded: true,
-      sourceIdsMustAlreadySupportMemory: true,
-      evidenceAndContextGroupsAreCodeDerived: true,
-      includesFilesystemPaths: false,
-      includesSourceMetadata: false,
-      modelCanWriteMemory: false,
-      requestBoundUtteranceEvidence: Boolean(allowUtteranceEvidence),
-      stateTimeInterpretation: "状态时间依据来源表达的状态及后续相关变化判断。发言日期、记录日期和证据事件的 temporalState 不表示其中的状态已失效。明确表达的当前状态在没有后续变更、终止或适用期限结束证据时仍按当前处理；原文本身回顾过去、设想未来或无法确定状态时，分别按历史、未来或未知处理。",
-      sourceIdsAreCallerBounded: sourceBoundary.size > 0,
-    },
     omitted: {
       requestedMemories: requestedIds.length,
       memoriesExcluded: excluded,

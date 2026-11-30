@@ -54,9 +54,9 @@ test("config resolves portable paths relative to its own file", () => {
   assert.equal(config.agentId, "companion-test");
   assert.equal(config.sourcePath, configPath);
   assert.deepEqual(config.defaults.ingestion, {
-    maximumCoreCharacters: 12_000, maximumCoreMessages: 100, maximumContextCharacters: 12_000, maximumRequestCharacters: 64_000,
+    maximumCoreTokens: 13_000, maximumCoreMessages: 100, maximumContextTokens: 3_000,
     maximumEventCharacters: 12_000,
-    maximumBatchCharacters: 48_000,
+    maximumBatchTokens: 13_000,
     leaseSeconds: 1800,
   });
 });
@@ -74,7 +74,7 @@ test("config validates and exposes ingestion safety budgets", () => {
     },
   });
   assert.deepEqual(config.defaults.ingestion, {
-    maximumCoreCharacters: 12_000, maximumCoreMessages: 100, maximumContextCharacters: 12_000, maximumRequestCharacters: 64_000,
+    maximumCoreTokens: 13_000, maximumCoreMessages: 100, maximumContextTokens: 3_000,
     maximumEventCharacters: 8_000,
     maximumBatchCharacters: 32_000,
     leaseSeconds: 900,
@@ -167,7 +167,6 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
       }), { status: 200, headers: { "content-type": "application/json" } });
     },
   });
-  assert.equal(providers.generator.supportsCombinedStateAnalysis, true);
   assert.equal(providers.generator.supportsCombinedConsolidation, true);
   assert.equal(providers.generator.supportsPlannedOrganization, true);
   assert.equal(providers.interventionGenerator, providers.generator);
@@ -231,7 +230,7 @@ test('configured extraction cancels its HTTP request without consuming the failu
   assert.equal(service.listInputEvents({ statuses: ['pending'] }).total, 1);
 });
 
-test("config validates and preserves strict structured output mode", () => {
+test("config preserves generation endpoints and retry settings from existing configs", () => {
   const config = normalizeMemoryConfig({
     version: 1,
     agentId: "companion-test",
@@ -248,23 +247,8 @@ test("config validates and preserves strict structured output mode", () => {
     },
   });
   assert.equal(config.providers.generation.endpoint, "beta/chat/completions");
-  assert.equal(config.providers.generation.structuredOutputMode, "strict-tool");
   assert.equal(config.providers.generation.maximumTransportAttempts, 4);
   assert.equal(config.providers.generation.transportRetryDelayMs, 750);
-  assert.throws(
-    () => normalizeMemoryConfig({
-      version: 1,
-      agentId: "companion-test",
-      providers: {
-        generation: {
-          baseUrl: "https://example.test/v1",
-          model: "test-chat",
-          structuredOutputMode: "schema-maybe",
-        },
-      },
-    }),
-    /structuredOutputMode is not supported/u,
-  );
 });
 
 test("config can use a dedicated small intervention model", async () => {
@@ -299,27 +283,18 @@ test("config can use a dedicated small intervention model", async () => {
       }), { status: 200, headers: { "content-type": "application/json" } });
     },
   });
-  await providers.interventionGenerator({
+  const result = await providers.interventionGenerator({
     input: "test",
     systemPrompt: "test",
     schema: {},
   });
-  assert.deepEqual(requests, [{
-    url: "https://policy.example.test/v1/chat/completions",
-    body: {
-      model: "small-policy-model",
-      messages: [
-        {
-          role: "system",
-          content: "test\n\n只输出一个 JSON 对象，不要输出 Markdown 或解释。输出必须符合这个 JSON Schema：\n{}",
-        },
-        { role: "user", content: "test" },
-      ],
-      temperature: 0,
-      max_tokens: 512,
-      response_format: { type: "json_object" },
-    },
-  }]);
+  assert.deepEqual(result.output, { action: "skip" });
+  assert.equal(requests.length, 1);
+  const [{ url, body }] = requests;
+  assert.equal(url, "https://policy.example.test/v1/chat/completions");
+  assert.equal(body.model, "small-policy-model");
+  assert.equal(body.max_tokens, 512);
+  assert.deepEqual(body.response_format, { type: "json_object" });
 });
 
 test("config accepts DashScope and routes generation and embeddings through compatible mode", async () => {

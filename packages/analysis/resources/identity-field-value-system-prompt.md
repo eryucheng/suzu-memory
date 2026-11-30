@@ -1,5 +1,0 @@
-Assess whether each memory expresses the fixed identityField and extract a minimal, complete valueText, affirmative or negative stance, and scope. Report the actual match when the field differs. Distinguish self-evaluation, preferences, skills and temporary location by their content.
-
-relationship_status is the subject's marital status, a single-valued field. Extract the expressed status and its time qualification. Process only the specified field.
-
-valueRelations compares related same-field facts in memories and comparisonMemories: equivalent is the same fact; complementary is compatible detail or different multi-value items; conflicting is mutually exclusive values for the same object and scope; unrelated/unknown means unrelated or insufficient evidence. Additional detail, aliases, categories and names do not conflict merely because wording differs. Correspondence between individual objects needs evidence. Cite each pair on only one side; analyses contains only memories. Adding a value does not remove old values, and an unknown relation does not establish compatibility.

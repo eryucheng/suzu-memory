@@ -2,8 +2,13 @@ import { createHash } from "node:crypto";
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { OrganizationCandidateError, OrganizationInputChangedError } from './organization-error.mjs';
 import { readOrganizationInput, assertOrganizationInputCurrent, organizationInputIsCurrent } from './organization-input.mjs';
-import { expectedStructureSummary, structureSummaryMaterial, readStructureSummaryMaterial } from './structure-provenance.mjs';
+import { updateStructureAssociations } from './association-graph.mjs';
+import { expectedStructureSummary, structureSummaryMatches, structureSummaryMaterial, readStructureSummaryMaterial, structureKnownAt } from './structure-provenance.mjs';
 import { enqueueStructureSummaryRefresh } from './organization-invalidation.mjs';
+import { isValidCalendarDate } from './calendar-time.mjs';
+import { withEmbeddingInputMutation } from './embedding-invalidation.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { memoryTextFields } from './person-storage.mjs';
 
 import {
   MEMORY_ACTOR_ROLES,
@@ -19,13 +24,6 @@ function bounded(value, fallback, minimum = 0, maximum = 1) {
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
   return Math.min(maximum, Math.max(minimum, number));
-}
-
-function validIsoDate(value) {
-  const text = clean(value);
-  if (!/^\d{4}-\d{2}-\d{2}$/u.test(text)) return false;
-  const parsed = new Date(`${text}T00:00:00.000Z`);
-  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === text;
 }
 
 function validTimestamp(value) {
@@ -119,19 +117,10 @@ function existingMembershipIds(repository, { agentId, kind, targetMemoryId }) {
 
 function structureScope(members, target = null) {
   const origin = target || members[0];
-  if (members.some(member => !memoryWorldsCompatible(origin, member))) {
+  if (members.some(member => !memoryWorldsCompatible(origin, member, { allowRealSpaces: true }))) {
     throw new OrganizationCandidateError("Structure members and target must share their reality and world scope.");
   }
   return { reality: origin.reality, worldId: origin.world_id, worldFrame: origin.world_frame };
-}
-
-// Organizing existing information does not make it newly learned. A container
-// becomes knowable when its latest member does; recorded_at tracks storage.
-export function structureKnownAt(members) {
-  const times = members.map(member => [member.known_at, member.recorded_at]
-    .map(value => Date.parse(value || '')).find(Number.isFinite));
-  return times.length && times.every(Number.isFinite)
-    ? new Date(Math.max(...times)).toISOString() : null;
 }
 
 function validateAttachTarget(repository, { agentId, kind, targetMemoryId }) {
@@ -178,7 +167,7 @@ function normalizeProposal(repository, input = {}, { requireSummary = true } = {
   structureScope(members, target);
   let existing = new Set();
   if (target) {
-    if (input.expectedTarget && (target.title !== input.expectedTarget.title || target.content !== input.expectedTarget.content)) {
+    if (input.expectedTarget && !structureSummaryMatches(target, { revision: expectedStructureSummary(target).revision, ...input.expectedTarget })) {
       throw new OrganizationInputChangedError('Structure target summary changed after generation; regenerate from its current summary.');
     }
     existing = existingMembershipIds(repository, { agentId, kind, targetMemoryId });
@@ -191,10 +180,17 @@ function normalizeProposal(repository, input = {}, { requireSummary = true } = {
       throw new OrganizationCandidateError("Attach proposal must add at least one new member.", 'MEMORY_STRUCTURE_NO_NEW_MEMBERS');
     }
   }
-  const content = clean(input.content) || target?.content || '';
-  const title = clean(input.title) || target?.title || '';
-  const summaryChange = target && (title !== target.title || content !== target.content) ? {
-    structureSummaryBefore: { title: target.title, content: target.content,
+  const targetSpans = target ? repository.listMemoryPersonSpans(target.id) : { title: [], content: [] };
+  const fields = memoryTextFields(input, { trimContent: true });
+  const content = fields.content?.text || target?.content || '';
+  const title = fields.title?.text || target?.title || '';
+  const personSpans = { title: fields.title?.text ? fields.title.personSpans : targetSpans.title,
+    content: fields.content?.text ? fields.content.personSpans : targetSpans.content };
+  const summarizesEpisode = target?.kind === 'episode' && input.summaryGenerated === true;
+  const summaryChange = target && (summarizesEpisode || title !== target.title || content !== target.content
+    || !isDeepStrictEqual(personSpans, targetSpans)) ? {
+    structureSummaryBefore: { ...expectedStructureSummary(target),
+      ...(targetSpans.title.length || targetSpans.content.length ? { personSpans: targetSpans } : {}),
       material: readStructureSummaryMaterial(repository, target),
       proposalId: target.metadata?.structureSummaryProposalId || '' },
   } : {};
@@ -218,7 +214,7 @@ function normalizeProposal(repository, input = {}, { requireSummary = true } = {
     throw new OrganizationCandidateError("Structure proposal subject requires subjectKey.");
   }
   if (kind === "episode") {
-    if (eventDate && !validIsoDate(eventDate)) {
+    if (eventDate && !isValidCalendarDate(eventDate)) {
       throw new OrganizationCandidateError("Episode proposal eventDate must be a valid YYYY-MM-DD date.");
     }
     if (eventStart && !validTimestamp(eventStart)) {
@@ -236,6 +232,9 @@ function normalizeProposal(repository, input = {}, { requireSummary = true } = {
   } else if (eventDate || eventStart || eventEnd) {
     throw new OrganizationCandidateError("Topic proposal cannot carry event time.");
   }
+  const topicScope = kind === 'topic' && operation === 'create' && input.topicScope === true;
+  const scopeUnchanged = target?.kind === 'topic' && !summaryChange.structureSummaryBefore
+    && readStructureSummaryMaterial(repository, target)?.topicScope === true;
   return {
     agentId,
     batchId: clean(input.batchId),
@@ -255,7 +254,10 @@ function normalizeProposal(repository, input = {}, { requireSummary = true } = {
     rationale: clean(input.rationale),
     provenance: clean(input.provenance) || "structure-proposal-v1",
     metadata: { ...(input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata) ? input.metadata : {}),
-      ...summaryChange, organizationInput: readOrganizationInput(repository, agentId, [...memberIds, ...existing]) },
+      ...(personSpans.title.length || personSpans.content.length ? { personSpans } : {}),
+      ...summaryChange,
+      ...(topicScope ? { topicScope: true } : {}),
+      organizationInput: readOrganizationInput(repository, agentId, scopeUnchanged ? memberIds : [...memberIds, ...existing]) },
     createdAt: clean(input.createdAt) || new Date().toISOString(),
   };
 }
@@ -280,6 +282,7 @@ function proposalHash(candidate) {
       isPrimary: actor.isPrimary,
     })),
     inputHash: candidate.metadata.organizationInput.hash,
+    ...(candidate.metadata.personSpans && { personSpans: candidate.metadata.personSpans }),
   })).digest("hex");
 }
 
@@ -297,14 +300,20 @@ function findWithdrawnStructure(repository, candidate) {
 }
 
 function pendingStructureMetadata(proposal) {
-  const { organizationInput, structureSummaryBefore, ...metadata } = proposal.metadata;
+  const { organizationInput, structureSummaryBefore, topicScope, erasurePersonMemoryIds, personSpans, ...metadata } = proposal.metadata;
   return {
     ...metadata,
     structureProposalId: proposal.id,
     structureProposalProvenance: proposal.provenance,
     structureReviewState: "pending",
-    structureSummaryMaterial: structureSummaryMaterial(proposal.title, proposal.content, proposal.memberIds, organizationInput),
+    structureSummaryMaterial: structureSummaryMaterial(proposal.title, proposal.content, proposal.memberIds, organizationInput,
+      { topicScope: proposal.kind === 'topic' && topicScope === true, erasurePersonMemoryIds }),
   };
+}
+
+function storedSummaryText(summary, personSpans = summary.metadata?.personSpans) {
+  return { title: personSpans?.title?.length ? { text: summary.title, personSpans: personSpans.title } : summary.title,
+    content: personSpans?.content?.length ? { text: summary.content, personSpans: personSpans.content } : summary.content };
 }
 
 function pendingMembershipMetadata(proposal) {
@@ -412,16 +421,28 @@ export function materializeMemoryStructureProposal(repository, {
       proposal: repository.resolveStructureProposal({ agentId: normalizedAgentId, proposalId: proposal.id,
         resolution: 'dismissed', resolvedBy: 'system:structure-recovery', note: `Grouping was withdrawn as ${withdrawn.id}.` }) };
     const summaryBefore = proposal.metadata.structureSummaryBefore;
-    if (target && summaryBefore && (target.title !== summaryBefore.title || target.content !== summaryBefore.content)) {
+    const linkOnlyTopic = target?.kind === 'topic' && !summaryBefore
+      && readStructureSummaryMaterial(repository, target)?.topicScope === true;
+    if (target && summaryBefore
+      && !structureSummaryMatches(target, { revision: expectedStructureSummary(target).revision, ...summaryBefore })) {
       throw new OrganizationInputChangedError('Structure target summary changed before this attachment could be applied.');
+    }
+    const existing = target ? existingMembershipIds(repository, {
+      agentId: normalizedAgentId, kind: proposal.kind, targetMemoryId: target.id,
+    }) : new Set();
+    if (target?.kind === 'episode' && summaryBefore) {
+      const evidenceIds = proposal.metadata.organizationInput.memories.map(memory => memory.id).filter(id => id !== target.id);
+      const finalIds = new Set([...existing, ...proposal.memberIds]);
+      if (evidenceIds.length !== finalIds.size || evidenceIds.some(id => !finalIds.has(id))) {
+        throw new OrganizationInputChangedError('Episode members changed before this summary could be applied.');
+      }
     }
     const knownAt = structureKnownAt(members);
     if (!knownAt) throw new OrganizationCandidateError('Structure members require a valid known or recorded time.');
     const common = {
       ...scope,
       agentId: normalizedAgentId,
-      title: proposal.title,
-      content: proposal.content,
+      ...storedSummaryText(proposal),
       subjectRole: proposal.subject_role,
       subjectKey: proposal.subject_key,
       actorRoles: proposal.actorRoles,
@@ -438,13 +459,6 @@ export function materializeMemoryStructureProposal(repository, {
         eventEnd: proposal.event_end,
       })
       : repository.upsertTopic(common));
-    const existing = target
-      ? existingMembershipIds(repository, {
-        agentId: normalizedAgentId,
-        kind: proposal.kind,
-        targetMemoryId: target.id,
-      })
-      : new Set();
     const addedMemberIds = [];
     for (const member of members) {
       if (existing.has(member.id)) continue;
@@ -464,7 +478,7 @@ export function materializeMemoryStructureProposal(repository, {
         memoryIds: members.map((member) => member.id),
       });
     }
-    if (target) {
+    if (target && !linkOnlyTopic) {
       const allMembers = repository.listContainerMembers({
         agentId: normalizedAgentId, containerKind: proposal.kind, containerId: target.id,
         relation: proposal.kind === 'episode' ? 'part_of_episode' : 'supports_topic',
@@ -473,26 +487,29 @@ export function materializeMemoryStructureProposal(repository, {
       const attachedKnownAt = structureKnownAt(allMembers);
       if (!attachedKnownAt) throw new OrganizationCandidateError('Structure members require a valid known or recorded time.');
       if (Date.parse(target.known_at) !== Date.parse(attachedKnownAt)) {
-        repository.database.prepare(`UPDATE memory_nodes SET known_at = ?, updated_at = ?
-          WHERE agent_id = ? AND id = ?`).run(attachedKnownAt, new Date().toISOString(), normalizedAgentId, target.id);
+        withEmbeddingInputMutation(repository, [target.id], () => repository.database.prepare(`
+          UPDATE memory_nodes SET known_at = ?, updated_at = ? WHERE agent_id = ? AND id = ?`)
+          .run(attachedKnownAt, new Date().toISOString(), normalizedAgentId, target.id));
       }
     }
     if (target && summaryBefore) {
       memory = repository.updateStructureSummary({ agentId: normalizedAgentId, memoryId: target.id,
-        title: proposal.title, content: proposal.content, proposalId: proposal.id, reason: proposal.rationale });
+        ...storedSummaryText(proposal), proposalId: proposal.id, reason: proposal.rationale,
+        erasurePersonMemoryIds: proposal.metadata.erasurePersonMemoryIds });
     }
     const pending = repository.setPendingStructureProposalResult({
       agentId: normalizedAgentId,
       proposalId: proposal.id,
       resultMemoryId: memory.id,
     });
-    enqueueMemoryMaintenanceTasks({
+    if (!linkOnlyTopic) enqueueMemoryMaintenanceTasks({
       repository,
       agentId: normalizedAgentId,
       batchId: proposal.batch_id || proposal.id,
       memoryIds: [memory.id],
       taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding],
     });
+    if (!linkOnlyTopic) updateStructureAssociations(repository, normalizedAgentId, [memory.id]);
     return {
       status: "materialized-pending-review",
       proposal: pending,
@@ -599,7 +616,8 @@ function restoreStructureSummary(repository, memory, dismissedId) {
     const before = owner.metadata.structureSummaryBefore;
     if (!before) return null;
     versions.push(owner);
-    restored = { title: before.title, content: before.content, proposalId: '', material: before.material || null };
+    restored = { title: before.title, content: before.content, personSpans: before.personSpans,
+      proposalId: '', material: before.material || null };
     const previous = before.proposalId ? repository.getStructureProposal(memory.agent_id, before.proposalId) : null;
     if (!previous || previous.title !== before.title || previous.content !== before.content) break;
     owner = previous;
@@ -610,8 +628,9 @@ function restoreStructureSummary(repository, memory, dismissedId) {
     if (version.id === dismissedId || version.review_state === 'dismissed'
       || !organizationInputIsCurrent(repository, memory.agent_id, input)
       || input.memories.some(item => !members.has(item.id))) break;
-    restored = { title: version.title, content: version.content, proposalId: version.id,
-      material: structureSummaryMaterial(version.title, version.content, input.memories.map(item => item.id), input) };
+    restored = { title: version.title, content: version.content, proposalId: version.id, personSpans: version.metadata.personSpans,
+      material: structureSummaryMaterial(version.title, version.content, [...input.memories.map(item => item.id)], input,
+        { erasurePersonMemoryIds: version.metadata.erasurePersonMemoryIds }) };
     replayed.add(version.id);
   }
   if (restored.proposalId === ownerId) return null;
@@ -623,8 +642,9 @@ function restoreStructureSummary(repository, memory, dismissedId) {
   const needsRefresh = versions.some(version => version.id !== dismissedId && version.review_state !== 'dismissed'
     && !replayed.has(version.id) && version.memberIds.some(id => members.has(id)));
   const result = repository.updateStructureSummary({ agentId: memory.agent_id, memoryId: memory.id,
-    title: restored.title, content: restored.content, proposalId: ownerId,
-    sourceMemoryIds: restored.material?.memoryIds || null,
+    ...storedSummaryText(restored, restored.personSpans), proposalId: restored.proposalId,
+    erasurePersonMemoryIds: restored.material?.erasurePersonMemoryIds,
+    sourceMemoryIds: restored.material?.memoryIds || null, topicScope: restored.material?.topicScope === true,
     reason: 'Structure attachment dismissed.' });
   if (needsRefresh) repository.enqueueMaintenanceTask({ agentId: memory.agent_id, lane: 'semantic',
     taskType: MAINTENANCE_TASK_TYPES.structureSummary,
@@ -644,7 +664,8 @@ function withdrawStructureCreation(repository, proposal, memory, actor, reason) 
     statuses: ['active', 'superseded', 'disputed', 'archived'] });
   const material = readStructureSummaryMaterial(repository, memory);
   const ownsSummary = !memory.metadata?.structureSummaryProposalId
-    && memory.title === proposal.title && memory.content === proposal.content;
+    && memory.title === proposal.title && memory.content === proposal.content
+    && isDeepStrictEqual(repository.listMemoryPersonSpans(memory.id), proposal.metadata.personSpans ?? { title: [], content: [] });
   if (!remaining.length) {
     if (ownsSummary) return repository.setMemoryDeleted({ agentId, memoryId: memory.id, actor, reason });
     // A later generated summary with no surviving members can no longer serve as evidence.
@@ -654,11 +675,16 @@ function withdrawStructureCreation(repository, proposal, memory, actor, reason) 
   const ids = new Set(remaining.map(member => member.id));
   if (!ownsSummary && (!material || material.memoryIds.every(id => ids.has(id)))) return null;
 
+  if (material?.topicScope) {
+    enqueueStructureSummaryRefresh(repository, agentId, memory);
+    return memory;
+  }
+
   // Retain the container and independent membership. Immediately use existing
   // evidence in place of the old summary while its normal refresh is pending.
   const [first] = remaining;
-  const result = repository.updateStructureSummary({ agentId, memoryId: memory.id, title: first.title,
-    content: first.content, sourceMemoryIds: [first.id], actor, reason });
+  const result = repository.updateStructureSummary({ agentId, memoryId: memory.id,
+    ...storedSummaryText(first, repository.listMemoryPersonSpans(first.id)), sourceMemoryIds: [first.id], actor, reason });
   if (remaining.length > 1) repository.enqueueMaintenanceTask({ agentId, lane: 'semantic', taskType: MAINTENANCE_TASK_TYPES.structureSummary,
     payload: { batchId: proposal.id, memoryIds: [memory.id], expectedSummary: expectedStructureSummary(result),
       invalidatesSummary: false } });
@@ -675,8 +701,25 @@ function withdrawStructureResult(repository, proposal, actor, reason) {
   const removedMemberships = proposal.result_memory_id ? repository.removeStructureProposalMemberships({
     agentId: proposal.agent_id, proposalId: proposal.id,
   }) : 0;
-  const memory = proposal.operation === 'create' ? withdrawStructureCreation(repository, proposal, original, actor, reason)
-    : original ? restoreStructureSummary(repository, original, proposal.id) : null;
+  let memory = null;
+  if (proposal.operation === 'create') memory = withdrawStructureCreation(repository, proposal, original, actor, reason);
+  else if (original && (proposal.kind !== 'topic' || proposal.metadata.structureSummaryBefore)) {
+    memory = restoreStructureSummary(repository, original, proposal.id);
+  }
+  if (proposal.operation === 'attach' && !memory && original?.status === 'active' && removedMemberships) {
+    const material = readStructureSummaryMaterial(repository, original);
+    if (material?.memoryIds.some(id => proposal.memberIds.includes(id))) {
+      enqueueStructureSummaryRefresh(repository, original.agent_id, original);
+    }
+  }
+  if (removedMemberships && original?.kind === 'episode' && (memory ?? original).status === 'active'
+    && original.metadata.structureProposalId && !original.metadata.manuallyEdited) {
+    memory = repository.expandEpisodeToMemories({ agentId: original.agent_id, episodeId: original.id });
+  }
+  if (removedMemberships && proposal.operation === 'attach' && original?.kind === 'topic') {
+    const episodes = proposal.memberIds.filter(id => repository.getMemory(id)?.kind === 'episode');
+    if (episodes.length) updateStructureAssociations(repository, original.agent_id, [original.id, ...episodes]);
+  }
   return { memory, removedMemberships };
 }
 

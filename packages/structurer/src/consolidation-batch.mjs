@@ -1,5 +1,6 @@
 import { runMemoryConsolidation } from "./consolidation-service.mjs";
-import { assertEventSourceExecutionCurrent } from '@suzu-memory/core';
+import { assertEventSourceExecutionCurrent, executionEventSourceView } from '@suzu-memory/core';
+import { ORGANIZATION_PLAN_VERSION } from './organization-token-budget.mjs';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -13,6 +14,23 @@ function boundedMaximum(value) {
   return parsed;
 }
 
+function resumeLegacyOrganization(repository, agentId, now) {
+  const view = executionEventSourceView(repository, agentId);
+  repository.transaction(() => {
+    const rows = repository.database.prepare(`SELECT id, trigger_ids_json FROM memory_consolidation_runs
+      WHERE agent_id = ? AND status = 'failed' AND review_state = 'pending'
+        AND json_type(metadata_json, '$.organizationProgress.tokenBudget.newMemoryTokens') = 'integer'
+        AND json_type(metadata_json, '$.organizationProgress.upgradeRequested') IS NULL`).all(agentId);
+    const resume = repository.database.prepare(`UPDATE memory_consolidation_runs
+      SET status='planned', attempt_count=0, available_at=?, completed_at=NULL, updated_at=?,
+        metadata_json=json_set(metadata_json,'$.organizationProgress.upgradeRequested',?)
+      WHERE agent_id=? AND id=?`);
+    for (const row of rows) if (!view || JSON.parse(row.trigger_ids_json).every(id => view.maintenanceMemoryIds.has(id))) {
+      resume.run(now, now, ORGANIZATION_PLAN_VERSION, agentId, row.id);
+    }
+  });
+}
+
 /**
  * Processes only already-planned runs, oldest first. This function is a
  * bounded single-worker operation; it does not schedule itself or accept any
@@ -22,8 +40,8 @@ export async function processPlannedConsolidationRuns({
   repository,
   agentId,
   generator,
+  embeddingProvider,
   maximumRuns,
-  minimumTriggerMemories = 0,
   usageLedgerPath = "",
   leaseSeconds = 900,
   now = new Date().toISOString(),
@@ -35,12 +53,11 @@ export async function processPlannedConsolidationRuns({
     throw new Error("Memory consolidation batch requires a generator function.");
   }
   const limit = boundedMaximum(maximumRuns);
+  if (generator.supportsPlannedOrganization && generator.supportsCombinedConsolidation) resumeLegacyOrganization(repository, normalizedAgentId, now);
   const selected = repository.listClaimableConsolidationRuns(normalizedAgentId, {
     now,
     limit,
-  }).filter(run => run.triggerIds.length >= minimumTriggerMemories
-    || run.structureProposalIds.length || run.relationProposalIds.length
-    || run.metadata?.accumulatedStructureBatchId || run.metadata?.organizationProgress || run.metadata?.replannedFrom);
+  });
   const results = [];
   for (const run of selected) {
     try {
@@ -50,6 +67,7 @@ export async function processPlannedConsolidationRuns({
         runId: run.id,
         structureGenerator: generator,
         relationGenerator: generator,
+        embeddingProvider,
         leaseSeconds,
         structureOptions: { usageLedgerPath: clean(usageLedgerPath) },
         relationOptions: { usageLedgerPath: clean(usageLedgerPath) },
@@ -60,7 +78,7 @@ export async function processPlannedConsolidationRuns({
         structureProposalCount: result.run.structureProposalIds.length,
         relationProposalCount: result.run.relationProposalIds.length,
         ...(result.replacementRun ? { replacementRunId: result.replacementRun.id } : {}),
-        error: clean(result.error),
+        error: clean(result.error || result.run.error_message),
       });
     } catch (error) {
       assertEventSourceExecutionCurrent();
@@ -78,7 +96,7 @@ export async function processPlannedConsolidationRuns({
     return summary;
   }, {});
   return {
-    status: results.some((result) => ["failed", "failed-to-run"].includes(result.status))
+    status: results.some((result) => ["failed", "failed-to-run", "completed-with-failures"].includes(result.status))
       ? "completed-with-failures"
       : "completed",
     selected: selected.length,

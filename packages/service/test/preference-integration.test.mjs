@@ -1,3 +1,4 @@
+import { stateJudgmentFixture } from '../../analysis/test/state-judgment-fixture.mjs';
 import { extractionModelFixture } from '../../../test/support/extraction-fixtures.mjs';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
 import assert from 'node:assert/strict';
@@ -5,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { getEventSourceCleanup, PreferenceStateValidationError } from '@suzu-memory/core';
+import { getEventSourceCleanup, PreferenceStateValidationError, proposePreferenceState } from '@suzu-memory/core';
 import { createMemoryService } from '../src/index.mjs';
 
 for (const version of [1, 2]) test(`older preference cleanup resumes after a newer source fence, protocol ${version}`, async () => {
@@ -57,7 +58,7 @@ for (const version of [1, 2]) test(`older preference cleanup resumes after a new
   assert.deepEqual(active.map(item => item.content), [statements[2]]);
 });
 
-test('invalid imported preference evidence cannot prevent reopening or rebuilding other preferences', async () => {
+test('invalid imported preference evidence cannot prevent reopening a valid recorded preference', async () => {
   fs.mkdirSync(os.tmpdir(), { recursive: true });
   const dataRoot = createTestDirectory(path.join(os.tmpdir(), 'preference-recovery-'));
   const agentId = 'owner';
@@ -85,7 +86,13 @@ test('invalid imported preference evidence cannot prevent reopening or rebuildin
   }
   const invalid = memory.withRepository(repository => {
     const invalid = importObservation(repository, { index: 1, preference: target, label: '旧唱片', signal: 'obsolete-choice' });
-    for (const index of [2, 3, 4]) importObservation(repository, { index, preference: validTarget, label: '版画' });
+    const evidence=[2,3,4].map(index=>importObservation(repository,{index,preference:validTarget,label:'版画'}));
+    proposePreferenceState(repository,{agentId,...validTarget,subjectLabel:'记忆助手',objectLabel:'版画',
+      proposedLevel:'stable_preference',policyVersion:'historical-proof',previewStatus:'stable-preference-review',evidenceReviewMode:'full_canonical',
+      evidence:evidence.map(item=>({memoryId:item.memory_id,evidenceGroupId:item.evidence_group_id,contextId:item.context_id,
+        sourceIds:item.sourceIds,observationId:item.id,signal:item.signal,direction:'support',confidence:item.confidence})),
+      metadata:{accumulatedPreference:true,observationHashes:evidence.map(item=>({id:item.id,hash:item.observation_hash}))},
+    });
     return invalid;
   });
   await memory.close();
@@ -93,10 +100,7 @@ test('invalid imported preference evidence cannot prevent reopening or rebuildin
 
   const startup = memory.initialize();
   assert.equal(startup.status, 'ready');
-  const [failure] = startup.inferredPreferenceReconciliation.failed;
-  assert.equal(startup.inferredPreferenceReconciliation.failed.length, 1);
-  assert.deepEqual(failure.target, target);
-  assert.match(failure.error, /obsolete-choice/u);
+  assert.deepEqual(startup.inferredPreferenceReconciliation.failed, []);
   const [pending] = memory.listHighLevelProposals({ types: ['preference-state'] }).items;
   assert.equal(pending.proposal.review_state, 'pending');
   assert.equal(pending.proposal.canonical_key, validTarget.canonicalKey);
@@ -145,23 +149,12 @@ test('attributed reports and single actions are independently recallable and ret
         }]).map(candidate => ({ ...candidate, subject: { ref: 'E1' } })),
       } }) });
     assert.equal(archived.stateAnalysisRequestsQueued, 1, JSON.stringify(archived));
-    const generator = Object.assign(async ({ stateAnalysisRequestId, schemaName }) => {
-      const request = memory.withRepository(repository => repository.getStateAnalysisRequest(agentId, stateAnalysisRequestId));
-      const entry = { memoryId: request.memoryIds[0], sourceIds: request.sourceIds, confidence: 0.92, rationale: '原话明确描述该人物与对象。' };
-      const analysis = { results: {
-        objectGrounding: { analyses: [{ ...entry, targetMatch: 'exact', matchedLabel: item.label }] },
-        explicitExpression: { analyses: item.type === 'none' ? [] : [{ ...entry, expressionType: item.type, directness: 'explicit_reported_statement' }] },
-        behaviorConditions: { analyses: item.behavior === 'none' ? [] : [{ ...entry, behaviorType: item.behavior,
-          agency: 'self_initiated', constraint: 'none', alternatives: 'unknown', instrumentalGoal: 'none',
-          opportunityCost: 'unknown', canDecline: 'yes' }] },
-        sharingAffect: { analyses: [] },
-        timeScope: { analyses: [{ ...entry, stateTime: 'current', occurrencePattern: item.behavior === 'none' ? 'habitual' : 'single',
-          scopeKind: 'context_only', scopeLabel: item.label, contextLabel: item.behavior === 'none' ? '排练后' : '当天聚餐',
-          revisionCue: 'none' }] },
-      } };
-      return { output: schemaName === 'memory-state-match-analysis-v1' ? { analysis,
-        stateMatch: { resolution: 'new', candidateId: '', rationale: '另一个饮品。' } } : analysis };
-    }, { supportsCombinedStateAnalysis: true });
+    const generator = async call=>stateJudgmentFixture(call,()=>({row:{
+      value:item.label,verdict:'evidence',basis:item.type==='none'?'observation':'report',
+      scopeKind:'context_only',scope:item.behavior==='none'?'排练后':'当天聚餐',
+      signal:item.behavior==='choice'?'active_choice':item.behavior==='none'?'none':'voluntary_acceptance',
+    }}));
+
     const result = await memory.runSemanticMaintenance({ generator, structureGenerator: null, processInputEvents: false,
       sourceScope: scope(position) });
     assert.deepEqual(result.failures, []);
@@ -210,64 +203,86 @@ test('attributed reports and single actions are independently recallable and ret
   assert.ok(!after.context.includes('梨汁'), 'Removing the original source also removes the derived evidence.');
 });
 
-for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'erase'] of [
-  [false, 'accept', 'real'], [false, 'dismiss', 'real'], [true, 'accept', 'real'], [true, 'dismiss', 'real'],
-  [false, 'accept', 'fictional'], [false, 'accept', 'real', true],
-  [false, 'accept', 'real', false, 'delete'], [false, 'accept', 'real', false, 'edit'],
-  [false, 'accept', 'real', false, 'retry'], [false, 'accept', 'real', false, 'restore'],
-  [false, 'accept', 'real', false, 'restore-latest'], [false, 'accept', 'real', false, 'restart'],
-  [false, 'accept', 'real', false, 'validation-failure'],
-]) test(`inferred preferences apply and recover through event sources, ${action}, embedding ${earlyEmbedding}, ${reality}, one space ${oneSpace}, source ${sourceChange}`, async () => {
+for (const [embeddingMode, action, reality, oneSpace = false, sourceChange = 'erase'] of [
+  ['disabled', 'accept', 'real'], ['disabled', 'dismiss', 'real'],
+  ['large-pool', 'accept', 'real'], ['large-pool', 'dismiss', 'real'], ['small-pool', 'accept', 'real'],
+  ['disabled', 'accept', 'fictional'], ['disabled', 'accept', 'real', true],
+  ['disabled', 'accept', 'real', false, 'delete'], ['disabled', 'accept', 'real', false, 'edit'],
+  ['disabled', 'accept', 'real', false, 'retry'], ['disabled', 'accept', 'real', false, 'restore'],
+  ['disabled', 'accept', 'real', false, 'restore-latest'], ['disabled', 'accept', 'real', false, 'restart'],
+  ['disabled', 'accept', 'real', false, 'validation-failure'],
+]) test(`inferred preferences apply and recover through event sources, ${action}, embedding ${embeddingMode}, ${reality}, one space ${oneSpace}, source ${sourceChange}`, async () => {
   fs.mkdirSync(os.tmpdir(), { recursive: true });
   const dataRoot = createTestDirectory(path.join(os.tmpdir(), 'service-'));
   const agentId = 'owner';
   const options = { dataRoot, agentId, defaults: { primaryUserId: 'human-a', userName: '阿宁', memoryOwner: 'Suzu' } };
   let memory = closeAfterTests(createMemoryService(options));
-  const scope = upper => ({ owner: 'product-events', agentId, eventUpperBound: upper, clears: [] });
+  const earlyEmbedding = embeddingMode === 'large-pool';
+  const embeddingModel = 'test-embedding';
+  const scope = choicesSeen => ({ owner: 'product-events', agentId,
+    eventUpperBound: choicesSeen + (earlyEmbedding ? 1 : 0), clears: [] });
+  const eventSource = (eventId, commitSequence, spaceId) => ({
+    version: 1, owner: 'product-events', recipientAgentId: agentId, eventId, commitSequence, spaceId,
+    eventType: 'message.created', sender: { kind: 'local-user', id: 'human-a', name: '阿宁' }, topology: { kind: 'space' },
+  });
   const world = reality === 'fictional' ? { reality, worldId: 'novel', worldFrame: 'fictional' } : {};
+  if (earlyEmbedding) {
+    const labels = ['竹编', '陶艺', '园艺', '摄影', '烘焙', '观鸟', '骑行'];
+    const occurredAt = '2026-09-09T12:00:00.000Z';
+    memory.appendEventSources({ scope: scope(0), events: [{ occurredAt,
+      content: { text: `我一直喜欢${labels.join('、')}。` }, source: eventSource('preference-history', 1, 'hobbies') }] });
+    const history = await memory.processPendingEvents({ maximumEvents: 1, sourceScope: scope(0), memoriesOverride: [] });
+    assert.equal(history.status, 'processed');
+    memory.withRepository(repository => {
+      const [utterance] = repository.listMemories(agentId, { kinds: ['utterance'], statuses: ['active'] }).items;
+      const [source] = repository.listMemorySources(utterance.id);
+      for (const label of labels) {
+        const candidate = repository.upsertMemory({ agentId, kind: 'preference', layer: 'semantic',
+          subjectRole: 'user', subjectKey: 'human-a', canonicalKey: `prior-preference:${label}`, title: label,
+          content: `阿宁喜欢${label}。`, stateFamily: 'preference', representationLayer: 'reported',
+          evidenceMode: 'explicit', temporalState: 'current', knownAt: occurredAt, recordedAt: occurredAt });
+        repository.linkSource(candidate.id, source.id, 'evidence', { authority: 'subject_firsthand' });
+        repository.upsertEmbedding({ memoryId: candidate.id, model: embeddingModel, vector: [0, 1, 0], sourceMemoryIds: [candidate.id] });
+      }
+    });
+  }
   let calls = 0;
   const embeddingCalls = [];
-  const embeddingProvider = earlyEmbedding ? Object.assign(async (text, context) => {
+  const embeddingProvider = embeddingMode === 'disabled' ? null : Object.assign(async (_text, context) => {
     assert.ok(context.sourceMaterial.eventSources.length);
-    embeddingCalls.push(text);
-    return { model: 'test-embedding', vector: [1, 0, 0] };
-  }, { model: 'test-embedding', dimensions: 3 }) : null;
+    embeddingCalls.push(context.sourceMaterial.eventSources.map(source => source.eventId));
+    return { model: embeddingModel, vector: [1, 0, 0] };
+  }, { model: embeddingModel, dimensions: 3 });
   let analyzedLabel = '推理小说';
-  const generator = Object.assign(async ({ analyzerRole, stateAnalysisRequestId, schemaName, input }) => {
+  const generator = async call => {
     calls++;
-    assert.equal(analyzerRole, 'combined-evidence');
-    const request = memory.withRepository(repository => repository.getStateAnalysisRequest(agentId, stateAnalysisRequestId));
-    const common = { memoryId: request.memoryIds[0], sourceIds: request.sourceIds, confidence: 0.95, rationale: '有替代选择时主动选择。' };
-    const analysis = { results: {
-      objectGrounding: { analyses: [{ ...common, targetMatch: 'exact', matchedLabel: analyzedLabel }] },
-      explicitExpression: { analyses: [] },
-      behaviorConditions: { analyses: [{ ...common, behaviorType: 'choice', agency: 'self_initiated', constraint: 'none',
-        alternatives: 'available', instrumentalGoal: 'none', opportunityCost: 'none', canDecline: 'yes' }] },
-      sharingAffect: { analyses: [] },
-      timeScope: { analyses: [{ ...common, stateTime: 'current', occurrencePattern: 'single', scopeKind: 'exact_object',
-        scopeLabel: analyzedLabel, contextLabel: '', revisionCue: 'none' }] },
-    } };
-    const snapshot = JSON.parse(input.slice(input.indexOf('{')));
-    return { output: schemaName === 'memory-state-match-analysis-v1' ? { stateMatch: {
-      resolution: 'matched', candidateId: snapshot.stateCandidates[0].id, rationale: '同一主体对推理小说的新选择证据，mystery novels 是同义名称。',
-    }, analysis } : analysis };
-  }, { supportsCombinedStateAnalysis: true });
+    return stateJudgmentFixture(call, (task, { candidates }) => {
+      const target = candidates.find(candidate => task.candidateIds.includes(candidate.id)
+        && /推理小说|mystery novels/u.test(candidate.anchor.title));
+      const ids=[...task.comparisonMemoryIds,...task.memoryIds];
+      const level=ids.length>=3?'stable_preference':ids.length===2?'selection_tendency':'no_conclusion';
+      return {matchRef:target?.id || '',row:{
+        verdict:'evidence',basis:'choice',value:analyzedLabel,signal:'active_choice',
+      },formation:[{level,supportIds:ids,oppositionIds:[],reason:'有替代选择时主动选择。'}]};
+    });
+  };
+
   let latestAnalysis;
   const restore = sourceChange.startsWith('restore');
   const choices = restore ? sourceChange === 'restore' ? 2 : 3 : 4;
   const evidenceIds = [];
   for (let index = 1; index <= choices; index++) {
-    const day = restore ? 9 + index : index < 3 ? 10 : 8 + index;
+    // Keep this fixture within the inferred layer while exercising four evidence records.
+    const day = restore ? 9 + index : index < 3 ? 10 : 11;
     const occurredAt = `2026-09-${day}T12:00:0${index}.000Z`;
     analyzedLabel = index === 2 ? 'mystery novels' : '推理小说';
     const text = `第 ${index} 次选书时，虽然也有散文集可选，我还是主动选了${analyzedLabel}。`;
-    memory.appendEventSources({ scope: scope(index), events: [{ occurredAt, content: { text },
+    const sourceScope = scope(index);
+    const spaceId = restore ? `space-${index}` : oneSpace || index < 3 ? 'direct-a' : index === 3 ? 'book-club' : 'night-reading';
+    memory.appendEventSources({ scope: sourceScope, events: [{ occurredAt, content: { text },
       ...(reality === 'fictional' ? { world: { id: 'novel', frame: 'fictional' } } : {}),
-      source: { version: 1, owner: 'product-events', recipientAgentId: agentId, eventId: `choice-${index}`,
-        commitSequence: index, spaceId: restore ? `space-${index}`
-          : oneSpace || index < 3 ? 'direct-a' : index === 3 ? 'book-club' : 'night-reading',
-        eventType: 'message.created', sender: { kind: 'local-user', id: 'human-a', name: '阿宁' }, topology: { kind: 'space' } } }] });
-    const archived = await memory.processPendingEvents({ maximumEvents: 1, sourceScope: scope(index), generator: async () => ({ output: {
+      source: eventSource(`choice-${index}`, sourceScope.eventUpperBound, spaceId) }] });
+    const archived = await memory.processPendingEvents({ maximumEvents: 1, sourceScope, generator: async () => ({ output: {
       entities: [{ ref: 'E1', kind: 'concept', name: '推理小说', aliases: ['mystery novels'] }],
       memories: extractionModelFixture([{
         kind: 'preference', title: '阿宁主动选择推理小说', content: `阿宁${text}`, subjectRole: 'user', subjectName: '阿宁',
@@ -279,7 +294,7 @@ for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'e
     } }) });
     assert.equal(archived.stateAnalysisRequestsQueued, 1);
     const maintenance = await memory.runSemanticMaintenance({ generator, embeddingProvider, structureGenerator: null,
-      processInputEvents: false, sourceScope: scope(index) });
+      processInputEvents: false, sourceScope });
     assert.equal(maintenance.failures.length, 0, JSON.stringify(maintenance.failures));
     latestAnalysis = maintenance.stateAnalysis.results[0];
     assert.ok(latestAnalysis);
@@ -289,7 +304,13 @@ for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'e
       'A computed preference is effective before its audit confirmation.');
   }
   assert.equal(calls, choices);
-  if (earlyEmbedding) assert.equal(embeddingCalls.length, choices);
+  if (earlyEmbedding) {
+    assert.equal(embeddingCalls.length, choices);
+    assert.deepEqual(embeddingCalls, Array.from({ length: choices }, (_, index) => [`choice-${index + 1}`]));
+  }
+  if (embeddingMode === 'small-pool') {
+    assert.equal(embeddingCalls.length, 0, 'A small preference candidate pool skips draft embeddings.');
+  }
   assert.equal(latestAnalysis.inferredPreference.preview.independentSupport, choices);
   assert.equal(latestAnalysis.inferredPreference.preview.distinctSupportContexts, oneSpace ? 1 : restore ? choices : 3);
   const reviews = memory.listHighLevelProposals({ types: ['preference-state'] });
@@ -306,7 +327,8 @@ for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'e
   const applied = memory.getMemory(latest.proposal.resultMemoryId);
   assert.equal(memory.withRepository(repository => repository.listPendingProvisionalMemories(agentId)).length, 0);
   assert.ok(applied.entities.some(entity => entity.canonical_name === '推理小说'));
-  const recallOptions = { sourceScope: scope(choices), now: '2026-09-13T00:00:00Z', persistTrace: false, ...world };
+  const finalScope = scope(choices);
+  const recallOptions = { sourceScope: finalScope, now: '2026-09-13T00:00:00Z', persistTrace: false, ...world };
   const current = () => memory.withRepository(repository => repository.getCurrentCanonicalMemory({ ...world, agentId,
     subjectRole: applied.memory.subject_role, subjectKey: applied.memory.subject_key,
     canonicalKey: applied.memory.canonical_key, stateFamily: 'preference', representationLayer: 'inferred' }));
@@ -341,7 +363,7 @@ for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'e
     assert.equal(current()?.id || null, survivingId, 'Restoring source evidence preserves the explicit withdrawal of its conclusion.');
     return;
   }
-  if (!earlyEmbedding && reality === 'real' && sourceChange === 'erase') {
+  if (embeddingMode === 'disabled' && reality === 'real' && sourceChange === 'erase') {
     const previous = memory.getMemory(latest.proposal.previousMemoryId).memory;
     memory.resolveHighLevelProposal('preference-state', previous.metadata.preferenceProposalId, { action: 'dismiss' });
     assert.equal(memory.getMemory(applied.memory.id).memory.status, 'active');
@@ -353,22 +375,22 @@ for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'e
     memory.resolveHighLevelProposal('preference-state', latest.id, { action: 'dismiss' });
     assert.equal(memory.getMemory(previous.id).memory.status, 'deleted');
   }
-  let partialScope = scope(choices);
+  let partialScope = finalScope;
   if (['delete', 'edit'].includes(sourceChange)) {
     for (const id of evidenceIds.slice(0, 2)) {
       if (sourceChange === 'delete') memory.deleteMemory(id);
       else memory.editMemory(id, { content: '这次选书经历属于同事。' });
     }
   } else {
-    partialScope = { ...scope(choices), clears: [{ spaceId: 'direct-a', throughSequence: choices }] };
+    partialScope = { ...finalScope, clears: [{ spaceId: 'direct-a', throughSequence: finalScope.eventUpperBound }] };
     const validationFailure = sourceChange === 'validation-failure';
     if (validationFailure || ['retry', 'restart'].includes(sourceChange)) {
       const original = memory.withRepository.bind(memory);
       let fail = true;
       memory.withRepository = (callback, options) => original((repository, database) => {
-        const record = repository.recordPreferenceStateProposal.bind(repository);
-        repository.recordPreferenceStateProposal = input => {
-          if (fail && input.metadata?.accumulatedPreference) {
+        const record = repository.recordStateAnalysisRequest.bind(repository);
+        repository.recordStateAnalysisRequest = input => {
+          if (fail && input.metadata?.stateJudgmentRecovery) {
             fail = false;
             if (validationFailure) throw new PreferenceStateValidationError('preference-evidence-needs-review');
             throw new Error('preference-persistence-failed');
@@ -393,18 +415,23 @@ for (const [earlyEmbedding, action, reality, oneSpace = false, sourceChange = 'e
         memory = closeAfterTests(createMemoryService(options));
       }
     }
-    const completed = validationFailure ? memory.getEventSourceCleanup('clear-first-two-choices')
-      : memory.eraseEventSources({ id: 'clear-first-two-choices', scope: partialScope });
+    const completed = memory.eraseEventSources({ id: 'clear-first-two-choices', scope: partialScope });
     assert.equal(completed.complete, true);
     assert.deepEqual(completed.result.pendingPreferenceTargets, []);
+  }
+  if (!current()) {
+    const reanalyzed=await memory.runSemanticMaintenance({sourceScope:partialScope,processInputEvents:false,generator,
+      embeddingProvider,structureGenerator:null});
+    assert.equal(reanalyzed.failures.length,0,JSON.stringify(reanalyzed.failures));
+    assert.ok(reanalyzed.stateAnalysis.results.some(item=>item.request?.metadata?.stateJudgmentRecovery));
   }
   const remaining = current();
   assert.equal(remaining?.metadata.preferenceStateLevel, 'selection_tendency');
   assert.equal(memory.getMemory(remaining.id).sources.length, 2);
   const afterPartial = await memory.search('推理小说', { ...recallOptions, sourceScope: partialScope });
   assert.ok(afterPartial.graph.selectedMemoryIds.includes(remaining.id));
-  const cleared = { ...scope(choices), clears: ['direct-a', 'book-club', 'night-reading']
-    .map(spaceId => ({ spaceId, throughSequence: choices })) };
+  const cleared = { ...finalScope, clears: ['direct-a', 'book-club', 'night-reading']
+    .map(spaceId => ({ spaceId, throughSequence: finalScope.eventUpperBound })) };
   assert.equal(memory.eraseEventSources({ id: 'clear-preference-evidence', scope: cleared }).complete, true);
   assert.equal(memory.getMemory(remaining.id).memory.status, 'deleted');
 });

@@ -13,9 +13,10 @@ import {
 } from "./preference-prompt.mjs";
 import {
   buildPreferenceEvidenceSnapshot,
-  simulatePreferenceFormation,
   analysisCountLimit,
 } from "@suzu-memory/analysis";
+
+import { previewPreferenceEvidence } from './preference-proof-preview.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(
@@ -249,7 +250,7 @@ export async function evaluatePreferenceEvidenceTarget({
       rejected.push({ index, memoryId: candidate.memoryId, error: error.message });
     }
   }
-  const preview = simulatePreferenceFormation({
+  const preview = previewPreferenceEvidence({
     timeZone: repository.timeZone,
     subjectRole: snapshot.target.subjectRole,
     subjectKey: snapshot.target.subjectKey,

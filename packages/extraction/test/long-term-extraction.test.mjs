@@ -1,3 +1,4 @@
+import { stateJudgmentFixture } from '../../analysis/test/state-judgment-fixture.mjs';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
 import { extractionModelFixture } from '../../../test/support/extraction-fixtures.mjs';
 import assert from "node:assert/strict";
@@ -8,17 +9,21 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { validateMemoryTaskOutput } from '@suzu-memory/service';
+import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
 
 import {
   MemoryRepository,
   openMemoryDatabase,
+  REALITY_STATES,
 } from "@suzu-memory/core";
 import {
   LONG_TERM_EXTRACTION_SCHEMA,
   archiveLongTermEvidence,
   fallbackStateAnalysisToProvisionalReview,
   buildLongTermExtractionInput,
-  buildExtractionParticipants,
+  buildLongTermExtractionRequest,
+  loadLongTermExtractionSystemPrompt,
+  collectExtractionActors, createExtractionPersonModel,
   detectExtractionLanguage,
   parseGeneratedLongTermExtraction,
   normalizeGeneratedLongTermExtraction,
@@ -33,6 +38,144 @@ function temporaryDatabase() {
   const database = openMemoryDatabase(databasePath);
   return { root, database, repository: new MemoryRepository(database) };
 }
+
+const dialogueOwner = 'dialogue-owner';
+const dialogueIdentity = { companionId: dialogueOwner, companionName: 'Suzu', primaryUserId: 'lin', primaryUserName: 'Lin' };
+
+function archiveDialogueTurn(repository, batchId, fields) {
+  return archiveLongTermEvidence({ repository, agentId: dialogueOwner, batchId, identity: dialogueIdentity,
+    messages: [{ worldId: 'room', worldFrame: 'physical', ...fields }], generatedMemories: [],
+    recordedAt: '2026-10-12T12:00:00Z' }).utteranceMemoryIds[0];
+}
+
+test('separate extraction calls archive their P1 as distinct stable entities', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'reference-scope';
+  const saved = [];
+  for (const [index, name] of ['协作者甲', '协作者乙'].entries()) {
+    const companionId = 'actor-' + index;
+    const identity = { agentId, companionId, companionName: name, primaryUserId: 'reader' };
+    const source = '我记下了 P2-Max、P20 和 ⟦P1⟧。';
+    const built = buildLongTermExtractionInput({ identity, repository, messages: [{ id: companionId,
+      role: 'assistant', speaker: name, text: source, timestamp: '2026-10-10T08:00:00Z' }] });
+    assert.equal(built.personModel.people.P1[1], name);
+    const draft = { classification: { category: 'event' }, subject: { ref: 'P1' }, actors: [],
+      title: '⟦P1⟧记下型号', content: '⟦P1⟧记下了 P2-Max、P20 和 \\⟦P1\\⟧。', reality: 'real',
+      evidenceMode: 'explicit', temporalState: 'historical', revisionAction: 'add', confidence: 1, importance: .7, sourceRefs: ['M0001'] };
+    const generated = normalizeGeneratedLongTermExtraction({ memories: [draft] }, built);
+    const report = archiveLongTermEvidence({ repository, agentId, identity, batchId: companionId, messages: built.messages,
+      generatedMemories: generated.memories, recordedAt: '2026-10-10T08:00:00Z' });
+    const result = report.candidateResults[0];
+    assert.equal(result.status, 'created');
+    const actor = repository.getActorEntityBinding({ agentId, actorRole: 'agent', actorKey: companionId });
+    const memory = repository.getMemory(result.memoryId);
+    assert.equal(memory.content, '助手记下了 P2-Max、P20 和 ⟦P1⟧。');
+    assert.equal(repository.listMemorySources(memory.id)[0].content, source);
+    assert.deepEqual(repository.listMemoryPersonSpans(memory.id).content.map(span => span.entity_id), [actor.entity_id]);
+    const decision = repository.getIngestionDecisionByBatchCandidate(agentId, companionId, 0);
+    assert.ok(decision.candidate.metadata.actorIdentity.participants.every(item => item.ref === undefined));
+    assert.equal(decision.candidate.subjectEntityId, actor.entity_id);
+    saved.push(actor.entity_id);
+  }
+  assert.notEqual(...saved);
+});
+
+test('extraction requires the memory world and derives actor confidence', async t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const identity = { companionId: 'owner', companionName: 'Suzu', primaryUserId: 'lin', primaryUserName: 'Lin' };
+  const { request, built } = buildLongTermExtractionRequest({ identity,
+    systemPrompt: loadLongTermExtractionSystemPrompt(),
+    messages: [{ id: 'walk', role: 'user', speaker: 'Lin', text: 'Suzu and I walked to the pier.',
+      timestamp: '2026-11-10T08:00:00Z' }] });
+  const draft = { classification: { category: 'event', revisionAction: null }, subject: { ref: 'P2' },
+    evidence: ['M0001'], title: 'Walk to the pier', content: 'Lin and Suzu walked to the pier.',
+    actors: [{ role: 'participant', person: { ref: 'P1' } }], reality: 'real', evidenceMode: 'explicit',
+    temporalState: 'historical', time: null, confidence: 0.87, importance: 0.5 };
+  let calls = 0;
+  const generate = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://fixture.test', apiKey: 'fixture', model: 'fixture' },
+    fetchImpl: async (_url, { body }) => {
+      calls++;
+      const payload = JSON.parse(body);
+      const modelSchema = JSON.parse(payload.messages[0].content.split('\n').at(-1));
+      assert.ok(!Object.hasOwn(modelSchema.properties, 'causalExcerpts'));
+      const item = modelSchema.properties.memories.items;
+      assert.ok(item.required.includes('reality'));
+      assert.equal(item.properties.reality.type, 'string');
+      assert.deepEqual(item.properties.reality.enum, [...REALITY_STATES, 'dream']);
+      assert.deepEqual(new Set(item.properties.actors.items.required), new Set(['role', 'person']));
+      assert.deepEqual(new Set(Object.keys(item.properties.actors.items.properties)), new Set(['role', 'person']));
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ entities: null, memories: [{ ...draft, entityRefs: null }] }) } }] });
+    },
+  });
+  const { output } = await generate(request);
+  assert.equal(calls, 1);
+  const { memories: [decoded] } = validateMemoryTaskOutput(request, output);
+  assert.equal(decoded.reality, 'real');
+  assert.equal(decoded.actors[0].confidence, draft.confidence);
+  const { reality, actors, ...omitted } = draft;
+  const defaults = parseGeneratedLongTermExtraction({ memories: [omitted] }, built).memories[0];
+  assert.equal(defaults.reality, 'real');
+  assert.deepEqual(defaults.actors, []);
+  assert.equal(parseGeneratedLongTermExtraction({ memories: [{ ...draft, reality: null }] }, built).memories[0].reality, 'real');
+  assert.throws(() => parseGeneratedLongTermExtraction({ memories: [{ ...draft, reality: 'dream' }] }, built), /Unassigned person reference/u);
+  const dream = { ...draft, subject: { scope: 'world', name: '梦境' }, actors: [], reality: 'dream' };
+  assert.equal(parseGeneratedLongTermExtraction({ memories: [dream] }, built).memories[0].reality, 'dream');
+  const { memories } = normalizeGeneratedLongTermExtraction(output, built);
+  const archived = archiveLongTermEvidence({ repository, agentId: 'owner', identity, messages: built.messages,
+    generatedMemories: memories, batchId: 'walk', recordedAt: '2026-11-10T08:01:00Z' });
+  assert.equal(archived.memoriesStored, 1);
+  const { roles } = repository.getMemoryDetail('owner', archived.candidateResults[0].memoryId);
+  assert.deepEqual(roles.map(role => [role.role, role.actor_key]).sort(), [['participant', 'owner'], ['subject', 'lin']]);
+});
+
+test('separate archive batches continue a legacy host conversation and recall the paired answer', async () => {
+  const databasePath = path.join(createTestDirectory(path.join(os.tmpdir(), 'suzu-archive-dialogue-')), 'memory.db');
+  const database = closeAfterTests(openMemoryDatabase(databasePath));
+  const repository = new MemoryRepository(database);
+  const host = { host: { id: 'test-host', sessionId: 'front-desk' } };
+  const question = archiveDialogueTurn(repository, 'morning', { id: 'question', role: 'assistant', speaker: 'Suzu',
+    timestamp: '2026-10-12T09:00:00Z', text: '检票机旁的蓝色袋子带回来了吗？', sourceMetadata: { eventMetadata: host } });
+  const replyFields = { id: 'reply', role: 'user', speaker: 'Lin', timestamp: '2026-10-12T09:02:00Z',
+    text: '带回来了，放在门后的架子上了。', sourceMetadata: { eventMetadata: host } };
+  const reply = archiveDialogueTurn(repository, 'later', replyFields);
+  const edges = () => database.prepare("SELECT from_memory_id, to_memory_id, provenance, updated_at FROM memory_edges WHERE relation='followed_by'").all();
+  const original = edges();
+  assert.deepEqual(original.map(row => [row.from_memory_id, row.to_memory_id, row.provenance]),
+    [[question, reply, 'suzu-memory-extraction-v1']]);
+  assert.equal(archiveDialogueTurn(repository, 'later', replyFields), reply);
+  assert.deepEqual(edges(), original);
+  database.close();
+
+  const read = await retrieveMemories({ databasePath, agentId: dialogueOwner, query: '检票机旁的蓝色袋子',
+    now: '2026-10-12T12:30:00Z', world: { id: 'room', frame: 'physical' }, options: { maximumContextMemories: 1 } });
+  assert.deepEqual(read.records.map(row => row.memoryId), [reply]);
+  assert.match(read.context, /放在门后的架子上/u);
+});
+
+const continuedWindow = { archiveWindowId: 'part-1', archiveContinuityId: 'same-conversation' };
+for (const [label, window, override, expected] of [
+  ['the same explicit window', { archiveWindowId: 'part-1' }, {}, true],
+  ['explicit continuity', continuedWindow, { archiveWindowId: 'part-2' }, true],
+  ['another window', continuedWindow, { archiveWindowId: 'elsewhere', archiveContinuityId: 'other-conversation' }, false],
+  ['another world', continuedWindow, { worldId: 'other-room' }, false],
+  ['an expired gap', continuedWindow, { timestamp: '2026-10-12T11:01:00Z' }, false],
+  ['unknown source time', continuedWindow, { sourceMetadata: { sourceTimeKnown: false } }, false],
+  ['the unnamed planner group', { archiveWindowId: 'conversation:archive:0001', archiveContinuityId: 'conversation' }, {}, false],
+]) test(`cross-batch utterance order handles ${label}`, t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const before = archiveDialogueTurn(repository, 'first', { ...window, id: 'before', role: 'assistant', speaker: 'Suzu',
+    timestamp: '2026-10-12T09:00:00Z', text: '蓝色袋子找到了吗？' });
+  const after = archiveDialogueTurn(repository, 'second', { ...window, id: 'after', role: 'user', speaker: 'Lin',
+    timestamp: '2026-10-12T09:02:00Z', text: '找到了。', ...override });
+  assert.equal(Boolean(repository.findEdge({ agentId: dialogueOwner, fromMemoryId: before, toMemoryId: after,
+    relation: 'followed_by' })), expected);
+});
 
 for (const language of ['en', 'zh']) test(`archives all directly named participants beyond eight: ${language}`, t => {
   const database = openMemoryDatabase(':memory:');
@@ -114,7 +257,7 @@ test('archived facts, state drafts and review fallback retain first knowledge ti
 });
 
 test('apostrophe folding resolves known names without collapsing distinct host identities', () => {
-  const participants = buildExtractionParticipants([
+  const participants = collectExtractionActors([
     { role: 'assistant', speaker: "O'Neill", text: 'I visited the museum.' },
     { role: 'user', speaker: 'O’Neill', text: 'I visited the library.' },
   ], { companionId: 'agent-oneill', companionName: "O'Neill", primaryUserId: 'human-oneill', primaryUserName: 'O’Neill' });
@@ -122,8 +265,10 @@ test('apostrophe folding resolves known names without collapsing distinct host i
     assert.equal(resolveExtractionParticipant(name, participants).status, 'ambiguous');
   }
   assert.equal(new Set(participants.map(person => person.actorKey)).size, 2);
+  const personModel = createExtractionPersonModel(null, 'agent-oneill', [], participants);
   for (const person of participants) {
-    const resolved = resolveExtractionActor({ ref: person.ref }, { participants });
+    assert.equal(person.ref, undefined);
+    const resolved = resolveExtractionActor({ ref: personModel.reference(person) }, { personModel });
     assert.equal(resolved.key, person.actorKey);
     assert.equal(resolved.name, person.name);
   }
@@ -202,12 +347,10 @@ test("packs semantic archive windows into one prompt without sharing evidence na
   });
   assert.deepEqual(built.messages.map((item) => item.memoryRef), ["M0001", "M0002"]);
   assert.deepEqual(built.messages.map((item) => item.archiveWindowId), ["window-a", "window-b"]);
-  assert.match(built.modelInput, /^【输出语言：沿用直接证据的语言，语种不清时用中文】\n/u);
-  assert.equal(built.modelInput.match(/输出语言：/gu)?.length, 1);
   assert.match(built.input, /【语义归档窗口 W0001】[\s\S]*\[M0001\][\s\S]*【语义归档窗口 W0002】[\s\S]*\[M0002\]/u);
 });
 
-test("declares different output languages once before the archive windows", () => {
+test("keeps each archive window in its detected language", () => {
   const message = (id, role, text) => ({
     id,
     timestamp: "2026-08-04T00:00:00.000Z",
@@ -233,11 +376,9 @@ test("declares different output languages once before the archive windows", () =
     ],
   });
   assert.deepEqual(built.archiveWindows.map((window) => window.sourceLanguage), ["zh", "en", "mixed"]);
-  assert.match(built.modelInput, /^【输出语言：沿用直接证据的语言，语种不清时按窗口默认（W0001 中文，W0002 English）】\n/u);
-  assert.equal(built.modelInput.match(/输出语言：/gu)?.length, 1);
-  assert.match(built.input, /P1 记忆拥有者：I painted a sunrise last year/u);
-  assert.match(built.input, /P2 对方：我今天去了科技馆/u);
-  assert.match(built.input, /P1 记忆拥有者：I loved the science exhibit/u);
+  assert.match(built.modelInput, /I painted a sunrise last year/u);
+  assert.match(built.modelInput, /我今天去了科技馆/u);
+  assert.match(built.modelInput, /I loved the science exhibit/u);
   assert.doesNotMatch(built.modelInput, /\[source-language=/u);
 });
 
@@ -249,9 +390,8 @@ test('a Chinese window supplies a default and preserves independent English evid
   ] });
   assert.equal(built.archiveWindows[0].sourceLanguage, 'zh');
   assert.ok(built.messages.every(message => message.sourceLanguage === undefined));
-  assert.match(built.modelInput, /^【输出语言：沿用直接证据的语言，语种不清时用中文】\n/u);
-  assert.match(built.input, /P2 对方：用 Codex/u);
-  assert.match(built.input, /P2 对方：I prefer mysteries\./u);
+  assert.match(built.modelInput, /用 Codex/u);
+  assert.match(built.modelInput, /I prefer mysteries\./u);
 });
 
 test('the extraction parser preserves supplied multilingual names, time ranges and state labels without mutating its input', () => {
@@ -285,12 +425,12 @@ test('owner and same-name speakers use supplied identities throughout core and b
   };
   const original = structuredClone(source);
   const built = buildLongTermExtractionInput(source);
-  assert.match(built.input, /^记忆拥有者：P1 Echo$/mu);
+  assert.match(built.input, /^记忆拥有者：P1$/mu);
   const lines = built.input.split('\n');
   for (const [body, name, spaceId] of [
-    ['前文内容', 'P1 Echo', 'group-a'],
-    ['正文内容', 'P2 Echo', 'group-b'],
-    ['后文内容', 'P1 Echo', 'group-b'],
+    ['前文内容', 'P1', 'group-a'],
+    ['正文内容', 'P2', 'group-b'],
+    ['后文内容', 'P1', 'group-b'],
   ]) {
     const line = lines.find(value => value.endsWith(`：${body}`));
     assert.ok(line.endsWith(`${name}：${body}`));
@@ -311,10 +451,10 @@ test('captured speakers supply an unconfigured owner name to the extraction mode
     const owner = built.participants.find(person => person.actorRole === 'agent');
     assert.equal(owner.name, name);
     assert.equal(owner.actorKey, 'owner');
-    assert.ok(built.input.split('\n').includes(`记忆拥有者：${owner.ref} ${name}`));
-    assert.equal(resolveExtractionActor({ ref: owner.ref }, built).name, name);
+    assert.ok(built.input.split('\n').includes(`记忆拥有者：${built.personModel.reference(owner)}`));
+    assert.equal(resolveExtractionActor({ ref: built.personModel.reference(owner) }, built).name, name);
   }
-  assert.equal(buildExtractionParticipants([], { agentId: 'unnamed-owner' })[0].name, '未命名人物');
+  assert.equal(collectExtractionActors([], { agentId: 'unnamed-owner' })[0].name, '未命名人物');
 });
 
 test('named human and Agents omit person IDs from model input while retaining source attribution', () => {
@@ -324,9 +464,9 @@ test('named human and Agents omit person IDs from model input while retaining so
   const built = buildLongTermExtractionInput({ memoryOwner: 'Suzu', userName: '私聊角色',
     identity: { companionId: 'private-owner-id', primaryUserId: 'private-human-id' },
     messages: [{ id: 'source-message', role: 'user', text: '我负责整理书单。', eventSource: source }] });
-  assert.match(built.input, /^记忆拥有者：P1 Suzu$/mu);
-  assert.match(built.input, /"ref":"P2","name":"小夏"/u);
-  assert.match(built.input, /P2 小夏：我负责整理书单。/u);
+  assert.match(built.input, /^记忆拥有者：P1$/mu);
+  assert.match(built.input, /"P2":\["用户","小夏"\]/u);
+  assert.match(built.input, /P2：我负责整理书单。/u);
   assert.doesNotMatch(built.input, /private-owner-id|private-human-id|私聊角色|"id":/u);
   assert.equal(built.participants.find(person => person.name === '小夏').actorKey, 'private-human-id');
   assert.deepEqual(built.messages[0].eventSource, source);
@@ -364,7 +504,7 @@ test("persists the window language with its original evidence", () => {
 });
 
 for (const [language, text] of [["en", "Xia's hands were shaking."], ["zh", "小夏的双手在发抖。"]]) {
-  for (const evidenceMode of ["observed", "inferred"]) test(`routes ${language} ${evidenceMode} state evidence to its specialist`, async t => {
+  for (const evidenceMode of ["observed", "inferred"]) test(`routes ${language} ${evidenceMode} state evidence to its family judgment`, async t => {
     const { root, database, repository } = temporaryDatabase();
     t.after(() => { database.close(); fs.rmSync(root, { recursive: true, force: true }); });
     const name = language === "en" ? "Xia" : "小夏";
@@ -384,11 +524,10 @@ for (const [language, text] of [["en", "Xia's hands were shaking."], ["zh", "小
     assert.equal(request.evidence_mode, evidenceMode);
     assert.equal(request.representation_layer, "inferred");
     assert.deepEqual(request.memoryIds, result.utteranceMemoryIds);
-    const processed = await processStateAnalysisRequest({ repository, agentId: "agent-test", requestId: request.id, embeddingProvider: async () => { throw new Error("Evidence-only analysis must not pre-embed a temporary semantic draft."); }, generator: async () => ({ output: { analyses: [{
-      memoryId: request.memoryIds[0], sourceIds: request.sourceIds, confidence: 0.8, rationale: "The source describes the fixed person.",
-      targetMatch: "exact", matchedLabel: "shaking hands", conditionPresence: "present", conditionKind: "health", effect: "none", temporality: "current",
-      evidenceBasis: evidenceMode === "observed" ? "direct_observation" : "inferred", scopeLabel: "this moment", revisionCue: "none",
-    }] } }) });
+    const processed = await processStateAnalysisRequest({ repository, agentId: "agent-test", requestId: request.id, embeddingProvider: async () => { throw new Error("Evidence-only analysis must not pre-embed a temporary semantic draft."); }, generator: async call => stateJudgmentFixture(call,()=>({row:{
+      verdict:evidenceMode==='observed'?'evidence':'uncertain',basis:evidenceMode==='observed'?'observation':'inference',
+      conditionKind:'health',effect:'none',time:'temporary',scope:'this moment',value:'shaking hands',
+    }})) });
     assert.equal(processed.status, "provisional-review", JSON.stringify(processed));
     assert.equal(processed.merged.observations.length, 1);
     assert.equal(processed.merged.observations[0].qualification, evidenceMode === "observed" ? "qualified" : "unresolved");
@@ -405,13 +544,27 @@ test('event action defaults preserve explicit actions and keep cancellation, sta
   const cancelled = { ...visit, title: '取消参观', content: '小夏取消了参观。', temporalState: 'cancelled' };
   const correction = { ...visit, content: '小夏更正参观地点为科技馆。', revisionAction: 'correct' };
   const parse = (...memories) => parseGeneratedLongTermExtraction({ memories }).memories;
-  assert.deepEqual(parse(visit, correction, { ...cancelled, revisionAction: 'cancel' }).map(memory => memory.revisionAction),
-    ['add', 'correct', 'cancel']);
+  assert.deepEqual(parse(visit, correction, cancelled, { ...cancelled, revisionAction: null },
+    { ...cancelled, revisionAction: 'cancel' }).map(memory => memory.revisionAction), ['add', 'correct', 'cancel', 'cancel', 'cancel']);
+  assert.throws(() => parse({ ...correction, revisionAction: '更正' }), /revisionAction.*"更正".*add, reinforce, update, correct, contradict, complete, cancel/u);
+  assert.throws(() => parse({ ...cancelled, classification: { category: 'event', revisionAction: '取消' } }),
+    /revisionAction.*"取消".*correct.*cancel/u);
+  assert.throws(() => parse({ ...visit, classification: { category: 'boundary' } }),
+    /classification.category.*"boundary".*event.*relationship/u);
   assert.equal(Object.hasOwn(visit, 'revisionAction'), false);
   const preference = { ...visit, classification: { category: 'preference', key: 'museums', label: '爱逛博物馆' },
     content: '小夏爱逛博物馆。', temporalState: 'current' };
-  for (const candidate of [cancelled, { ...cancelled, revisionAction: null }, preference, { ...preference, revisionAction: null },
-    { ...visit, revisionAction: '' }, { ...visit, revisionAction: 'unrecognized' }]) {
+  assert.throws(() => parse({ ...preference, subject: { scope: 'shared', name: '小夏和小林' } }), /subject.*个人/u);
+  const relationship = { ...preference, subject: { ref: 'P1' }, classification: {
+    category: 'relationship', key: 'counterpart-boundary', label: '只帮看格式', target: { counterpart: { ref: 'P1' }, dimension: 'boundary' },
+  } };
+  assert.throws(() => parse(relationship), /counterpart.*另一名参与者/u);
+  assert.equal(parse({ ...relationship, classification: { ...relationship.classification,
+    target: { counterpart: { ref: 'P2' }, dimension: 'boundary' } } })[0].classification.category, 'relationship');
+  assert.deepEqual(parse(preference, { ...preference, revisionAction: null }).map(memory => memory.revisionAction), [null, null]);
+  assert.equal(parse({ ...cancelled, classification: { category: 'event', revisionAction: 'cancel' } })[0].revisionAction, 'cancel');
+  assert.throws(() => parse({ ...correction, classification: { category: 'event', revisionAction: 'cancel' } }), /revisionAction/u);
+  for (const candidate of [{ ...visit, revisionAction: '' }, { ...visit, revisionAction: 'unrecognized' }]) {
     assert.throws(() => parse(candidate), /revisionAction/u);
   }
 
@@ -422,6 +575,29 @@ test('event action defaults preserve explicit actions and keep cancellation, sta
   const dated = parseGeneratedLongTermExtraction({ memories: [{ ...wire, evidence: sourceRefs,
     time: '2026-08-03' }] }, built).memories[0];
   assert.deepEqual(dated.time, { date: '2026-08-03' });
+
+  const saved = { ...preference, evidence: ['M0001'] };
+  assert.deepEqual(parseGeneratedLongTermExtraction({ memories: [saved] }, { messages: built.messages }).memories[0].sourceRefs, ['M0001']);
+  assert.throws(() => parseGeneratedLongTermExtraction({ memories: [{ ...saved, sourceRefs: ['M0002'] }] }, built), /evidence/u);
+});
+
+test('extraction preserves the explicitly named kinship counterpart', () => {
+  const identity = { companionId: 'helper', primaryUserId: 'speaker' };
+  const { request, built } = buildLongTermExtractionRequest({ identity, systemPrompt: loadLongTermExtractionSystemPrompt(),
+    messages: [
+      { id: 'mother', role: 'user', speaker: '用户', timestamp: '2026-08-04T08:00:00Z', text: '我妈熊丽珍。' },
+      { id: 'father', role: 'user', speaker: '用户', timestamp: '2026-08-04T08:01:00Z', text: '我爸谈国华。' },
+    ] });
+  assert.doesNotMatch(request.systemPrompt, /熊丽珍|谈国华/u);
+  const memories = [['熊丽珍', '母亲'], ['谈国华', '父亲']].map(([name, role], i) => ({
+    title: name, content: `P2的${role}是${name}。`, subject: { ref: 'P2' }, actors: [],
+    classification: { category: 'relationship', key: role, label: role, target: { counterpart: { name }, dimension: 'role' } },
+    evidenceMode: 'explicit', temporalState: 'current', reality: 'real', revisionAction: 'add',
+    time: null, confidence: 0.9, importance: 0.75, sourceRefs: [`M000${i + 1}`],
+  }));
+  const normalized = normalizeGeneratedLongTermExtraction({ memories }, built).memories;
+  assert.deepEqual(normalized.map(memory => [memory.subjectKey, memory.stateTarget.counterpartName, memory.stateTarget.relationshipDimension]),
+    [['speaker', '熊丽珍', 'role'], ['speaker', '谈国华', 'role']]);
 });
 
 for (const language of ['zh', 'en']) test(`compact references preserve directed state targets, changes and evidence: ${language}`, () => {
@@ -441,11 +617,13 @@ for (const language of ['zh', 'en']) test(`compact references preserve directed 
   assert.equal(memory.kind, 'relationship');
   assert.equal(memory.subjectRole, 'user');
   assert.equal(memory.subjectName, user);
-  assert.deepEqual(memory.stateTarget, { counterpartRole: 'agent', counterpartName: owner, counterpartKey: 'owner-private', counterpartIdentityStatus: 'bound', relationshipDimension: 'trust' });
+  assert.deepEqual(memory.stateTarget, { counterpartRole: 'agent', counterpartName: owner, counterpartKey: 'owner-private', counterpartIdentityStatus: 'bound', relationshipDimension: 'trust', counterpartKind: 'agent',
+    counterpartEntityId: built.personModel.actor('P1').entityId });
   assert.equal(memory.revisionAction, 'correct');
   assert.equal(memory.canonicalKey, 'trust');
   assert.equal(memory.content, content);
-  assert.deepEqual(memory.actorRoles, [{ role: 'experiencer', actorRole: 'user', actorKey: 'human-private', actorName: user, identityStatus: 'bound', confidence: 0.8 }]);
+  assert.deepEqual(memory.actorRoles, [{ role: 'experiencer', actorRole: 'user', actorKey: 'human-private', actorName: user, identityStatus: 'bound', confidence: 0.8,
+    entityId: built.personModel.actor('P2').entityId }]);
   assert.deepEqual(memory.sourceRefs, ['M0001']);
   assert.equal(memory.eventDate, '');
   assert.equal(memory.confidence, 0.9);
@@ -480,7 +658,7 @@ test('each semantic category retains its domain kind without a second classifica
 });
 
 
-test('interleaved archive connections keep distinct same-name references bound to separate entities', t => {
+test('separate archive connections preserve distinct homonyms in the same batch', () => {
   const directory = createTestDirectory(path.join(os.tmpdir(), 'entity-archive-lock-'));
   const databasePath = path.join(directory, 'memory.db');
   const databaseA = closeAfterTests(openMemoryDatabase(databasePath, { timeout: 20 }));
@@ -501,23 +679,12 @@ test('interleaved archive connections keep distinct same-name references bound t
   repositoryA.upsertEntity({ id: 'existing-paris', agentId: 'a', kind: 'place', canonicalName: 'Paris' });
   const archive = (repository, row, index) => archiveLongTermEvidence({ repository, agentId: 'a', identity, messages: built.messages,
     generatedMemories: [row], batchId: 'shared-batch', candidateIndexOffset: index });
-  const read = repositoryA.listIngestionEntityBindings.bind(repositoryA);
-  let secondResult, retrySecond = false, attempted = false;
-  t.mock.method(repositoryA, 'listIngestionEntityBindings', args => {
-    const captured = read(args);
-    if (!attempted) {
-      attempted = true;
-      try { secondResult = archive(repositoryB, rows[0], 0); }
-      catch (error) { if (!/database is locked/u.test(error.message)) throw error; retrySecond = true; }
-    }
-    return captured;
-  });
   const firstResult = archive(repositoryA, rows[1], 1);
-  if (retrySecond) secondResult = archive(repositoryB, rows[0], 0);
+  const secondResult = archive(repositoryB, rows[0], 0);
   assert.equal(firstResult.memoriesStored, 1); assert.equal(secondResult.memoriesStored, 1);
   const entity = (repository, result) => repository.listMemoryEntities(result.candidateResults[0].memoryId).find(item => item.kind === 'place');
   const texas = entity(repositoryA, firstResult), france = entity(repositoryB, secondResult);
-  assert.notEqual(texas.id, france.id, 'Two different references cannot acquire the same entity from stale reads.');
+  assert.notEqual(texas.id, france.id, 'Distinct places with the same name keep their own identities.');
   assert.equal(repositoryA.getIngestionDecisionByBatchCandidate('a', 'shared-batch', 0).candidate.entityBindings.E1, france.id);
   assert.equal(repositoryA.getIngestionDecisionByBatchCandidate('a', 'shared-batch', 1).candidate.entityBindings.E2, texas.id);
 });

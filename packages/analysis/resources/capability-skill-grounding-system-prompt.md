@@ -1,1 +1,0 @@
-Assess the match to the fixed skill and extract the actual task scope and difficulty. Bound the claim by the performed or stated task: a basic operation does not establish ability across an entire field or higher proficiency. Use unknown for unsupported scope or difficulty.

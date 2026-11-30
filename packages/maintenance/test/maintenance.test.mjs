@@ -1,3 +1,4 @@
+import { stateJudgmentFixture } from '../../analysis/test/state-judgment-fixture.mjs';
 import { maintenanceWorkStatus } from '../src/index.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -89,12 +90,12 @@ test("immediate lane performs deterministic work and only queues expensive follo
     memoryIds: ["event-1"],
   });
   assert.equal(first.status, "completed");
-  assert.equal(first.queued.length, 3);
+  assert.equal(first.queued.length, 2);
   assert.equal(first.queued.every((task) => task.wasInserted), true);
   assert.equal(replay.queued.every((task) => !task.wasInserted), true);
   const status = inspectMaintenance({ repository, agentId: AGENT_ID });
-  assert.equal(status.tasks.length, 3);
-  assert.equal(status.runnableTaskCount, 3);
+  assert.equal(status.tasks.length, 2);
+  assert.equal(status.runnableTaskCount, 2);
   assert.equal(status.taskCounts["embedding:memory-embedding:pending"], 1);
   assert.equal(status.taskCounts["semantic:retrieval-context:pending"], undefined);
   assert.equal(status.taskCounts["semantic:structure-proposal:pending"], 1);
@@ -148,7 +149,7 @@ test("immediate lane can index evidence without sending it through semantic main
   const embedding = tasks.find((task) => task.task_type === "memory-embedding");
   const semantic = tasks.filter((task) => task.lane === "semantic");
   assert.deepEqual(embedding.payload.memoryIds, ["event-1", "utterance-1"]);
-  assert.equal(semantic.length, 2);
+  assert.equal(semantic.length, 1);
   assert.equal(semantic.every((task) => (
     JSON.stringify(task.payload.memoryIds) === JSON.stringify(["event-1"])
   )), true);
@@ -199,6 +200,31 @@ test('a changed item retries without discarding a completed peer embedding', asy
   assert.equal(calls[1].length, 1, 'the successful peer must not be embedded again');
   assert.match(calls[1][0], /修正后/);
   assert.equal(repository.listEmbeddings(AGENT_ID, provider.model).length, 2);
+});
+
+test('embedding maintenance claims more than one full request and keeps two in flight', async t => {
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+  for (let index = 0; index < 23; index++) {
+    const id = `batch-event-${index}`;
+    seedMemory(repository, id, `Observed outing ${index}.`);
+    runImmediateMemoryMaintenance({ repository, agentId: AGENT_ID, batchId: id, memoryIds: [id] });
+  }
+  const batches = [];
+  let inFlight = 0, peak = 0;
+  const provider = Object.assign(async () => assert.fail('Use the batched provider.'), { model: 'fixture', dimensions: 2 });
+  provider.embedMany = async texts => {
+    batches.push(texts.length);
+    peak = Math.max(peak, ++inFlight);
+    await new Promise(resolve => setImmediate(resolve));
+    inFlight--;
+    return { model: provider.model, vectors: texts.map(() => [1, 0]) };
+  };
+  const result = await runEmbeddingMaintenance({ repository, agentId: AGENT_ID, embeddingProvider: provider });
+  assert.deepEqual(batches, [10, 10, 3]);
+  assert.equal(peak, 2);
+  assert.equal(result.tasksCompleted, 23);
+  assert.equal(result.report.added, 23);
 });
 
 test("embedding lane combines queued memory ids and reuses completed vectors", async () => {
@@ -300,7 +326,7 @@ test("semantic lane keeps retrieval context and structure prompts separate", asy
     retrievalContextGenerator: generator,
     structureGenerator: generator,
     maximumTasks: 10,
-    minimumStructureMemories: 2,
+    flushStructure: true,
   });
   assert.equal(result.status, "completed");
   assert.equal(result.selected, 2);
@@ -346,9 +372,9 @@ test('automatic maintenance plans and completes same-batch causal work after ini
       rationale: 'The closure explicitly caused the cancellation.' }] : [] } };
   };
   const grouped = await runSemanticTaskMaintenance({ repository, agentId: AGENT_ID, structureGenerator: generator,
-    retrievalContextGenerator: null, minimumStructureMemories: 2 });
+    retrievalContextGenerator: null, flushStructure: true });
   assert.equal(grouped.status, 'completed');
-  const args = { repository, agentId: AGENT_ID, generator, maximumRuns: 10, minimumTriggerMemories: 2 };
+  const args = { repository, agentId: AGENT_ID, generator, maximumRuns: 10 };
   const organized = await processPlannedConsolidationRuns(args);
   assert.equal(organized.selected, 1); assert.equal(organized.results[0].relationProposalCount, 1);
   assert.deepEqual(calls, ['memory-structure-proposals-v2', 'memory-relation-proposals-v2']);
@@ -374,7 +400,7 @@ test("pending topic and episode candidates immediately queue normal maintenance"
     repository,
     agentId: AGENT_ID,
     retrievalContextGenerator: null,
-    minimumStructureMemories: 2,
+    flushStructure: true,
     structureGenerator: async ({ schemaName }) => {
       assert.equal(schemaName, "memory-structure-proposals-v2");
       return {
@@ -614,36 +640,7 @@ test(`semantic maintenance applies a request-bound self report from ${subjectRol
     memoryIds: [utterance.id],
     sourceIds: [source.id],
   });
-  const generator = async ({ analyzerRole }) => {
-    const common = {
-      memoryId: utterance.id,
-      sourceIds: [source.id],
-      confidence: 0.98,
-      rationale: "原话直接支持。",
-    };
-    const outputs = {
-      "object-grounding": {
-        analyses: [{ ...common, targetMatch: "exact", matchedLabel: "解谜游戏" }],
-      },
-      "explicit-expression": {
-        analyses: [{ ...common, expressionType: "likes", directness: "explicit_self_statement" }],
-      },
-      "behavior-conditions": { analyses: [] },
-      "sharing-affect": { analyses: [] },
-      "time-scope": {
-        analyses: [{
-          ...common,
-          stateTime: "current",
-          occurrencePattern: "repeated",
-          scopeKind: "category",
-          scopeLabel: "解谜游戏",
-          contextLabel: "",
-          revisionCue: "none",
-        }],
-      },
-    };
-    return { output: outputs[analyzerRole], model: `test-${analyzerRole}`, usage: {} };
-  };
+  const generator = async call => stateJudgmentFixture(call,()=>({row:{scopeKind:'category'}}));
 
   const result = await runSemanticMemoryMaintenance({
     repository,
@@ -677,16 +674,16 @@ test(`semantic maintenance applies a request-bound self report from ${subjectRol
 
 
 test('work status consistently accounts for providers, accumulating tasks and completed progress', () => {
-  const status = { taskCounts: { 'semantic:event-continuity:pending': 2,
+  const status = { taskCounts: {
     'semantic:structure-proposal:pending': 3, 'semantic:structure-proposal:failed': 1,
     'semantic:retrieval-context:pending': 4, 'embedding:memory-embedding:pending': 5 },
     structureQueue: { accumulatingTaskCount: 3 } };
   const providers = { generator() {}, structureGenerator() {}, retrievalContextGenerator: null, embedding: null };
   const before = maintenanceWorkStatus(status, providers);
-  assert.equal(before.pending.tasks, 4); assert.equal(before.failures, 1); assert.equal(before.deferred.tasks, 10);
+  assert.equal(before.pending.tasks, 4); assert.equal(before.failures, 1); assert.equal(before.deferred.tasks, 8);
   providers.embedding = () => {};
   const after = maintenanceWorkStatus(status, providers);
-  assert.equal(after.pending.tasks, 11); assert.equal(after.deferred.tasks, 3);
+  assert.equal(after.pending.tasks, 9); assert.equal(after.deferred.tasks, 3);
   assert.equal(maintenanceWorkStatus(status, providers, { lane: 'embedding' }).total, 5);
   status.taskCounts['semantic:retrieval-context:completed'] = 1;
   const progressed = maintenanceWorkStatus(status, providers);

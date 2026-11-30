@@ -224,7 +224,7 @@
         "minimumMemories": 1,
         "maximumMemories": 1,
         "required": [
-          { "kind": "commitment", "subjectRole": "shared", "temporalState": "planned", "contentIncludes": ["照片"] }
+          { "kind": "event", "subjectRole": "shared", "temporalState": "planned", "contentIncludes": ["照片"] }
         ]
       }
     }

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 import { proposeMemoryStructure, readOrganizationInput, selectOrganizationInput, assertOrganizationInputCurrent,
-  organizationInputIsCurrent, OrganizationInputChangedError } from "@suzu-memory/core";
+  organizationInputIsCurrent, OrganizationInputChangedError, readStructureSummaryMaterial, createMemoryPersonModel, resolveModelOutput } from "@suzu-memory/core";
 import { organizationRejection } from './rejection.mjs';
 
 import {
@@ -19,7 +19,7 @@ import {
 import { buildStructureSnapshot } from "./snapshot.mjs";
 import { canProposeStructure, enforceStructureCandidatePolicy } from "./policy.mjs";
 import { generateStructureSummary, structureSummaryNeedsRefresh, refreshStructureSummary as refreshSummary } from './summary-service.mjs';
-import { withGenerationReferences, assertGenerationRequestBudget, STRUCTURE_REQUEST_CHARACTERS } from './generation-input.mjs';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "system-prompt.md");
@@ -65,7 +65,7 @@ export async function recordUsage({ generation, usageLedgerPath, agentId, batchI
 export function prepareStructureGeneration({
   repository, agentId, batchId, memoryIds, nearbyContainerIds = [],
   snapshotOptions = {}, systemPromptPath = DEFAULT_PROMPT_PATH, generator, maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
-  maximumRequestCharacters = STRUCTURE_REQUEST_CHARACTERS,
+  maximumRequestCharacters,
 }) {
   const limit = proposalCountLimit(maximumProposals);
   if (limit === 0) return { snapshot: null, request: null, reason: 'proposal-budget-zero' };
@@ -78,17 +78,19 @@ export function prepareStructureGeneration({
     maxSnapshotChars: Infinity, ...snapshotOptions,
   });
   if (!snapshot.currentMemories.length || !canProposeStructure(snapshot)) return { snapshot, request: null, reason: snapshot.currentMemories.length ? "no-possible-structure-operation" : "no-eligible-current-memories" };
-  const systemPrompt = [fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim(), STRUCTURE_SUMMARY_INSTRUCTIONS].join('\n\n');
+  const historicalPrefix = Boolean(snapshot.retrospectiveContext);
+  const systemPrompt = [...(historicalPrefix ? [SHARED_ORGANIZATION_MATERIAL] : []),
+    fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim(), STRUCTURE_SUMMARY_INSTRUCTIONS].join('\n\n');
   const input = buildStructureGenerationInput(snapshot);
   const request = withGenerationReferences(withStructureModelOutput({
     input,
     systemPrompt,
+    buildPersonModel: (records, sourceRows) => createMemoryPersonModel(repository, agentId, records, { sourceRows }),
     schema: proposalSchemaForLimit(MEMORY_STRUCTURE_OUTPUT_SCHEMA, limit),
     schemaName: "memory-structure-proposals-v2",
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),
-  }));
-  assertGenerationRequestBudget(request, maximumRequestCharacters, generator);
-  return { snapshot, request, inputVersion: readOrganizationInput(repository, agentId,
+  }), { historicalPrefix, sharedNewFirst: true });
+  return { snapshot, ...prepareGenerationRequest(request, maximumRequestCharacters, generator), inputVersion: readOrganizationInput(repository, agentId,
     [...snapshot.currentMemories.map(memory => memory.id), ...snapshot.candidateContainers.flatMap(container => [container.id, ...container.memberIds])]) };
 }
 
@@ -104,7 +106,7 @@ export async function proposeStructuresForBatch({
   snapshotOptions = {},
   candidatePolicy = {},
   maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
-  maximumRequestCharacters = STRUCTURE_REQUEST_CHARACTERS,
+  maximumRequestCharacters,
   preparedGeneration = null,
 } = {}) {
   if (!repository) throw new Error("Memory structurer requires a repository.");
@@ -140,7 +142,8 @@ export async function proposeStructuresForBatch({
     batchId: normalizedBatchId,
     warnings,
   });
-  const parsed = parseStructureGeneration(generation?.output, { maximumProposals });
+  const parsed = parseStructureGeneration(resolveModelOutput(request, generation), { maximumProposals });
+  const model = generation.personModel || request.personModel;
   const inputChanged = !organizationInputIsCurrent(repository, normalizedAgentId, inputVersion);
   const proposed = [];
   const duplicates = [];
@@ -148,31 +151,48 @@ export async function proposeStructuresForBatch({
   const operations = [], attachments = new Map();
   for (const [index, candidate] of parsed.proposals.entries()) {
     try {
-      const guardedCandidate = enforceStructureCandidatePolicy(candidate, snapshot, { timeZone: repository.timeZone, ...candidatePolicy });
+      const target = candidate.operation === 'attach' && repository.getMemory(candidate.targetMemoryId);
+      const linkOnly = target?.kind === 'topic' && readStructureSummaryMaterial(repository, target)?.topicScope === true;
+      const guardedCandidate = enforceStructureCandidatePolicy(candidate, snapshot, {
+        timeZone: repository.timeZone, ...candidatePolicy,
+        ...(linkOnly || target?.kind === 'episode' ? { requireSummary: false } : {}),
+      });
       if (guardedCandidate.operation === 'attach') {
         let group = attachments.get(guardedCandidate.targetMemoryId);
         if (!group) { group = []; attachments.set(guardedCandidate.targetMemoryId, group); operations.push(group); }
-        group.push({ index, candidate: guardedCandidate });
+        group.push({ index, candidate: guardedCandidate, linkOnly });
       } else operations.push([{ index, candidate: guardedCandidate }]);
     } catch (error) { rejected.push(organizationRejection(error, { index, candidate, inputVersion, generation })); }
   }
   for (const group of operations) {
-    const { index, candidate } = group[0];
+    const { index, candidate, linkOnly } = group[0];
     try {
       const guardedCandidate = { ...candidate,
         memberIds: [...new Set(group.flatMap(item => item.candidate.memberIds))] };
-      if (candidate.operation === 'attach' && (group.length > 1
+      if (linkOnly) {
+        guardedCandidate.title = '';
+        guardedCandidate.content = '';
+        guardedCandidate.expectedTarget = undefined;
+      } else if (candidate.operation === 'attach' && (candidate.kind === 'episode' || group.length > 1
         || structureSummaryNeedsRefresh(repository, normalizedAgentId, candidate.targetMemoryId))) {
         const summary = await generateStructureSummary({ repository, agentId: normalizedAgentId,
           memoryId: candidate.targetMemoryId, extraMemberIds: guardedCandidate.memberIds, generator,
           onGeneration: generation => recordUsage({ generation, usageLedgerPath, agentId: normalizedAgentId,
-            batchId: normalizedBatchId, warnings }) });
+            batchId: normalizedBatchId, warnings, feature: 'memory-structure-summary' }) });
         summary.assertCurrent();
+        guardedCandidate.expectedTarget = summary.expectedTarget;
+        guardedCandidate.summaryGenerated = true;
         guardedCandidate.title = summary.title;
         guardedCandidate.content = summary.content;
+      } else {
+        const target = model?.row(guardedCandidate.targetMemoryId);
+        const ids = [guardedCandidate.targetMemoryId, ...guardedCandidate.memberIds];
+        guardedCandidate.title = decodeGenerationText(model, ids, guardedCandidate.title || target?.title || '');
+        guardedCandidate.content = decodeGenerationText(model, ids, guardedCandidate.content || target?.content || '');
       }
+      const rationale = decodeGenerationText(model, [guardedCandidate.targetMemoryId, ...guardedCandidate.memberIds], guardedCandidate.rationale || '');
       const proposal = proposeMemoryStructure(repository, {
-        ...guardedCandidate,
+        ...guardedCandidate, rationale: rationale.text ?? rationale,
         expectedInput: selectOrganizationInput(inputVersion,
           [...guardedCandidate.memberIds, guardedCandidate.targetMemoryId, ...(guardedCandidate.expectedTarget?.memberIds || [])]),
         agentId: normalizedAgentId,
@@ -182,6 +202,7 @@ export async function proposeStructuresForBatch({
           generatorModel: clean(generation?.model),
           generatorRequestId: clean(generation?.requestId),
           candidateIndex: index,
+          ...(rationale.personSpans?.length && { rationalePersonSpans: rationale.personSpans }),
         },
       });
       (proposal.wasInserted ? proposed : duplicates).push(proposal);
@@ -207,9 +228,10 @@ export async function proposeStructuresForBatch({
   };
 }
 
-export async function refreshStructureSummary({ usageLedgerPath = '', batchId = '', ...options }) {
+export async function refreshStructureSummary({ usageLedgerPath = '', batchId = '', recordUsage: account, ...options }) {
   const warnings = [];
-  const result = await refreshSummary({ ...options, recordUsage: generation => recordUsage({ generation,
-    usageLedgerPath, agentId: options.agentId, batchId, warnings }) });
+  const result = await refreshSummary({ ...options, recordUsage: account ?? (generation => recordUsage({
+    generation, usageLedgerPath, agentId: options.agentId, batchId, warnings, feature: 'memory-structure-summary',
+  })) });
   return { ...result, warnings };
 }

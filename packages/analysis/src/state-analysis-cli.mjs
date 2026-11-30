@@ -14,7 +14,7 @@ import {
   openMemoryDatabase,
 } from "@suzu-memory/core";
 
-import { processPendingStateAnalysisRequests } from "./state-analysis-request-service.mjs";
+import { processPendingStateAnalysisRequests, DEFAULT_MAXIMUM_STATE_REQUESTS } from "./state-analysis-request-service.mjs";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -46,7 +46,7 @@ function parseOptions(values) {
 }
 
 function boundedMaximum(value) {
-  if (value === undefined || value === "") return 10;
+  if (value === undefined || value === "") return DEFAULT_MAXIMUM_STATE_REQUESTS;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
     throw new Error("memory-analyze 的 --max-requests 必须是 1 到 500 的整数。");

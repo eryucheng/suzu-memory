@@ -29,6 +29,38 @@ test('a date resolved by the model from broader context remains a usable old-sty
   assert.equal(extractWithTime(built, { date: '2023-07-01' }).eventDate, '2023-07-01');
 });
 
+test('calendar arguments use the selected source day and preserve the supplied precision', () => {
+  const built = buildLongTermExtractionInput({ messages: [message('和吴越说好了，改到下周三下午两点。', {
+    timestamp: '2026-07-06T13:10:00Z',
+  }), message('下一年开工，具体月份待定。', { timestamp: '2026-12-20T13:00:00Z', id: 'year' })] });
+  const meeting = extractWithTime(built, { ref: 'M0001.2', unit: 'week', offset: 1, weekday: 3, clock: '14:00' }, ['M0001.2']);
+  assert.equal(meeting.eventDate, '2026-07-15');
+  assert.equal(meeting.eventStart, '2026-07-15T06:00:00.000Z');
+  assert.equal(meeting.eventTimeSourceRef, 'M0001');
+  const nextYear = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 }, ['M0002']);
+  assert.deepEqual(nextYear.eventTimeRange, { startDate: '2027-01-01', endDate: '2027-12-31', precision: 'year' });
+  assert.equal(nextYear.eventDate, '');
+  const badAnchor = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 });
+  assert.equal(badAnchor.eventDate, '');
+  assert.equal(badAnchor.eventTimeRange, undefined);
+  const invalidDay = extractWithTime(built, { ref: 'M0001', unit: 'month', offset: 7, day: 30 });
+  assert.equal(invalidDay.eventDate, '');
+  assert.equal(invalidDay.content, meeting.content);
+});
+
+test('local clock resolution uses the event day’s offset and keeps the date for a skipped clock time', () => {
+  const built = buildLongTermExtractionInput({ timeZone: 'America/Los_Angeles', messages: [
+    message('明天上午十点在博物馆碰面。', { timestamp: '2026-03-08T03:00:00Z' }),
+  ] });
+  const argumentsForDay = { ref: 'M0001', unit: 'day', offset: 1 };
+  const valid = extractWithTime(built, { ...argumentsForDay, clock: '10:00' });
+  assert.equal(valid.eventDate, '2026-03-08');
+  assert.equal(valid.eventStart, '2026-03-08T17:00:00.000Z');
+  const gap = extractWithTime(built, { ...argumentsForDay, clock: '02:30' });
+  assert.equal(gap.eventDate, valid.eventDate);
+  assert.equal(gap.eventStart, '');
+});
+
 test('a previous repair quote mentioning the date of an object cannot change the date of the action', () => {
   const quote = '昨天那炉面我早上切开看了';
   const built = buildLongTermExtractionInput({ messages: [message(quote + '，里面还是有点实。', {
@@ -39,6 +71,7 @@ test('a previous repair quote mentioning the date of an object cannot change the
     results: [{ candidateIndex: 0, status: 'repaired', memories: [{ ...draft, timeEvidence: { sourceRef: 'M0001', quote } }] }],
   }, built);
   assert.deepEqual(result.results[0].memories[0].time, { date: '2026-04-12' });
+  assert.ok(!Object.hasOwn(result.results[0].memories[0], 'timeEvidence'));
 });
 
 test('direct archive preserves the event and original evidence when its date and instant disagree', t => {

@@ -1,5 +1,5 @@
 /** Drive the reader's normal tool calls; the memory service never calls a planner model. */
-export async function answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch = false }) {
+export async function answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch = false, onSearch }) {
   const history = structuredClone(messages), steps = [];
   for (let step = 0; step <= searchSession.limits.maximumSearches; step++) {
     signal?.throwIfAborted();
@@ -17,7 +17,11 @@ export async function answerWithMemoryTools({ messages, complete, searchSession,
     if (!calls.length) {
       if (mustSearch) throw Object.assign(new Error('The memory answer requires a search before a final answer.'), { code: 'MEMORY_SEARCH_REQUIRED' });
       if (!message.content?.trim()) throw new Error('Missing final answer.');
-      return { answer: message.content.trim(), steps, messages: history, search: { ...searchSession.stats } };
+      const answer = searchSession.decodeReply?.(message.content.trim()) ?? message.content.trim();
+      const final = { ...message, content: answer };
+      steps[steps.length - 1].message = structuredClone(final);
+      history[history.length - 1] = final;
+      return { answer, steps, messages: history, search: { ...searchSession.stats } };
     }
     if (!canSearch) throw new Error('Reader requested tools after the tool-call limit was reached.');
     // Stable tool-result order also keeps the next model request's prefix stable.
@@ -31,7 +35,9 @@ export async function answerWithMemoryTools({ messages, complete, searchSession,
         let args;
         try { args = JSON.parse(call.function.arguments); }
         catch (error) { throw Object.assign(error, { code: 'INVALID_MEMORY_QUERY' }); }
-        text = (await searchSession.execute(args, { signal })).text;
+        const result = await searchSession.execute(args, { signal });
+        onSearch?.(args.query, result);
+        text = result.text;
       } catch (error) {
         signal?.throwIfAborted();
         // Query validation is recoverable; transport/search failures retain their

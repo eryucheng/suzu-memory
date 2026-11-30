@@ -1,6 +1,6 @@
 # Product Event 来源、检索范围与清理
 
-本接口面向拥有正式 Event 存储的宿主。Memory 接收宿主提供的事件与来源范围，保留实际发送者、接收 Agent、互动空间和观察位置。入口位于 `@suzu-memory/service`，当前数据库为 schema 44；`initialize()` 沿既有迁移升级数据库，保留原记忆与激活状态。
+本接口面向拥有正式 Event 存储的宿主。Memory 接收宿主提供的事件与来源范围，保留实际发送者、接收 Agent、互动空间和观察位置。入口位于 `@suzu-memory/service`，当前数据库为 schema 62。`initialize()` 沿既有迁移升级数据库，保留记忆、向量和激活状态。
 
 来源范围支持按 Event 全局提交位置限定的 v1 格式，以及按 Agent 已接纳经历位置限定的 v2 格式。以下两种范围按宿主已有的坐标模型选用；现有 companion API 继续可用。
 
@@ -97,9 +97,9 @@ const result = await memory.search(query, { sourceScope: scope, persistTrace: fa
 // result.fragments[*].eventSources：本次实际物化记忆与证据的真实 Event 来源。
 ```
 
-范围在候选装载、图扩展、当前状态补全、embedding 候选和最终物化中生效。输入必须为有效 protocol 2，来源字段与实际输入类型、sender 一致；原始来源正文必须能由其输入分片重建。每条记忆的全部来源都有效才可进入候选。未知来源、未来 Event、撤回/清空来源及混合失效来源的派生节点被排除；独立的有效原文和记忆仍参与原有 RAG。
+范围在候选装载、图扩展、当前状态补全、embedding 候选和最终物化中生效。输入必须为有效 protocol 2，来源字段与实际输入类型、sender 一致。归档从同组输入生成来源正文和分片 ID，旧数据导入在绑定时核对正文。检索按分片 ID 和记忆引用检查全部来源是否有效。未知来源、未来 Event、撤回/清空来源及混合失效来源的派生节点被排除；独立的有效原文和记忆仍参与原有 RAG。
 
-主题和事件摘要按实际摘要保存的输入记忆及有类型的成员关系追溯来源，支持事件摘要再归入主题。移除成员关系不会使旧摘要中的信息消失；只有从当前完整成员重新生成摘要，才能更新它的材料范围。摘要刷新任务按当前成员范围认领，向量化和检索按已存摘要的完整材料范围筛选。来源清理沿相同依赖删除派生内容，普通关联边不构成来源依赖。
+主题范围按定义时记录的输入记忆追溯来源。后来加入的成员按各自来源参与检索和清理。事件概述和历史概述同时按保存的输入记忆及成员关系追溯，支持事件再归入主题。移除定义或概述曾引用的成员时，相关文字仍需刷新。刷新任务按可用成员范围认领，向量化和检索按已存文字的来源筛选。来源清理沿相同依赖删除派生内容，普通关联边不构成来源依赖。
 
 `scoped_exception_to` 的宽泛状态→局部例外、局部例外→宽泛状态两个方向，均使用同一读快照的 eligible memory IDs。补全先排除不合格来源，再按原顺序选择；较新的失效根不会挡住后面的有效根。没有有效补全时保留原有效节点，正文、选中节点与片段来源保持一致。
 
@@ -123,7 +123,7 @@ const result = await memory.search(query, {
 // 使用 sourceScope 时，候选预览同时保留 eventSources。
 ```
 
-`includeCandidateContext` 默认关闭，开启后为每个返回候选附加可读材料及状态、现实范围和时间性质。候选保持各自的主体和来源；主焦点的证据展开继续位于 `fragments`。已有记忆 ID 可通过 `search(query, { anchors: memoryIds, sourceScope: scope })` 用于关联查询。
+`includeCandidateContext` 默认关闭，开启后为每个返回候选附加可读材料及状态、现实范围和时间性质。候选保持各自的主体和来源，主焦点的证据展开位于 `fragments`。已有记忆 ID 可通过 `search(query, { anchors: memoryIds, sourceScope: scope })` 用于关联查询。旧请求携带的 `anchorSelection` 字段会被忽略。
 
 | 选项或方法 | 行为 |
 | --- | --- |
@@ -167,9 +167,13 @@ memory.recoverEventSourceCleanups();
 
 ## 提取校验与验证
 
-`@suzu-memory/service` 导出 `validateMemoryExtractionOutput(request, output)`，支持 `long-term-memory-extraction-v4` 和 `long-term-memory-extraction-repair-v5`，拒绝未知 schema。首抽将 `modelInput` 和 `modelSchema` 发送给模型。`decodeOutput` 将 `evidence` 还原为 `sourceRefs`，将日期字符串还原为时间对象。普通新增事件的 `revisionAction` 可省略或填 `null`，由程序解码为 `add`。取消状态、事件的其他动作及非事件条目须填写实际动作。service 显式声明 extraction 依赖，usage-ledger 显式声明 core 依赖，锁文件随之同步。
+`@suzu-memory/service` 导出 `validateMemoryExtractionOutput(request, output)`，支持 `long-term-memory-extraction-v4` 和 `long-term-memory-extraction-repair-v5`，拒绝未知 schema。首抽将 `modelInput` 和 `modelSchema` 发送给模型。首抽和修复使用同一套字段还原与候选校验。已知的完整消息编号和片段编号统一还原为 `sourceRefs`，日期字符串还原为时间对象。事件和反思的动作从 `classification` 还原。事件动作留空时，程序按已明确的时间状态填 `cancel` 或默认 `add`，保留显式动作。状态候选使用提取标题和程序生成的稳定草稿键，后续状态分析决定最终动作。旧标签和键仍可读取。身份维度、关系对象等实际目标须提供。已声明的动物或组织可以作为参与者，原话的发言人从事件身份读取。
 
-模型判断每条记忆的时间归属。程序核对来源以及日期、时刻字段的格式和一致性。时间缺失、无效或互相矛盾时，事件仍可按正常证据规则入库，时间字段按可确定的精度保存。旧修复草稿仍可读取，续修先校验已保存的草稿。
+模型在 `reality` 标记每条语义记忆。原话和来源保留输入事件的世界，一条原话可以同时支持现实和叙事内容。有明确叙事框架的输入沿用其 `world_frame`。从普通对话提取时，虚构和角色扮演使用 `fictional` 框架并保留各自的 `reality`，假设使用 `hypothetical`，梦中情节 `dream` 存为 `reality: fictional` 与 `world_frame: dream`。语义记忆及派生状态继承来源的世界 ID。接入方可为独立叙事提供不同的 `world.id`；非现实状态、实体和整理以 `reality`、框架与 ID 一起限定范围。偏好判断可以引用固定证据边界内的原话，并按该任务的叙事世界比较语义材料。默认搜索按可用来源和查询相关度召回各世界，显式 `world` 可以限定结果。
+
+模型判断每条记忆的时间归属。程序核对来源以及日期、时刻字段的格式和一致性。时间缺失、无效或互相矛盾时，事件仍可按正常证据规则入库，时间字段按可确定的精度保存。独立新增的事件可以保留未知时间状态，进行中的约定可以带明确的截止时间。旧修复草稿仍可读取，续修先校验已保存的草稿。
+
+对于以发言日为基准的相对时间，模型在同一次回包的 `time` 中填写 `ref` 和日历参数。明确区间填写起点和 `through`，事件持续整个区间时填写 `spansRange: true`。抽取层以本条证据中的发言时间和配置时区换算，也是初抽、修复和通用校验接口处理 `time` 的同一个入口。日期基准或参数不可用时，保留正文与其他有效字段。读取历史修复稿时丢弃已退役的 `timeEvidence`，继续使用已有的有效日期。范围存于 `metadata.eventTimeRange`。日期未定的范围须被查询日期完整覆盖，明确持续的事件按重叠日期匹配。范围和计算得到的具体日期都绑定原始时间来源。
 
 抽取 v3 的模型输出使用 `classification` 选择语义类别，`subject` 和 `actors[].person` 引用本批人物表中的 `P` 编号，表外人物使用明确名称，`time` 保存已知日期或时刻，未知时为 `null`。类别对应的状态目标由同一合同限定。
 
@@ -177,7 +181,11 @@ memory.recoverEventSourceCleanups();
 
 抽取修复请求的每个 `candidates[]` 项包含固定的 `candidateIndex`、最新 `draft` 和对应的 `validationError`。有窗口标识时，`sourceWindows` 列出该候选从初始引用确定的可用窗口。引用无法定位时采用原批次材料。首抽、修复和归档校验消息引用，单条记忆的证据须来自同一窗口。
 
-`draft` 保留待修的拆分条目及其实体声明。无法解析的初始输出保存在 `draft.rawOutput`。`responseFeedback` 记录上一轮回包问题，草稿自身的校验错误另存。顶层 `entities` 保存已确立的绑定，修复可复用这些引用或为新对象分配新编号。已通过的拆分条目和相关实体及时保留。截断时拆小待修范围，继续使用本轮预算。未完成草稿随维护失败任务保存，沿用原人物表和实体作用域。旧版单候选任务由同一入口读取。
+首抽和抽取修复按完整模型输入与预留输出以 24,000 token 为默认分批目标，输出预留最多 8,192 token，并受生成器的输出上限限制。首抽依次去掉可选后文和前文，再按完整消息拆批。抽取修复按候选草稿拆批，保留各批候选对应的 `contextWindows`。单条原话或单项修复仍超过分批目标时，带着预算诊断送模。首抽配置里的 `maximumRequestTokens` 是显式硬上限，即使设置值恰好为 24,000 也按硬上限处理。生成器可声明 `contextTokenLimit` 或 `maximumContextTokens`。超硬上限时保留原文或待修草稿，其余项目继续。响应截断时各子批继承剩余修复次数，重试只发送尚未解决的草稿。
+
+`draft` 保留待修的拆分条目及其实体声明。首抽和修复回包都先在本地还原确定的 JSON 边界，完整候选逐条校验。剩余无法读取的片段使用 `draft.rawOutput` 和 `draft.partial: true`，整份回包无法恢复时只保留 `draft.rawOutput`。只需核对证据的候选带 `repairField: "sourceRefs"`，模型返回 `candidateIndex`、`status: "repaired"` 和 `sourceRefs`，程序更新原草稿的引用并重新校验。涉及重新提取事实的修复仍可返回 `memories`，支持逐条保留有效结果。
+
+`responseFeedback` 记录上一轮回包问题，草稿自身的校验错误另存。顶层 `entities` 保存已确立的绑定，修复可复用这些引用或为新对象分配新编号。已通过的拆分条目和相关实体及时保留。截断时拆小待修范围，继续使用本轮预算。未完成草稿随维护失败任务保存，沿用原人物表和实体作用域。旧版单候选任务由同一入口读取。
 
 续修时按条核对仍有效的原话和窗口。来源已撤回或原话版本变化时，终止依赖它的草稿，继续处理原话仍有效的草稿。本次范围以外的草稿等待合格范围。模型只接收当前有资格使用的正文和上下文，归档前再核对实际引用。原始 Event 修订与既有库启动会清理引用失效来源的临时回退结果和事件关联。
 
@@ -219,18 +227,18 @@ HTTP SDK 的 `processPendingEvents`、`runMaintenance` 和 `search` 同样通过
 
 状态分析 run 将材料存到原 `metadata_json.eventSourceMaterial`，不升级数据库 schema。范围内 canonical review 只读取依赖全部可验证的 observation/run。迁移前没有这份实际材料的历史 analysis run 不被当成范围内模型证据，仍保留在库供旧 API/人工检查；此边界不通过猜测旧 prompt 重建来源。
 
-生成请求的 `input` 与 `schema` 保留程序使用的完整合同；发送模型时优先使用 `modelInput` 与 `modelSchema`，结果经 `decodeOutput` 还原引用后再进入领域校验。状态分析的模型输入使用紧凑 JSON：记忆正文与其已有来源完全相同时，`contentSourceId` 指向该来源的完整正文，人物归属等其他字段保留。`stateCandidates` 仅发送给身份匹配，后续分析保留选定状态和各自所需的比较材料。匹配的模型 schema 使用实际短引用限定候选，并分别约束匹配与新建、未确定分支。
+生成请求的 `input` 与 `schema` 声明发送材料和结果合同。其他任务可用 `modelInput`、`modelSchema` 及 `decodeOutput` 处理短引用。状态分析使用 `memory-state-judgment-v1`，每个家族有一份静态 Schema。`sourceRecords`、`memories`、`candidates` 复用同一版本的材料，原文与记忆正文一致时使用 `contentSourceId` 引用。候选包含识别用的历史锚点及当时可比较的当前版本。
 
-当 generator 声明 `supportsCombinedStateAnalysis` 时，状态调度可将同一抽取批次、主体、世界、表示层、证据模式及记忆/来源边界的不同类型就绪任务合并首轮调用。调度按待办顺序取连续的一组，每组每种类型最多一个任务；同类型后续任务和不同证据边界继续按序执行，历史截止范围保持在本次 `sourceScope` 内。比较阶段仍按各任务已解析的当前状态执行。
+事件延续和归组、因果共用整理请求的记忆、原话表及新旧材料预算。重复候选列表可引用 `candidatePools`，每项 `candidatePool` 是从零开始的下标，排除当前事件自身后得到其允许候选。定向修复仅带有问题的事件和需比较的候选，可用 `memoryDefaults` 保存共同元数据，单条记忆字段覆盖默认值。正文、来源及修复中的 `allowNew` 保持完整，程序侧 input 仍使用逐项合同。
 
-同一任务包含多个专科时，模型侧结果按记忆合并为 `analyses[]`：共同的 `memoryId`、`sourceIds`、`rationale` 写一次，`judgments.<专科>` 保留该专科字段和独立 `confidence`。专科 `sourceIds: null` 继承公共证据，也可填写自己的证据子集；`note` 补充专有依据；整个专科判断为 `null` 表示无相关证据。解码恢复原 `results.<专科>.analyses` 合同，缺失或无效判断仍由该专科校验和重试，不使用其他专科结论补齐。
+状态判断请求按同一抽取批、Agent、主体、世界、家族、语言及时区组装。默认维护轮最多领取 500 项，可用 `maximumStateRequests` 或 `maxRequests` 限制领取数。完整输入与输出预留以 24,000 token 为默认分批目标，输出按供应商上限预留最多 8,192 token。每次请求的 `stateAnalysisTasks` 声明原任务 ID 和短编号，`input.tasks` 列出各任务可以引用的材料。输出 `results` 中的每项都含 `taskId`、`matchRef`、`observations` 和 `links`。程序按证据顺序应用，更早任务的 tN 只能指向其实际提交的可用版本。可解析响应的缺项、重复项或形状错误各自处理。
 
-事件延续请求在有收益时使用 `memoryDefaults` 保存共同元数据，单条记忆字段覆盖默认值；重复候选列表可引用 `candidatePools`，每项 `candidatePool` 是从零开始的下标，排除当前事件自身后得到其允许候选。正文、来源、不同空间的字段及修复请求的 `allowNew` 保持完整，程序侧 input 仍是原始逐项合同。
+模型从本任务的材料选择短引用，程序还原并检查证据与候选归属。只有一个原话来源时，模型的公共 `sourceIds` 填 `[]`，程序绑定该来源。身份任务由程序绑定请求中的身份字段，模型负责判断原话是否符合该字段。送模的原话和状态时间按记忆库时区显示，日期和已有证据记录按原精度保存。
 
-合并请求使用 `memory-state-first-stage-batch-v1`：`input.shared` 保存完全一致的公共字段，`input.tasks.<key>` 补充各任务材料；`stateAnalysisTasks[]` 声明 `key`、原请求 ID、实际 `stateFamily` 及已有子合同，输出为 `results.<key>`。短引用统一分配，但匹配候选枚举和领域校验仍分别绑定各任务。单任务请求继续使用已有合同。`analyzePendingState` 和批处理入口接受 `firstStageBatchOptions`，合批默认上限为 `maximumRequestCharacters: 120000`（完整模型请求字符数）及 `maximumJudgments: 80`（各专职分析 schema 声明的判断数量之和）；达到上限时拆回完整子任务，并继续执行原单任务预算检查。合批输出截断时缩小批次，已发生的调用仍记账。
+`analyzePendingState` 和批处理入口的 `firstStageBatchOptions` 接受 `maximumRequestTokens` 和 `maximumReservedOutputTokens`。显式给出的 `maximumRequestTokens` 同时是请求硬上限。装批用 DeepSeek V4.1 分词器计量模型材料、提示词和 Schema，使用配置的输出预留。单个完整状态任务可以超过默认分批目标。输出截断时缩小批次。`matchRef` 和 `links` 在同一次调用完成目标识别和新旧状态比较。
 
-一组任务在原请求表中由同一执行者原子领取，并分别校验租约、输入及候选版本。通过领域校验的首轮结果保存在各自任务的恢复点，后续比较失败或重启后，在材料、提示词及合同一致时复用；任务最终解决时移除恢复点。缺失或无效的子结果仅使对应任务失败，已完成任务不重复调用。共享模型回执在分发结果前记账一次，各任务关联同一回执；来源变化或租约被接管使结果失效时，已收到的费用回执仍保留。
+一组任务在原请求表中由同一执行者原子领取，并分别校验租约、输入及候选版本。通过领域校验的模型结果保存在各自任务的恢复点，写入失败或重启后，在材料、提示词及合同一致时复用。任务完成时移除恢复点。缺失或无效的子结果只重试对应任务。共享模型回执在分发结果前记账一次，各任务关联同一回执。来源变化或租约被接管使结果失效时，已收到的费用回执仍保留。
 
-`@suzu-memory/service` 新导出 `assertMemoryTaskRequest(request)` 和 `validateMemoryTaskOutput(request,output)`。前者检查注册版本和精确 schema，后者先检查声明的 wire 形状，再调用既有 extraction/repair、structure/relation/subject-attribution、检索上下文 proposal/critic 和全部十组专职分析的领域 parser。组合状态分析使用实际 family/phase/analyzerKeys，组合巩固分别检查两个子域；未知 schema 拒绝。`managementStatus()` 返回真实数据库路径与计数，不执行生成；既有管理、审核和 staging 备份 API 可继续复用。
+`@suzu-memory/service` 新导出 `assertMemoryTaskRequest(request)` 和 `validateMemoryTaskOutput(request,output)`。前者检查注册版本和精确 schema，后者先检查声明的 wire 形状，再调用既有 extraction/repair、structure/relation、检索上下文 proposal/critic 及状态判断的领域解码。状态分析按 request.stateFamily 校验静态工具，并在可解析的响应里保留有效项。组合巩固分别检查子域，未知 schema 拒绝。`managementStatus()` 返回真实数据库路径与计数，不执行生成；既有管理、审核和 staging 备份 API 可继续复用。
 
 `event-source-maintenance.test.mjs` 覆盖 LIMIT 前等待、混合/未知来源、快照与 embedding 实际输入、当前状态、抽取上下文、取消及租约恢复；`model-task-validation.test.mjs` 调用实际组合请求构造器验证各角色和子 schema。`event-source-experience.test.mjs` 覆盖 v2 经历进度、延后观察、清空门禁及受管备份。

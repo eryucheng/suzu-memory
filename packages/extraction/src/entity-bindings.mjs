@@ -1,102 +1,162 @@
 import { createHash } from 'node:crypto';
-import { entityNameKey, entityNameKeys, memoryWorldsCompatible } from '@suzu-memory/core';
+import { actorEntityId, entityNameKey, entityNameKeys, memoryWorldsCompatible, personEntity } from '@suzu-memory/core';
+import { anchorExtractionPerson } from './person-model.mjs';
+
 const personal = new Set(['user', 'agent', 'other']);
+const personalMention = entity => ['person', 'agent'].includes(entity.kind);
 const idFor = (...parts) => 'entity-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 
-/** Resolve necessary names once and reuse captured reference bindings across
- * retries. Create and use the binder within the caller's repository transaction.
- * Distinct references in one batch retain distinct entity IDs. */
-export function createExtractionEntityBinder(repository, agentId, candidates, participants = [], batchId = '') {
-  const declarations = candidates.flatMap(candidate => candidate.entityMentions || []);
-  const existing = repository.findEntitiesByNames({ agentId, names: declarations.flatMap(entity => [entity.name, ...entity.aliases]) });
-  const captured = declarations.length ? repository.listIngestionEntityBindings({ agentId, batchId,
+const qualifiers = mention => mention.aliases.map(entityNameKey).filter(name => name !== entityNameKey(mention.name));
+const unresolved = entity => entity.metadata?.resolution === 'unresolved';
+
+function resolveNonPersonDeclaration(matches, mention, used, sameScope) {
+  const aliases = qualifiers(mention);
+  const name = entityNameKey(mention.name);
+  const matchingAlias = (entity, keys) => entityNameKeys(entity).some(label => keys.includes(label));
+  const specific = matches.filter(entity => matchingAlias(entity, aliases));
+  const candidates = specific.length ? specific : matches.filter(entity => {
+    if (!aliases.length || unresolved(entity)) return true;
+    // A positive qualifier can reserve an entity for a distinct declaration.
+    // Repeating the same name or qualifier can use the same entity again.
+    const distinctPeer = [...sameScope.values()].some(peer => peer.ref !== mention.ref && peer.kind === mention.kind
+      && entityNameKey(peer.name) === name && matchingAlias(entity, qualifiers(peer)));
+    return !distinctPeer && (!used.has(entity.id) || !entityNameKeys(entity).some(label => label !== name));
+  });
+  if (candidates.length <= 1) return { entity: candidates[0], ambiguous: false };
+  const confirmed = candidates.filter(entity => !unresolved(entity));
+  if (confirmed.length === 1) return { entity: confirmed[0], ambiguous: false };
+  // Ambiguous mentions reuse a stable placeholder across batches.
+  return { ambiguous: true, entity: candidates.find(entity => unresolved(entity) && entityNameKey(entity.canonical_name) === name) };
+}
+
+/** Personal declarations are bound by source coordinates. Other entities keep their scoped declaration bindings. */
+export function createExtractionEntityBinder(repository, agentId, candidates, participants = [], batchId = '', sourceByRef = new Map()) {
+  const otherDeclarations = candidates.flatMap(candidate => (candidate.entityMentions || []).filter(mention => !personalMention(mention)));
+  const entities = otherDeclarations.length ? repository.findEntitiesByNames({ agentId,
+    names: otherDeclarations.flatMap(entity => [entity.name, ...entity.aliases]) }).filter(entity => !personalMention(entity)) : [];
+  const persisted = otherDeclarations.length ? repository.listIngestionEntityBindings({ agentId, batchId,
     entityScopes: candidates.map(candidate => candidate.entityScope).filter(Boolean) }) : [];
-  const byName = new Map();
-  const index = entity => { for (const name of entityNameKeys(entity)) {
-    const key = `${entity.kind}\u001f${name}`;
-    const entries = byName.get(key) || [];
-    if (!entries.some(entry => entry.id === entity.id)) entries.push(entity);
-    byName.set(key, entries);
-  } };
-  [...existing, ...captured.map(binding => binding.entity)].forEach(index);
-  const bound = new Map(), reserved = new Map(), actors = new Map();
-  for (const { scope, ref, entity } of captured) {
-    bound.set(`${scope}:${ref}`, entity);
-    const used = reserved.get(scope) || new Set(); used.add(entity.id); reserved.set(scope, used);
+  const nonPersonBindings = new Map(persisted.map(({ scope, ref, entity }) => [scope + ':' + ref, entity]));
+  const actors = new Map(), usedByScope = new Map(), declarationsByScope = new Map();
+  for (const candidate of candidates) {
+    const declarations = declarationsByScope.get(candidate.entityScope) || new Map();
+    for (const mention of candidate.entityMentions || []) if (!personalMention(mention)) declarations.set(mention.ref, mention);
+    declarationsByScope.set(candidate.entityScope, declarations);
   }
-  function actorEntity(role, key, name) {
+  for (const binding of persisted) {
+    if (!usedByScope.has(binding.scope)) usedByScope.set(binding.scope, new Set());
+    usedByScope.get(binding.scope).add(binding.entity.id);
+  }
+  const actorEntity = (role, key, name) => {
     if (!personal.has(role) || !key || !name) return null;
-    const cacheKey = `${role}\u001f${key}`;
-    if (actors.has(cacheKey)) return actors.get(cacheKey);
-    const participant = participants.find(person => person.actorRole === role && person.actorKey === key);
-    const entity = repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key,
-      displayName: participant?.name || name, provenance: 'extraction-reference' }).entity;
-    actors.set(cacheKey, entity);
-    return entity;
-  }
+    const cacheKey = role + '\u001f' + key;
+    if (!actors.has(cacheKey)) {
+      const participant = participants.find(person => person.actorRole === role && person.actorKey === key);
+      const entity = repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key,
+        displayName: participant?.name || name, provenance: 'extraction-reference' }).entity;
+      actors.set(cacheKey, entity);
+    }
+    return actors.get(cacheKey);
+  };
   return (candidate, world) => {
-    const ordinary = world.reality === 'real' && ['physical', 'relational', 'unknown'].includes(world.world_frame);
-    const scope = ordinary ? 'real' : JSON.stringify(world);
-    const namespace = JSON.stringify([batchId, candidate.entityScope || '', scope]);
-    const used = reserved.get(namespace) || new Set(); reserved.set(namespace, used);
-    const refs = new Map();
-    for (const mention of candidate.entityMentions || []) {
-      const token = `${namespace}:${mention.ref}`;
-      let entity = bound.get(token);
-      if (!entity) {
-        const matches = [...new Map([mention.name, ...mention.aliases].flatMap(name => byName.get(`${mention.kind}\u001f${entityNameKey(name)}`) || [])
-          .filter(entity => !used.has(entity.id) && !entity.metadata?.actorKey
-            && (entity.metadata?.world ? memoryWorldsCompatible(world, entity.metadata.world, { allowRealSpaces: true }) : ordinary))
-          .map(entity => [entity.id, entity])).values()];
-        entity = matches.length === 1 ? matches[0] : null;
-        entity = repository.upsertEntity({ id: entity?.id || idFor(agentId, token), agentId, kind: mention.kind,
-          canonicalName: entity?.canonical_name || mention.name, aliases: [...(entity?.aliases || []), mention.name, ...mention.aliases],
-          metadata: { ...(entity?.metadata || {}), world, ...(matches.length > 1 ? { resolution: 'unresolved' } : {}) } });
-        bound.set(token, entity); used.add(entity.id); index(entity);
-      }
-      const names = new Set(entityNameKeys(entity));
-      if (entity.kind !== mention.kind || [mention.name, ...mention.aliases].some(name => !names.has(entityNameKey(name)))) {
-        entity = repository.upsertEntity({ id: entity.id, agentId, kind: mention.kind, canonicalName: entity.canonical_name,
-          aliases: [mention.name, ...mention.aliases] });
-        bound.set(token, entity); index(entity);
+    const namespace = JSON.stringify([batchId, candidate.entityScope || '', world]);
+    const refs = new Map(), mentionBindings = [];
+    if (!usedByScope.has(namespace)) usedByScope.set(namespace, new Set());
+    const reserved = usedByScope.get(namespace);
+    const nonPersonRefs = {};
+    const messages = candidate.sourceRefs.map(ref => sourceByRef.get(ref)?.message).filter(Boolean);
+    for (let mention of candidate.entityMentions || []) {
+      let entity;
+      if (personalMention(mention)) {
+        if (!mention.entityId) mention = anchorExtractionPerson(mention, {
+          candidate, sources: messages, findMessage: ref => sourceByRef.get(ref)?.message, agentId,
+        });
+        entity = personEntity(repository, agentId, mention.entityId, world);
+        if (!entity && !mention.known) {
+          entity = repository.upsertEntity({ id: mention.entityId, agentId, kind: mention.kind, canonicalName: mention.name,
+            metadata: { world }, aliases: mention.aliases });
+        }
+        if (!entity) throw new RangeError('Person declaration is outside the evidence world.');
+        mentionBindings.push({ entityId: entity.id, sourceRef: mention.evidence?.sourceRef });
+      } else {
+        const key = namespace + ':' + mention.ref;
+        const names = new Set([mention.name, ...mention.aliases].map(entityNameKey));
+        const same = entities.filter(item => item.kind === mention.kind && entityNameKeys(item).some(name => names.has(name))
+          && memoryWorldsCompatible(world, item.metadata?.world || {}, { allowRealSpaces: true }));
+        entity = nonPersonBindings.get(key);
+        if (!entity) {
+          const choice = resolveNonPersonDeclaration(same, mention, reserved, declarationsByScope.get(candidate.entityScope));
+          entity = choice.entity;
+          if (!entity) {
+            const id = choice.ambiguous ? idFor(agentId, 'unresolved', mention.kind, entityNameKey(mention.name), world) : idFor(agentId, key);
+            entity = repository.upsertEntity({ id, agentId, kind: mention.kind, canonicalName: mention.name,
+              aliases: choice.ambiguous ? [] : mention.aliases,
+              metadata: { world, ...(choice.ambiguous && { resolution: 'unresolved' }) } });
+            entities.push(entity);
+          }
+        }
+        if (!unresolved(entity) && [mention.name, ...mention.aliases].some(name => !entityNameKeys(entity).includes(entityNameKey(name)))) {
+          entity = repository.upsertEntity({ id: entity.id, agentId, kind: entity.kind, canonicalName: entity.canonical_name,
+            aliases: [mention.name, ...mention.aliases], metadata: { ...entity.metadata, world: entity.metadata?.world || world } });
+          entities[entities.findIndex(item => item.id === entity.id)] = entity;
+        }
+        nonPersonBindings.set(key, entity);
+        nonPersonRefs[mention.ref] = entity.id;
+        reserved.add(entity.id);
+        mentionBindings.push({ entityId: entity.id, labels: [mention.name, ...mention.aliases] });
       }
       refs.set(mention.ref, entity);
     }
-    const entities = new Map([...refs.values()].map(entity => [entity.id, entity]));
+    const linked = new Set([...refs.values()].map(entity => entity.id));
     function bindPerson(role, key, name, ref) {
-      const declared = ref && refs.get(ref);
+      const declared = refs.get(ref);
       if (declared) {
-        const actorKey = `entity:${declared.id}`;
-        repository.bindActorEntity({ agentId, actorRole: 'other', actorKey, entityId: declared.id, displayName: name, provenance: 'extraction-entity-reference' });
-        return { role: 'other', key: actorKey };
+        const actorKey = 'entity:' + declared.id;
+        repository.bindActorEntity({ agentId, actorRole: 'other', actorKey, entityId: declared.id,
+          displayName: name, provenance: 'extraction-entity-reference' });
+        return { role: 'other', key: actorKey, entity: declared };
       }
       const entity = actorEntity(role, key, name);
-      if (entity) entities.set(entity.id, entity);
-      return { role, key };
+      if (entity) linked.add(entity.id);
+      return { role, key, entity };
     }
     const subject = bindPerson(candidate.subjectRole, candidate.subjectKey, candidate.subjectName, candidate.subjectEntityRef);
-    const actorRoles = candidate.actorRoles.map(actor => {
-      const fixed = bindPerson(actor.actorRole, actor.actorKey, actor.actorName || actor.metadata?.actorName, actor.entityRef);
-      return { ...actor, actorRole: fixed.role, actorKey: fixed.key };
+    const actorRoles = candidate.actorRoles.map(({ entityRef, ...actor }) => {
+      const fixed = bindPerson(actor.actorRole, actor.actorKey, actor.actorName || actor.metadata?.actorName, entityRef);
+      return { ...actor, actorRole: fixed.role, actorKey: fixed.key, ...(fixed.entity && { entityId: fixed.entity.id }) };
     });
-    const stateTarget = candidate.stateTarget ? { ...candidate.stateTarget } : undefined;
+    const stateTarget = candidate.stateTarget && { ...candidate.stateTarget };
     for (const prefix of ['object', 'counterpart', 'trigger']) {
-      if (!stateTarget || !Object.hasOwn(stateTarget, `${prefix}Role`)) continue;
-      const entity = refs.get(stateTarget[`${prefix}EntityRef`]);
-      if (entity) {
-        stateTarget[`${prefix}EntityId`] = entity.id;
-        stateTarget[`${prefix}Kind`] = entity.kind;
-        if (stateTarget[`${prefix}Role`] !== 'world') {
-          const fixed = bindPerson(stateTarget[`${prefix}Role`], stateTarget[`${prefix}Key`], stateTarget[`${prefix}Name`], stateTarget[`${prefix}EntityRef`]);
-          stateTarget[`${prefix}Role`] = fixed.role; stateTarget[`${prefix}Key`] = fixed.key;
-        }
-      } else {
-        const fixed = bindPerson(stateTarget[`${prefix}Role`], stateTarget[`${prefix}Key`], stateTarget[`${prefix}Name`]);
-        stateTarget[`${prefix}Key`] = fixed.key;
+      if (!stateTarget || !Object.hasOwn(stateTarget, prefix + 'Role')) continue;
+      const ref = stateTarget[prefix + 'EntityRef'];
+      const declared = refs.get(ref);
+      const fixed = stateTarget[prefix + 'Role'] === 'world' ? { entity: declared }
+        : bindPerson(stateTarget[prefix + 'Role'], stateTarget[prefix + 'Key'], stateTarget[prefix + 'Name'], ref);
+      delete stateTarget[prefix + 'EntityRef'];
+      if (fixed.entity) {
+        stateTarget[prefix + 'EntityId'] = fixed.entity.id;
+        stateTarget[prefix + 'Kind'] = fixed.entity.kind;
+      }
+      if (fixed.role) {
+        stateTarget[prefix + 'Role'] = fixed.role;
+        stateTarget[prefix + 'Key'] = fixed.key;
       }
     }
-    return { ...candidate, subjectRole: subject.role, subjectKey: subject.key, actorRoles,
-      ...(stateTarget ? { stateTarget } : {}), entityIds: [...entities.keys()], entityBindingScope: namespace,
-      entityBindings: Object.fromEntries([...refs].map(([ref, entity]) => [ref, entity.id])) };
+    for (const { entity_id: id } of Object.values(candidate.personSpans || {}).flat()) {
+      let entity = personEntity(repository, agentId, id, world);
+      if (!entity) {
+        const host = participants.find(person => actorEntityId(agentId, person.actorRole, person.actorKey) === id);
+        if (host) {
+          actorEntity(host.actorRole, host.actorKey, host.name);
+          entity = personEntity(repository, agentId, id, world);
+        }
+      }
+      if (!entity) throw new RangeError('Person reference is outside the evidence world.');
+    }
+    const { subjectEntityRef, entityMentions, ...stored } = candidate;
+    return { ...stored, subjectRole: subject.role, subjectKey: subject.key,
+      ...(subject.entity && { subjectEntityId: subject.entity.id }), actorRoles,
+      ...(stateTarget && { stateTarget }), entityIds: [...linked], entityMentionEvidence: mentionBindings,
+      ...(Object.keys(nonPersonRefs).length && { entityBindingScope: namespace, entityBindings: nonPersonRefs }) };
   };
 }

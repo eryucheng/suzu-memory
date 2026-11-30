@@ -18,5 +18,7 @@ export function createInjectedStructuredGenerator(factory, {
   if (typeof generator !== "function") {
     throw new Error(`${clean(label) || "memory worker"} generator factory must return a function.`);
   }
+  // The owning task pairs raw host output with the same request decoder used
+  // by the built-in provider. Keep the host function's capabilities intact.
   return generator;
 }

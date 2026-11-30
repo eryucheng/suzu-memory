@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createMemoryPersonModel, resolveModelOutput } from '@suzu-memory/core';
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,21 +9,23 @@ import { proposeMemoryRelation, readOrganizationInput, selectOrganizationInput, 
   organizationInputIsCurrent, OrganizationInputChangedError, OrganizationCandidateError } from "@suzu-memory/core";
 import { organizationRejection } from './rejection.mjs';
 
-import { enforceRelationCandidatePolicy } from "./relation-candidate-policy.mjs";
+import { enforceRelationCandidatePolicy, relationPairScope } from "./relation-candidate-policy.mjs";
 import {
   buildRelationGenerationInput,
   relationOutputSchema,
   parseRelationGeneration,
-  withRelationModelOutput,
 } from "./relation-prompt.mjs";
 import { buildRelationSnapshot } from "./relation-snapshot.mjs";
 import { DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit } from './prompt.mjs';
-import { withGenerationReferences, assertGenerationRequestBudget, RELATION_REQUEST_CHARACTERS } from './generation-input.mjs';
+import { measureModelInputTokens } from '@suzu-memory/core';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText,
+  SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
+import { memoryBudgetError } from './budgeted-parts.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "relation-system-prompt.md");
 const EXCERPT_INSTRUCTIONS = 'excerpt 标记的来源是原话摘录。需要完整原话时填写 needsFullEvidence。';
-const SELECTION_INSTRUCTIONS = '关系的 anchorMemoryId 和 relatedMemoryId 只选 selectionScope.relations 对应列表中的 ID。';
+const SELECTION_INSTRUCTIONS = '从 selectionScope.relations 选择两端。至少一端在 currentMemoryIds，另一端可选 historicalMemoryIds。includeCurrentPairs 为 true 时也可连接两条本批记忆。';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -65,10 +68,10 @@ async function recordUsage({ generation, usageLedgerPath, agentId, batchId, warn
 export function prepareRelationGeneration({
   repository, agentId, batchId, memoryIds,
   snapshotOptions = {}, systemPromptPath = DEFAULT_PROMPT_PATH, generator, maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
-  maximumRequestCharacters = RELATION_REQUEST_CHARACTERS,
-  useSourceExcerpts = true, selectionInBody = false, deferEvidenceChoice = false,
+  maximumRequestCharacters,
+  useSourceExcerpts = true, selectionInBody = false, deferEvidenceChoice = false, sharedNewFirst = false,
 }) {
-  const limit = proposalCountLimit(maximumProposals);
+  const limit = maximumProposals === null ? null : proposalCountLimit(maximumProposals);
   if (limit === 0) return { snapshot: null, request: null, reason: 'proposal-budget-zero' };
   const snapshot = buildRelationSnapshot({
     repository,
@@ -76,34 +79,37 @@ export function prepareRelationGeneration({
     batchId: batchId,
     memoryIds: memoryIds,
     maxSnapshotChars: Infinity, ...snapshotOptions,
+    useSourceExcerpts,
   });
   if (snapshot.memories.length < 2 || !snapshot.sourceRecords.length) return { snapshot, request: null, reason: snapshot.memories.length < 2 ? "fewer-than-two-eligible-memories" : "no-source-evidence" };
-  const scope = snapshot.relationContext;
+  const scope = relationPairScope(snapshot);
   if (scope && !scope.candidateMemoryIds.length && (!scope.includeAnchorPairs || scope.anchorMemoryIds.length < 2)) {
     return { snapshot, request: null, reason: 'no-selected-relation-pairs' };
   }
   const systemPrompt = fs.readFileSync(path.resolve(systemPromptPath), "utf8").trim();
-  const buildRequest = excerpted => withGenerationReferences(withRelationModelOutput({
+  const buildRequest = excerpted => withGenerationReferences({
     input: buildRelationGenerationInput(snapshot, { excerpted }),
-    systemPrompt: [systemPrompt, ...(excerpted ? [EXCERPT_INSTRUCTIONS] : []),
-      ...(selectionInBody ? [SELECTION_INSTRUCTIONS] : [])].join('\n\n'),
+    buildPersonModel: (rows, sourceRows) => createMemoryPersonModel(repository, agentId, rows, { sourceRows }),
+    systemPrompt: [...(sharedNewFirst ? [SHARED_ORGANIZATION_MATERIAL] : []), systemPrompt, ...(excerpted ? [EXCERPT_INSTRUCTIONS] : []),
+      ...(selectionInBody || scope ? [SELECTION_INSTRUCTIONS] : [])].join('\n\n'),
     schema: relationOutputSchema(limit, { excerpted }),
     schemaName: "memory-relation-proposals-v2",
+    timeZone: repository.timeZone,
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),
-  }), { selectionInBody });
+  }, { selectionInBody, historicalPrefix: sharedNewFirst, sharedNewFirst });
   const fullRequest = buildRequest(false);
   const inputVersion = readOrganizationInput(repository, agentId, snapshot.memories.map(memory => memory.id));
   if (useSourceExcerpts && snapshot.sourceExcerpts?.size) {
     const request = buildRequest(true);
-    const requestSize = value => generator?.measureRequest ? generator.measureRequest(value)
-      : value.modelInput.length + value.systemPrompt.length + JSON.stringify(value.schema).length;
+    const requestSize = value => maximumRequestCharacters === undefined || maximumRequestCharacters === Infinity
+      ? measureModelInputTokens(value, generator)
+      : generator?.measureRequest ? generator.measureRequest(value)
+        : value.modelInput.length + value.systemPrompt.length + JSON.stringify(value.schema).length;
     if (deferEvidenceChoice || requestSize(request) < requestSize(fullRequest)) {
-      assertGenerationRequestBudget(request, maximumRequestCharacters, generator);
-      return { snapshot, request, fullRequest, inputVersion };
+      return { snapshot, ...prepareGenerationRequest(request, maximumRequestCharacters, generator), fullRequest, inputVersion };
     }
   }
-  assertGenerationRequestBudget(fullRequest, maximumRequestCharacters, generator);
-  return { snapshot, request: fullRequest, inputVersion };
+  return { snapshot, ...prepareGenerationRequest(fullRequest, maximumRequestCharacters, generator), inputVersion };
 }
 
 export async function proposeRelationsForBatch({
@@ -118,9 +124,10 @@ export async function proposeRelationsForBatch({
   snapshotOptions = {},
   candidatePolicy = {},
   maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
-  maximumRequestCharacters = RELATION_REQUEST_CHARACTERS,
+  maximumRequestCharacters,
   useSourceExcerpts = true,
   preparedGeneration = null,
+  settlePartial = false,
 } = {}) {
   if (!repository) throw new Error("Memory relation structurer requires a repository.");
   const normalizedAgentId = clean(agentId);
@@ -132,19 +139,19 @@ export async function proposeRelationsForBatch({
     (Array.isArray(memoryIds) ? memoryIds : []).map(clean).filter(Boolean),
   )];
   const normalizedBatchId = clean(batchId) || stableBatchId(normalizedAgentId, normalizedMemoryIds);
-  const limit = proposalCountLimit(maximumProposals);
-  const prepared = (limit > 0 ? preparedGeneration : null) || prepareRelationGeneration({
+  const limit = maximumProposals === null ? null : proposalCountLimit(maximumProposals);
+  const prepared = (limit !== 0 ? preparedGeneration : null) || prepareRelationGeneration({
     repository, agentId: normalizedAgentId, batchId: normalizedBatchId, memoryIds: normalizedMemoryIds,
     snapshotOptions, systemPromptPath, generator, maximumProposals: limit, maximumRequestCharacters, useSourceExcerpts,
   });
   const { snapshot, request, fullRequest, inputVersion } = prepared;
   if (!request) return { status: "skipped", reason: prepared.reason, batchId: normalizedBatchId,
     snapshot, proposed: [], duplicates: [], rejected: [], usageRecorded: false, warnings: [] };
-  if (request.schema.properties.proposals.maxItems !== limit) throw new Error('Prepared relation request does not match maximumProposals.');
+  if (request.schema.properties.proposals.maxItems !== (limit ?? undefined)) throw new Error('Prepared relation request does not match maximumProposals.');
   const warnings = [];
   let usageRecorded = false;
   const generate = async (provider, input) => {
-    assertOrganizationInputCurrent(repository, normalizedAgentId, inputVersion);
+    if (!settlePartial) assertOrganizationInputCurrent(repository, normalizedAgentId, inputVersion);
     provider.assertRequestBudget?.(input);
     let result;
     try { result = await provider(input); }
@@ -157,15 +164,21 @@ export async function proposeRelationsForBatch({
     usageRecorded ||= recorded;
     return result;
   };
-  let generation = await generate(generator, request);
-  let parsed = parseRelationGeneration(generation?.output, { maximumProposals });
+  let activeRequest = request;
+  let generation = await generate(generator, activeRequest);
+  let parsed = parseRelationGeneration(resolveModelOutput(activeRequest, generation), { maximumProposals });
   if (fullRequest && parsed.needsFullEvidence !== false) {
     try {
       // Budget the evidence actually requested. A larger fallback can be split by
       // the consolidation owner without repeating its completed structure work.
-      assertGenerationRequestBudget(fullRequest, maximumRequestCharacters, fullEvidenceGenerator);
-      generation = await generate(fullEvidenceGenerator, fullRequest);
-      parsed = parseRelationGeneration(generation?.output, { maximumProposals });
+      const packet = prepareGenerationRequest(fullRequest, maximumRequestCharacters, fullEvidenceGenerator);
+      const scope = snapshot.relationContext;
+      if (packet.budgetOverflow && scope && Math.max(scope.anchorMemoryIds.length, scope.candidateMemoryIds.length) > 1) {
+        throw memoryBudgetError(packet.budgetOverflow);
+      }
+      activeRequest = packet.request;
+      generation = await generate(fullEvidenceGenerator, activeRequest);
+      parsed = parseRelationGeneration(resolveModelOutput(activeRequest, generation), { maximumProposals });
     } catch (error) {
       error.requiresFullEvidence = true;
       throw error;
@@ -182,8 +195,12 @@ export async function proposeRelationsForBatch({
     }
     catch (error) { rejected.push(organizationRejection(error, { index, candidate, inputVersion, generation })); continue; }
     try {
+      const model = generation.personModel || activeRequest.personModel;
+      const ids = [guardedCandidate.fromMemoryId, guardedCandidate.toMemoryId];
+      const rationale = decodeGenerationText(model, ids, guardedCandidate.rationale);
+      const scope = decodeGenerationText(model, ids, guardedCandidate.scope || '');
       const proposal = proposeMemoryRelation(repository, {
-        ...guardedCandidate,
+        ...guardedCandidate, rationale, scope,
         expectedInput: selectOrganizationInput(inputVersion, [guardedCandidate.fromMemoryId, guardedCandidate.toMemoryId]),
         agentId: normalizedAgentId,
         batchId: normalizedBatchId,
@@ -199,7 +216,7 @@ export async function proposeRelationsForBatch({
       rejected.push(organizationRejection(error, { index, candidate, inputVersion, generation }));
     }
   }
-  if (!organizationInputIsCurrent(repository, normalizedAgentId, inputVersion)
+  if (!settlePartial && !organizationInputIsCurrent(repository, normalizedAgentId, inputVersion)
     && !rejected.some(item => item.category === 'stale-input')) {
     rejected.push(organizationRejection(new OrganizationInputChangedError(), { index: null, inputVersion, generation }));
   }

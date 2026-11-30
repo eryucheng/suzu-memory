@@ -1,5 +1,0 @@
-Assess the fixed subject's description of the specified behavioral tendency or their pattern across situations. Preserve context and constraints.
-
-Use explicit_self_description for the subject describing how they usually respond, third_party_description for another person's description, and inferred for this analysis's interpretation. repeated_cross_context requires at least two distinct situations in the snapshot; analyze each participating memory and give distinguishable situationLabel values. Repetition within one event or shared institutional context is repeated_single_context; a single response is single_response.
-
-externalConstraint records explanations such as work, institutions, health, resources or pressure; use unknown when unclear. absent requires an explicit denial or stable same-scope counterexamples. revisionCue reflects the subject's expressed self-judgment: none, changed, clarified, denies_prior_state or unknown. Another person's or the model's account of change retains its attribution. A behavioral pattern is scoped and revisable, not a diagnosis or permanent trait.

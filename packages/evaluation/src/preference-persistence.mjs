@@ -108,7 +108,7 @@ export function proposePreferenceStateFromEvaluation(repository, {
     return { status: "skipped", reason: "challenge-has-no-current-state", proposal: null };
   }
   const metrics = {
-    supportScore: preview.supportScore,
+    evidenceProofVersion: preview.evidenceProofVersion,
     oppositionScore: preview.oppositionScore,
     oppositionRatio: preview.oppositionRatio,
     independentSupport: preview.independentSupport,
@@ -330,7 +330,7 @@ export function proposePreferenceStateFromCanonicalReview(repository, {
     expectedTransition,
     confidence: review.synthesis.confidence,
     metrics: {
-      supportScore: review.snapshot.deterministicPreview.supportScore,
+      evidenceProofVersion: review.snapshot.deterministicPreview.evidenceProofVersion,
       oppositionScore: review.snapshot.deterministicPreview.oppositionScore,
       oppositionRatio: review.snapshot.deterministicPreview.oppositionRatio,
       independentSupport: review.snapshot.deterministicPreview.independentSupport,

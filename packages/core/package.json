@@ -7,7 +7,11 @@
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
+  "dependencies": {
+    "@huggingface/tokenizers": "0.2.0"
+  },
   "files": [
+    "resources/**/*",
     "src/**/*"
   ]
 }

@@ -159,6 +159,7 @@ export function createMemoryInterventionPolicy({
   return async function decideMemoryIntervention({
     userText,
     recentMessages = [],
+    preparePeople,
     metadata = {},
   } = {}) {
     const text = clean(userText);
@@ -193,18 +194,18 @@ export function createMemoryInterventionPolicy({
       });
     }
 
-    const input = JSON.stringify({
-      currentUserMessage: text,
-      recentConversation: context,
-    });
     try {
+      const people = preparePeople?.(text, context);
+      const input = JSON.stringify(people?.material || { currentUserMessage: text, recentConversation: context });
       const response = await generator({
         input,
-        systemPrompt: SYSTEM_PROMPT,
+        systemPrompt: people?.instruction ? SYSTEM_PROMPT + '\n\n' + people.instruction : SYSTEM_PROMPT,
         schema: POLICY_SCHEMA,
         schemaName: "memory-intervention-decision-v1",
       });
-      const decision = validateModelDecision(response?.output, text);
+      const output = response?.output;
+      const decision = validateModelDecision(people && output?.query
+        ? { ...output, query: people.decode(output.query) } : output, text);
       return Object.freeze({
         schemaVersion: 1,
         ...decision,

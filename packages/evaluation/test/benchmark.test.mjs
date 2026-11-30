@@ -102,14 +102,12 @@ test('checkpoint readers run concurrently without database copies, future histor
 
 test('incremental checkpoints retain extracted memory and send each core source to extraction once', async t => {
   const root = temporary(t), output = path.join(root, 'run'), dataset = fixture(), extracted = [];
-  const nativeConfig = { ...config, providers: { generation: { ...config.providers.generation, structuredOutputMode: 'strict-tool' } } };
   dataset.samples[0].questions[1].cutoff = 2;
   dataset.samples[0].questions.push({ ...dataset.samples[0].questions[2], id: 'q4' });
-  const report = await runMemoryBenchmark({ dataset, config: nativeConfig, outputDirectory: output,
+  const report = await runMemoryBenchmark({ dataset, config, outputDirectory: output,
     fetchImpl: async (_url, init) => {
-      const request = JSON.parse(init.body), tool = request.tools?.[0]?.function;
-      assert.equal(tool?.name, 'return_result');
-      assert.ok(tool.parameters.properties.memories, 'The request carries the extraction schema.');
+      const request = JSON.parse(init.body);
+      assert.ok(JSON.parse(request.messages[0].content.split('\n').at(-1)).properties.memories, 'The request carries the extraction schema.');
       const sources = [...request.messages.at(-1).content.matchAll(/^\[M\d+\] (.+)$/gmu)].map(match => match[1]);
       assert.ok(sources.length, request.messages.at(-1).content.slice(0, 1600));
       extracted.push(...sources);
@@ -118,8 +116,7 @@ test('incremental checkpoints retain extracted memory and send each core source 
         canonicalKey: '', stateFamily: 'not_applicable', stateLabel: '', reality: 'real', evidenceMode: 'explicit',
         temporalState: 'current', revisionAction: 'add', eventDate: '', eventStart: '', eventEnd: '', confidence: 0.98, importance: 0.8, sourceRefs: ['M0001'] }] : [];
       const content = JSON.stringify(extractionModelFixture({ memories }));
-      return Response.json({ model: request.model, choices: [{ message: { role: 'assistant', content,
-        ...(tool ? { tool_calls: [{ type: 'function', function: { name: tool.name, arguments: content } }] } : {}) } }],
+      return Response.json({ model: request.model, choices: [{ message: { role: 'assistant', content } }],
       usage: { prompt_tokens: 10, completion_tokens: 10 } });
     }, complete: async messages => messages.at(-1).role === 'tool' ? answer('A') : { message: searchCall() } });
   assert.equal(report.status, 'completed', JSON.stringify(report.failure));
@@ -131,7 +128,7 @@ test('incremental checkpoints retain extracted memory and send each core source 
   assert.ok(report.requests.filter(row => row.phase === 'maintenance')
     .every(row => row.operation === 'long-term-memory-extraction-v4'));
   assert.ok(!fs.existsSync(path.join(output, 'snapshots')));
-  const resumed = await runMemoryBenchmark({ dataset, config: nativeConfig, outputDirectory: output, resume: true,
+  const resumed = await runMemoryBenchmark({ dataset, config, outputDirectory: output, resume: true,
     fetchImpl: () => { throw new Error('Completed preparation must be reused.'); },
     complete: () => { throw new Error('Completed answers must be reused.'); } });
   assert.equal(resumed.summary.correct, 4);
@@ -210,10 +207,26 @@ test('contract rejects future histories and duplicate identities, and never forw
   const sample = normalized.samples[0], question = sample.questions[0];
   question.reference = 'UNIQUE_REFERENCE_ONLY_FOR_GRADING';
   for (const mode of ['memory', 'no-memory', 'full-history']) {
-    const messages = buildMemoryBenchmarkMessages({ sample, question, mode });
+    const messages = buildMemoryBenchmarkMessages({ sample, question, mode, recentTurns: 1 });
     assert.ok(!JSON.stringify(messages).includes('picnic 2'));
     assert.ok(!JSON.stringify(messages).includes(question.reference));
+    assert.deepEqual(messages.at(-1), { role: 'user', content: `Current time: 2026-10-01 20:00:00 +08:00.\n\n${question.question}` });
+    if (mode !== 'no-memory') assert.match(messages[1].content, /^\[2026-10-01 09:00:00 \+08:00\]/u);
+    const followUp = { ...question, now: '2026-11-03T00:00:00Z', question: 'What happened next?' };
+    const next = buildMemoryBenchmarkMessages({ sample, question: followUp, mode, recentTurns: 1 });
+    assert.deepEqual(next.slice(0, -1), messages.slice(0, -1));
+    assert.ok(!JSON.stringify(messages.slice(0, -1)).includes('Current time:'));
   }
+});
+
+test('benchmark questions use the configured offset at each instant across a daylight-saving change', () => {
+  const data = fixture();
+  data.samples[0].turns[0].recordedAt = '2026-09-30T02:25:13Z';
+  const [sample] = normalizeMemoryBenchmarkDataset(data).samples;
+  const question = { ...sample.questions[0], now: '2026-11-29T02:25:13Z' };
+  const messages = buildMemoryBenchmarkMessages({ sample, question, mode: 'full-history', timeZone: 'America/New_York' });
+  assert.match(messages[1].content, /^\[2026-09-29 22:25:13 -04:00\]/u);
+  assert.equal(messages.at(-1).content, `Current time: 2026-11-28 21:25:13 -05:00.\n\n${question.question}`);
 });
 
 test('completion honors the normalized model settings, uses the shared endpoint, forces first tool choice and cancels retries', async () => {

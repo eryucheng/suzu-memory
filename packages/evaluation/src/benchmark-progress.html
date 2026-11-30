@@ -17,7 +17,20 @@
 const byId=id=>document.getElementById(id), text=(node,value)=>{if(node.textContent!==String(value))node.textContent=value}, put=(id,value)=>text(byId(id),value);
 const labels={memory:'记忆组','no-memory':'无记忆','full-history':'完整原文'}, phases={ingestion:'导入对话',maintenance:'构建记忆',answer:'检索与答题',grading:'判分','query-embedding':'检索向量化'};
 const families={identity:'身份',relationship:'关系',preference:'偏好',goal:'目标',belief:'观点',value:'价值观',state:'状态',habit:'习惯',capability:'能力',disposition:'性格',condition:'条件',self_concept:'自我认知',affective:'情感'};
-function operation(item){const name=item.operation||'';if(name==='embedding')return item.phase==='query-embedding'?'检索问题向量化':'记忆向量化';if(name.includes('extraction-repair'))return'补全抽取结果';if(name.includes('long-term-memory-extraction'))return'从对话抽取记忆';if(name.includes('consolidation-combined'))return'新旧记忆归组与因果分析';if(name.includes('structure-summary'))return'更新主题与事件概述';if(name.includes('structure-proposals'))return'组织事件与主题';if(name.includes('event-continuity'))return'分析事件延续、完成与纠正';if(name.includes('state-match'))return'匹配状态变化';for(const [key,label]of Object.entries(families))if(name.startsWith('memory-'+key+'-'))return label+'分析';return phases[item.phase]||'模型处理'}
+function operation(item){
+  const name=item.operation||'';
+  if(name==='embedding')return item.phase==='query-embedding'?'检索问题向量化':'记忆向量化';
+  if(name.includes('extraction-repair'))return'补全抽取结果';
+  if(name.includes('long-term-memory-extraction'))return'从对话抽取记忆';
+  if(name==='memory-organization-decisions-v3')return'记忆整理（含事件延续）';
+  if(name.includes('consolidation-combined')||name.startsWith('memory-organization-decisions-')||name==='memory-structure-memberships-v1')return'新旧记忆整理';
+  if(name.includes('structure-summary'))return'更新主题与事件概述';
+  if(name.includes('structure-proposals'))return'组织事件与主题';
+  if(name.includes('event-continuity'))return'单独判断或修复事件延续';
+  if(name.includes('state-match'))return'匹配状态变化';
+  for(const [key,label]of Object.entries(families))if(name.startsWith('memory-'+key+'-'))return label+'分析';
+  return phases[item.phase]||'模型处理';
+}
 const number=value=>Number(value||0).toLocaleString(), percent=value=>value==null?'—':(value*100).toFixed(2)+'%';
 const duration=ms=>{const seconds=Math.max(0,Math.floor(ms/1000));return seconds<60?seconds+' 秒':seconds<3600?Math.floor(seconds/60)+' 分 '+seconds%60+' 秒':Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分'};
 const time=value=>Number.isFinite(Date.parse(value))?new Date(value).toLocaleTimeString('zh-CN',{hour12:false}):'—';

@@ -3,7 +3,7 @@ const uniqueStrings = values => [...new Set((Array.isArray(values) ? values : []
 export const MAINTENANCE_LANES = Object.freeze({ embedding: 'embedding', semantic: 'semantic' });
 export const MAINTENANCE_TASK_TYPES = Object.freeze({ memoryEmbedding: 'memory-embedding',
   retrievalContext: 'retrieval-context', structureProposal: 'structure-proposal',
-  structureSummary: 'structure-summary', eventContinuity: 'event-continuity' });
+  structureSummary: 'structure-summary' });
 
 export function memoryMaintenanceTaskPayload({ repository, agentId, batchId, memoryIds }) {
   const memories = memoryIds.map((memoryId) => repository.getMemory(memoryId))
@@ -39,7 +39,6 @@ export function enqueueMemoryMaintenanceTasks({ repository, agentId, payload = n
     [MAINTENANCE_LANES.embedding, MAINTENANCE_TASK_TYPES.memoryEmbedding],
     [MAINTENANCE_LANES.semantic, MAINTENANCE_TASK_TYPES.retrievalContext],
     [MAINTENANCE_LANES.semantic, MAINTENANCE_TASK_TYPES.structureProposal],
-    [MAINTENANCE_LANES.semantic, MAINTENANCE_TASK_TYPES.eventContinuity],
   ].filter(([, taskType]) => taskTypes.includes(taskType));
   return definitions.map(([lane, taskType]) => repository.enqueueMaintenanceTask({
     agentId,
@@ -54,7 +53,7 @@ export function retirePendingMemoryMaintenanceTasks(repository, { agentId, memor
     UPDATE memory_maintenance_tasks SET status = 'completed', completed_at = ?, updated_at = ?,
       result_json = ?, error_message = ''
     WHERE agent_id = ? AND status = 'pending'
-      AND task_type IN ('memory-embedding', 'retrieval-context', 'structure-proposal', 'structure-summary', 'event-continuity')
+      AND task_type IN ('memory-embedding', 'retrieval-context', 'structure-proposal', 'structure-summary')
       AND json_type(result_json, '$.structureBatch') IS NULL
       AND json_array_length(payload_json, '$.memoryIds') = 1
       AND json_extract(payload_json, '$.memoryIds[0]') = ?

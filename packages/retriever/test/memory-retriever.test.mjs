@@ -9,6 +9,9 @@ import { MemoryRepository, memoryRetrievalContextSourceHash, openMemoryDatabase,
 import { closeRetrievalWorkers, collectBm25SeedScores, lexicalScore, lexicalTerms, planBm25Queries, retrieveMemories, resolveTemporalQuery } from "../src/index.mjs";
 import { fuseCandidateLanes, DEFAULT_RETRIEVAL_OPTIONS } from "../src/retriever.mjs";
 import { renderRecallOutput, joinBoundedSections, formatPrimary } from '../src/context-renderer.mjs';
+import { memoryRecordedCalendarDate, memoryWithinCalendarWindow, rankTemporalCandidates } from '../src/temporal-ranking.mjs';
+import { readRelationContext } from '../src/relation-context.mjs';
+import { buildAffectiveCandidateAdjustments } from '../src/affective-ranking.mjs';
 
 for (const relation of ['reason_for', 'condition_for']) test(`recall carries scoped ${relation} without requiring its other endpoint in the response`, async t => {
   const { databasePath, database, repository } = temporaryDatabase();
@@ -44,6 +47,46 @@ for (const relation of ['reason_for', 'condition_for']) test(`recall carries sco
   assert.ok(!after.context.includes(rationale));
 });
 
+test('recall exposes moderate applied explanations at the graph contribution threshold', async () => {
+  const { databasePath, database, repository } = temporaryDatabase();
+  const agentId = 'agent-test';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'roof-leak',
+    content: '林说雨天屋顶漏水，画展因此延期。排班也有变动，但不清楚是否有关。' });
+  for (const [id, content] of [['roof', '雨天屋顶漏水。'], ['schedule', '排班有变动。'], ['exhibit', '林的画展延期。']]) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content });
+    repository.linkSource(id, source.id);
+  }
+  for (const [fromMemoryId, confidence, rationale] of [['roof', 0.45, '延期和屋顶漏水有关。'], ['schedule', 0.20, '排班变动可能有关。']]) {
+    proposeMemoryRelation(repository, { agentId, relation: 'reason_for', fromMemoryId, toMemoryId: 'exhibit',
+      evidenceSourceIds: [source.id], confidence, rationale, scope: '本次画展' });
+  }
+  database.close();
+  const search = extra => retrieveMemories({ databasePath, agentId, query: '画展延期',
+    options: { execution: 'inline', maximumContextMemories: 1, ...extra } });
+  const first = await search();
+  assert.deepEqual(first.records.map(record => record.memoryId), ['exhibit']);
+  assert.deepEqual(first.graph.relations.map(edge => edge.fromMemoryId), ['roof']);
+  assert.match(first.context, /延期和屋顶漏水有关/u);
+  assert.doesNotMatch(first.context, /排班变动可能有关/u);
+  assert.deepEqual((await search({ minimumActivationContribution: 0.23 })).graph.relations, []);
+});
+
+test('recall distinguishes structural summaries, inferences and state versions', () => {
+  const nodes = [
+    { id: 'visit', kind: 'episode', evidence_mode: 'inferred', content: '周末参观科技馆并聚餐。' },
+    { id: 'space', kind: 'topic', evidence_mode: 'inferred', content: '常参加航天相关活动。' },
+    { id: 'inference', kind: 'event', evidence_mode: 'inferred', content: '可能因为下雨而改期。' },
+    ...[['progress', 'active', 'in_progress'], ['pause', 'active', 'paused'], ['old', 'superseded', 'paused'],
+      ['dispute', 'disputed', 'in_progress']].map(([id, status, state_phase]) => ({
+      id, status, state_phase, kind: 'plan', layer: 'semantic', representation_layer: 'reported',
+      state_family: 'goal', canonical_key: 'goal:' + id, content: '完成' + id + '事项。',
+    })),
+  ];
+  const { context } = renderRecallOutput({ nodes }, DEFAULT_RETRIEVAL_OPTIONS);
+  for (const label of ['事件摘要：周末参观科技馆并聚餐', '主题汇总：常参加航天相关活动', '推断：可能因为下雨而改期',
+    '状态：进行中', '状态：已暂停', '状态：已取代（旧版本）', '状态：存在争议']) assert.ok(context.includes(label), label);
+});
+
 test('default recall keeps long original statements and returns factual metadata without boilerplate', () => {
   assert.equal(DEFAULT_RETRIEVAL_OPTIONS.maximumContextChars, 24_000);
   for (const language of ['zh','en']) {
@@ -62,6 +105,57 @@ test('default recall keeps long original statements and returns factual metadata
     assert.ok(!explicit.context.includes(content));
     assert.ok(explicit.context.includes('Lin did not attend the camp.'));
   }
+});
+
+test('relation explanations retain complete Unicode characters at their context limits', () => {
+  const { database, repository } = temporaryDatabase();
+  const agentId = 'agent-test';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'reason',
+    content: '林说下雨后屋顶漏水，所以暂停了展览。' });
+  for (const [id, content] of [['leak', '下雨后屋顶漏水。'], ['exhibition', '林暂停了展览。']]) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content });
+    repository.linkSource(id, source.id);
+  }
+  const rationale = '原因'.repeat(119)+'因🎉后续解释';
+  const scope = '范围'.repeat(59)+'内𠮷后续范围';
+  proposeMemoryRelation(repository, { agentId, relation: 'reason_for', fromMemoryId: 'leak', toMemoryId: 'exhibition',
+    evidenceSourceIds: [source.id], weight: 1, confidence: 1, rationale, scope });
+  const [relation] = readRelationContext({ database, agentId, nodes: [repository.getMemory('exhibition')],
+    eligibleMemoryIds: new Set(['leak', 'exhibition']), options: DEFAULT_RETRIEVAL_OPTIONS });
+  assert.equal(relation.rationale, '原因'.repeat(119)+'因🎉');
+  assert.equal(relation.scope, '范围'.repeat(59)+'内𠮷');
+  database.close();
+});
+
+test('relative goal wording retains the exact deadline and past ranking uses the record date', () => {
+  const goal = { id: 'goal', kind: 'plan', layer: 'semantic', state_family: 'goal', canonical_key: 'goal:draft',
+    status: 'active', representation_layer: 'reported', content: '下周五之前整理初稿。',
+    known_at: '2026-10-01T10:00:00Z', recorded_at: '2026-10-01T10:00:00Z',
+    metadata: { reportedStateDraft: { goalClaim: { text: '下周五之前整理初稿。',
+      deadlineDate: '2026-10-09', timeReference: '下周五' } } } };
+  const rendered = renderRecallOutput({ nodes: [goal] }, { ...DEFAULT_RETRIEVAL_OPTIONS, showRecallDate: true }).context;
+  assert.match(rendered, /2026-10-09/u);
+  assert.equal(rendered.match(/下周五/gu).length, 1);
+  for (const kind of ['unbounded', 'latest']) {
+    const [ranked] = rankTemporalCandidates([{ node: goal, score: 0.8 }], {
+      kind, matched: true, precision: 'vague', coreWindow: null, toleranceWindow: null, ordering: 'relevance',
+    }, { timeZone: 'Asia/Shanghai', topicless: true });
+    assert.equal(ranked.temporalRanking.date, '2026-10-01');
+  }
+});
+
+test('a multi-day episode renders its full interval and matches dates inside it', () => {
+  const options = { ...DEFAULT_RETRIEVAL_OPTIONS, timeZone: 'America/Los_Angeles', showRecallDate: true };
+  const episode = { id: 'relocation', kind: 'episode', layer: 'episodic', status: 'active',
+    content: 'Lin changed studios and moved the equipment.', event_date: '2026-06-06',
+    event_start: '2026-06-04T04:30:00Z', event_end: '2026-06-06T19:00:00Z' };
+  assert.match(formatPrimary(episode, [], options), /^\[事件期间：2026-06-03 至 2026-06-06\]/u);
+  const inside = { startDate: '2026-06-04', endDate: '2026-06-04' };
+  const before = { startDate: '2026-06-02', endDate: '2026-06-02' };
+  assert.equal(memoryWithinCalendarWindow(episode, inside, options.timeZone), true);
+  assert.equal(memoryWithinCalendarWindow(episode, before, options.timeZone), false);
+  const single = { ...episode, event_start: null, event_end: null };
+  assert.match(formatPrimary(single, [], options), /^\[事件日期：2026-06-06\]/u);
 });
 
 test('compact attribution keeps each statement intact and distinguishes its subject from its source', () => {
@@ -341,6 +435,8 @@ test("recalls a pending Agent impression without graph propagation or learning e
     candidate: { kind: "fact", content: "用户小时候学过围棋。" },
     provisionalMemoryId: "provisional-go-impression",
   });
+  const subject = repository.upsertEntity({ agentId: 'agent-test', kind: 'concept', canonicalName: '围棋' });
+  repository.linkMemoryEntity({ memoryId: 'provisional-go-impression', entityId: subject.id });
   database.close();
 
   const recalled = await retrieveMemories({
@@ -358,6 +454,7 @@ test("recalls a pending Agent impression without graph propagation or learning e
   assert.equal(recalled.candidates[0].memoryId, "provisional-go-impression");
   assert.equal(recalled.candidates[0].provisional, true);
   assert.equal(recalled.candidates[0].provisionalReview.reviewDecisionId, decision.id);
+  assert.ok(recalled.candidates[0].routeMatches.some(route => route.route === 'bm25'));
   assert.match(recalled.context, /推断[：（]/u);
   assert.ok(recalled.context.includes('Agent 猜测用户小时候学过围棋。'));
   assert.deepEqual(recalled.trace.selectedIds, []);
@@ -493,8 +590,13 @@ test("plans a bounded deduplicated BM25 query set", () => {
   assert.ok(queries.length > 0);
   assert.ok(queries.length <= 4);
   assert.equal(new Set(queries.map((item) => item.text)).size, queries.length);
-  assert.equal(queries.every((item) => Array.from(item.text).length >= 3), true);
-  assert.equal(queries.every((item) => ["core-phrase", "lexical-term"].includes(item.source)), true);
+  assert.ok(queries.every(item => item.source === 'short-term' ? /^\p{Script=Han}{2}$/u.test(item.text)
+    : Array.from(item.text).length >= 3 && ['core-phrase', 'lexical-term'].includes(item.source)));
+  const multiClause = '博物馆的展览是什么时候？那场演出的票根放哪儿？';
+  const clauses = planBm25Queries(multiClause, { maximumQueries: 2 });
+  assert.match(clauses[0].text, /博物|展览/u);
+  assert.ok(/演出|票根/u.test(clauses[1].text));
+  assert.ok(planBm25Queries(multiClause).some(item => item.text === '博物馆'));
 });
 
 test("keeps LIKE fallback out of the BM25 route audit", () => {
@@ -918,6 +1020,8 @@ test("keeps scoped exceptions visible without hiding evidence for the broad focu
   assert.equal(result.status, "ready");
   assert.match(result.context, /用户现在总体喜欢吃鱼/u);
   assert.match(result.context, /用户不喜欢处理不好的腥味鱼/u);
+  assert.equal(result.context.match(/适用范围：局部例外/gu)?.length, 1);
+  assert.match(result.context, /适用范围：局部例外\n[^\n]*用户不喜欢处理不好的腥味鱼/u);
   assert.ok(result.records.every(record => result.context.includes(record.memoryId)));
   assert.match(result.context, /主动选择并称赞了两道不同的鱼菜/u);
   assert.ok(result.records.some(record => record.memoryId === "broad-fish-evidence"));
@@ -1088,7 +1192,7 @@ test("uses only explicitly enabled and policy-approved accessibility to rerank a
   assert.equal(learned.trace.metadata.plasticity.adjustedCandidateCount, 1);
 });
 
-test("applies approved relation utility only to the matching intent view", async () => {
+test("learned relation utility changes traversal only when enabled", async () => {
   const { databasePath, database, repository } = temporaryDatabase();
   seedMuseumMemory(repository);
   for (const [id, content] of [
@@ -1146,15 +1250,16 @@ test("applies approved relation utility only to the matching intent view", async
   }
   database.close();
 
-  const result = await retrieveMemories({
+  const search = options => retrieveMemories({
     databasePath,
     agentId: "agent-test",
     query: "科技馆还让你想起什么",
-    options: {
-      maximumChainMemories: 2,
-      plasticity: explicitPlasticityOptions(),
-    },
+    options: { execution: 'inline', maximumChainMemories: 2, ...options },
   });
+  const baseline = await search({});
+  const originalStep = baseline.graph.paths.find(route => route.memoryId === 'association-high').edges[0];
+  assert.equal(originalStep.appliedRelationUtility, originalStep.relationUtility);
+  const result = await search({ plasticity: explicitPlasticityOptions() });
   assert.ok(result.graph.selectedMemoryIds.includes("association-high"));
   const step = result.graph.paths.find(path => path.memoryId === "association-high").edges[0];
   assert.equal(step.learnedRelationUtility.policyVersion, "test-edge-policy-v1");
@@ -1185,7 +1290,25 @@ test("rejects incomplete plasticity activation instead of inventing defaults", a
   );
 });
 
-test("uses explicit affective activation only to rerank already-admitted ordinary seeds", async () => {
+test('goal search and rendering use a known deadline when the recording time is missing', () => {
+  const { database, repository } = temporaryDatabase();
+  try {
+    const goal = repository.upsertMemory({ id: 'deadline', agentId: 'agent-test', kind: 'plan', layer: 'semantic',
+      stateFamily: 'goal', content: '整理初稿。', subjectRole: 'user', subjectKey: 'user',
+      metadata: { sourceTimeKnown: false, reportedStateDraft: {
+        goalClaim: { text: '整理初稿。', deadlineDate: '2026-12-05', timeReference: '最晚 2026-12-05' },
+      } },
+    });
+    assert.equal(repository.search('agent-test', '2026-12-05')[0].id, goal.id);
+    assert.equal(memoryRecordedCalendarDate(goal, 'Asia/Shanghai'), '');
+    assert.ok(memoryWithinCalendarWindow(goal, { startDate: '2026-12-05', endDate: '2026-12-05' }, 'Asia/Shanghai'));
+    const output = renderRecallOutput({ nodes: [goal] }, { timeZone: 'Asia/Shanghai', maximumContextChars: 1500 });
+    assert.match(output.context, /最晚 2026-12-05/u);
+  } finally { database.close(); }
+});
+
+for (const triggerMode of ['entity key', 'actor key', 'world label'])
+test(`explicit affective activation reranks only admitted candidates using a ${triggerMode}`, async () => {
   const { databasePath, database, repository } = temporaryDatabase();
   for (const [id, content, recordedAt] of [
     ["walk-older", "周末散步计划是在河边走一圈。", "2026-07-11T01:00:00.000Z"],
@@ -1207,10 +1330,12 @@ test("uses explicit affective activation only to rerank already-admitted ordinar
   const museum = repository.upsertEntity({
     id: "place:science-museum",
     agentId: "agent-test",
-    kind: "place",
-    canonicalName: "上海科技馆",
+    kind: triggerMode === 'actor key' ? 'person' : 'place',
+    canonicalName: triggerMode === 'actor key' ? '方老师' : '上海科技馆',
     aliases: ["科技馆"],
   });
+  if (triggerMode === 'actor key') repository.bindActorEntity({ agentId: 'agent-test',
+    actorRole: 'other', actorKey: 'actor-fang', entityId: museum.id });
   for (const memoryId of ["walk-older", "museum-unrelated"]) {
     repository.linkMemoryEntity({ memoryId, entityId: museum.id, role: "location" });
   }
@@ -1233,7 +1358,9 @@ test("uses explicit affective activation only to rerank already-admitted ordinar
     metadata: {
       reportedStateDraft: {
         affectiveClaim: {
-          trigger: { role: "other", key: museum.id, label: "科技馆" },
+          trigger: triggerMode === 'actor key' ? { role: 'other', key: 'actor-fang', label: '我以前的老师' }
+            : triggerMode === 'world label' ? { role: 'world', key: '', label: '科技馆' }
+            : { role: 'other', key: `entity:${museum.id}`, label: '去年常去的地方' },
           emotion: { label: "开心", valence: "positive", intensity: "high" },
         },
       },
@@ -1326,6 +1453,36 @@ test("rejects incomplete affective bias activation instead of guessing emotion c
     }),
     /需要明确的 subjectRole 与 subjectKey/u,
   );
+});
+
+test('affective bias requires a live entity and eligible active records in the same world', () => {
+  const agentId = 'agent-test', entity = { id: 'place-dock', canonical_name: '码头' };
+  const world = { reality: 'real', world_id: 'primary', world_frame: 'physical' };
+  const current = { id: 'activation', ...world, metadata: { reportedStateDraft: { affectiveClaim: {
+    trigger: { role: 'world', key: 'entity:place-dock', label: '码头' },
+    emotion: { label: '开心', valence: 'positive', intensity: 'high' },
+  } } } };
+  const stale = { ...current, id: 'stale', metadata: { reportedStateDraft: { affectiveClaim: {
+    ...current.metadata.reportedStateDraft.affectiveClaim, trigger: { role: 'world', key: 'entity:removed', label: '码头' },
+  } } } };
+  const records = new Map(Object.entries({
+    live: { ...world, status: 'active' },
+    historical: { ...world, status: 'superseded' },
+    story: { ...world, reality: 'fictional', world_id: 'story', status: 'active' },
+    guess: { ...world, status: 'active', layer: 'provisional', metadata: { provisional: true, epistemicStatus: 'agent_impression' } },
+  }));
+  const repository = {
+    listEnabledAffectiveActivations: () => [current, stale, { ...current, id: 'outside' }]
+      .map(memory => ({ memory, decision: { id: memory.id } })),
+    listEntities: () => [entity],
+    listEntityMemoryReferences: () => [...records.keys()].map(memoryId => ({ memoryId })),
+    getMemory: id => records.get(id),
+  };
+  const result = buildAffectiveCandidateAdjustments({ repository, agentId, policy: explicitAffectiveBiasOptions(),
+    eligibleMemoryIds: new Set(['activation', 'stale', ...records.keys()]) });
+  assert.deepEqual(result.approvedActivationIds, ['activation', 'stale']);
+  assert.deepEqual(result.matchedActivationIds, ['activation']);
+  assert.deepEqual([...result.adjustments.keys()], ['live']);
 });
 
 test("returns a persistable retrieval trace without writing it by default", async () => {
@@ -1622,6 +1779,51 @@ test("keeps mandatory lifecycle propagation outside the ordinary fanout budget",
   });
   assert.deepEqual(reverse.graph.selectedMemoryIds, ["mandatory-hub"]);
   assert.doesNotMatch(reverse.context, /曾答应陪用户/u);
+});
+
+for (const firstRelation of ['corrects', 'same_thread']) test(`recalls the newest revision through four steps beginning with ${firstRelation}`, async () => {
+  const { databasePath, database, repository } = temporaryDatabase();
+  const agentId = 'agent-test';
+  for (const [index, content] of ['秋季展会原方案在玻璃馆。', '旧提案调整到北边展厅。', '旧位置作废，转去东侧。',
+    '更换成西馆。', '最终换用港边货仓。', '港边随后增加参观时段。', '故事里的展馆是钟楼。'].entries()) {
+    const date = `2026-08-0${index + 1}T08:00:00.000Z`;
+    const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: `revision-source-${index}`, content, occurredAt: date });
+    const id = `revision-${index}`;
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content,
+      reality: index === 6 ? 'fictional' : 'real', worldId: 'exhibition', worldFrame: index === 6 ? 'fictional' : 'physical',
+      recordedAt: date, knownAt: date });
+    repository.linkSource(id, source.id, 'evidence');
+  }
+  for (const [index, relation] of [firstRelation, 'corrects', 'supersedes', 'corrects', 'same_thread', 'corrects'].entries()) {
+    const from = `revision-${index + 1}`, to = `revision-${index < 4 ? index : index - 3}`;
+    if (relation === 'supersedes' || index === 5 || index === 0 && relation === 'same_thread') {
+      repository.upsertEdge({ agentId, fromMemoryId: index === 0 ? to : from, toMemoryId: index === 0 ? from : to,
+        relation, weight: 1, provenance: 'manual' });
+      continue;
+    }
+    repository.bindEventContinuity({ agentId, memoryId: from, candidateId: to, resolution: 'matched', relation,
+      rationale: repository.getMemory(from).content, evidenceSourceIds: [from, to].map(id => repository.listMemorySources(id)[0].id) });
+  }
+  database.close();
+  const recall = (options = {}, extra = {}) => retrieveMemories({ databasePath, agentId, query: '秋季展会原方案',
+    anchorMemoryIds: ['revision-0'], options: { execution: 'inline', maximumContextMemories: 1, ...options }, ...extra });
+  const latest = await recall();
+  assert.deepEqual(latest.records.map(row => row.memoryId), ['revision-4']);
+  assert.match(latest.context, /最终换用港边货仓/u);
+  const decision = latest.trace.metadata.contextSelection.decisions[0];
+  assert.equal(decision.revision.anchorMemoryId, 'revision-0');
+  assert.deepEqual(decision.revision.edges.map(edge => edge.relation), [firstRelation, 'corrects', 'supersedes', 'corrects']);
+  assert.deepEqual((await recall({ maximumContextMemories: 2 })).records.map(row => row.memoryId), ['revision-4', 'revision-0']);
+  assert.deepEqual((await recall({ excludedMemoryIds: ['revision-4'] })).records.map(row => row.memoryId), ['revision-3']);
+  const earlier = await recall({}, { time: { order: 'latest' }, now: new Date('2026-08-04T10:00:00Z') });
+  assert.deepEqual(earlier.records.map(row => row.memoryId), ['revision-3']);
+  const writable = closeAfterTests(openMemoryDatabase(databasePath));
+  const reopened = new MemoryRepository(writable);
+  reopened.setMemoryDeleted({ agentId, memoryId: 'revision-4' });
+  writable.close();
+  const withdrawn = await recall();
+  assert.deepEqual(withdrawn.records.map(row => row.memoryId), ['revision-3']);
+  assert.doesNotMatch(withdrawn.context, /港边货仓|钟楼/u);
 });
 
 test("uses an entity alias as a seed even when the memory text omits the place name", async () => {

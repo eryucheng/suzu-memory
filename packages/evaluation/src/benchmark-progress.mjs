@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 
 /** Read queue counters and the running organization checkpoint, without loading conversation history. */
 export function readMemoryBenchmarkPreparation(memory) {
-  const status = memory.maintenanceStatus({ limit: 1 });
+  const status = memory.maintenanceStatus({ limit: 1, includeStructureReadiness: false });
   const inputEvents = memory.listInputEvents({ statuses: ['pending', 'processing'], limit: 1 }).total;
   const consolidation = status.consolidationRuns?.running ? memory.withRepository((repository, database) => {
     const row = database.prepare(`WITH running AS (

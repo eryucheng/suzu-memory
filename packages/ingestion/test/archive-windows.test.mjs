@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { countModelTokens } from '@suzu-memory/core';
 
 import {
   createConversationArchiveWindows,
@@ -118,4 +119,14 @@ test("plans stay isolated by their host conversation identity and pack without c
     packs[0].windows.flatMap((window) => window.coreEvents.map(logicalArchiveEventId)),
     ["first", "second"],
   );
+});
+
+test('archive windows and packs fill by logical-message tokens', () => {
+  const text = '档案工作需要完整保存不同语言的对话。'.repeat(12);
+  const maximumContentTokens = countModelTokens(text);
+  const events = [event({ id: 'first', text }), event({ id: 'second', text })];
+  const windows = createConversationArchiveWindows({ events }, { maximumContentTokens });
+  assert.deepEqual(windows.map(window => window.coreTokens), [maximumContentTokens, maximumContentTokens]);
+  assert.deepEqual(windows.flatMap(window => window.coreEvents.map(logicalArchiveEventId)), ['first', 'second']);
+  assert.equal(packConversationArchiveWindows(windows, { maximumContentTokens }).length, 2);
 });

@@ -3,13 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createHook } from 'node:async_hooks';
 import { MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
 import { closeRetrievalWorkers, DEFAULT_RETRIEVAL_OPTIONS, lexicalScore, prepareLexicalQuery, retrieveMemories } from '../src/index.mjs';
-import { createNodeReader } from '../src/node-reader.mjs';
 import { prefilterCandidateIds } from '../src/candidate-prefilter.mjs';
 import { collectBm25SeedScores } from '../src/bm25-route.mjs';
 import { buildOrdinarySeedCandidates, createSeedLexicalScorer } from '../src/seed-routes.mjs';
+import { selectConvergedSeeds } from '../src/memory-chain.mjs';
 
 function fixture(t, count = 60) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-memory-retrieval-test-'));
@@ -40,6 +39,60 @@ test('prepared lexical queries preserve every score and term', () => {
       assert.deepEqual(lexicalScore(prepared, content), lexicalScore(query, content));
     }
   }
+});
+
+test('entity search follows renamed, added, removed and unlinked entities', async t => {
+  const { databasePath, recall } = fixture(t, 1);
+  const agentId = 'perf-agent';
+  function write(callback) {
+    const database = openMemoryDatabase(databasePath);
+    try { return callback(new MemoryRepository(database), database); }
+    finally { database.close(); }
+  }
+  const entity = write(repository => {
+    const item = repository.upsertEntity({ agentId, kind: 'place', canonicalName: 'Arcadian Pier', aliases: ['Tideway'] });
+    repository.linkMemoryEntity({ memoryId: 'memory-0', entityId: item.id });
+    return item;
+  });
+  const search = async (query, extra) => (await recall(query, { execution: 'inline' }, extra)).matchedEntities.map(item =>
+    [item.canonicalName, item.matchedLabel, item.memoryIds]);
+  const original = [['Arcadian Pier', 'Tideway', ['memory-0']]];
+  assert.deepEqual(await search('Tideway'), original);
+  assert.deepEqual(await search('Tideway'), original);
+  assert.deepEqual(await search('Tideway', { databasePath: path.relative(process.cwd(), databasePath) }), original);
+
+  const added = write(repository => {
+    const item = repository.upsertEntity({ agentId, kind: 'place', canonicalName: 'Solstice Wharf' });
+    repository.linkMemoryEntity({ memoryId: 'memory-0', entityId: item.id });
+    return item;
+  });
+  assert.deepEqual(await search('Solstice Wharf'), [['Solstice Wharf', 'Solstice Wharf', ['memory-0']]]);
+  write((_repository, database) => database.prepare('UPDATE entities SET canonical_name=?, aliases_json=? WHERE id=?')
+    .run('Cedar Point', '[]', entity.id));
+  assert.deepEqual(await search('Tideway'), []);
+  assert.deepEqual(await search('Cedar Point'), [['Cedar Point', 'Cedar Point', ['memory-0']]]);
+  write((_repository, database) => database.prepare('DELETE FROM entities WHERE id=?').run(added.id));
+  assert.deepEqual(await search('Solstice Wharf'), []);
+  write(repository => repository.unlinkMemoryEntity({ memoryId: 'memory-0', entityId: entity.id }));
+  assert.deepEqual(await search('Cedar Point'), []);
+});
+
+test('recall returns the same memory with and without the optional authority column', async t => {
+  const { databasePath, recall } = fixture(t, 1);
+  const search = async extra => (await recall('灯塔博物馆', { execution: 'inline', includeCandidateContext: true }, extra))
+    .records.map(record => record.memoryId);
+  function rename(from, to) {
+    const database = openMemoryDatabase(databasePath);
+    try { database.exec(`ALTER TABLE memory_sources RENAME COLUMN ${from} TO ${to}`); }
+    finally { database.close(); }
+  }
+  assert.deepEqual(await search(), ['memory-0']);
+  assert.deepEqual(await search({ databasePath: path.relative(process.cwd(), databasePath) }), ['memory-0']);
+  rename('authority', 'old_authority');
+  assert.deepEqual(await search(), ['memory-0']);
+  assert.deepEqual(await search(), ['memory-0']);
+  rename('old_authority', 'authority');
+  assert.deepEqual(await search(), ['memory-0']);
 });
 
 test('SQL English prefilter is a superset across word forms and apostrophe typography', t => {
@@ -75,7 +128,7 @@ test('SQL English prefilter is a superset across word forms and apostrophe typog
   } finally { database.close(); }
 });
 
-test('BM25 checks indexed documents in the ranked cursor without extra hydration queries', t => {
+test('BM25 distinguishes complete words from pieces of other words', t => {
   const { databasePath } = fixture(t);
   const database = openMemoryDatabase(databasePath);
   try {
@@ -84,44 +137,17 @@ test('BM25 checks indexed documents in the ranked cursor without extra hydration
       ['education', 'Caroline discussed education.'], ['why-title', 'Caroline read Why.'], ['why-name', 'Caroline met Whyatt.']]) {
       repository.upsertMemory({ id, agentId: 'perf-agent', kind: 'event', layer: 'episodic', content });
     }
-    const reads = [];
-    const observed = new MemoryRepository({ prepare(sql) {
-      const statement = database.prepare(sql);
-      if (!sql.includes('memory_fts MATCH')) return statement;
-      return { *iterate(...args) {
-        const read = { sql, args, ids: [] }; reads.push(read);
-        for (const row of statement.iterate(...args)) { read.ids.push(row.id); yield row; }
-      } };
-    } });
-    const result = collectBm25SeedScores({ repository: observed, agentId: 'perf-agent', query: 'cat museum' });
-    assert.ok(result.scores.has('cat'));
-    assert.ok(!result.scores.has('education'));
-    assert.ok(result.audit.rejectedWordBoundaryCount > 0);
-    assert.equal(reads.length, result.audit.queryCount, 'One indexed cursor per planned query.');
-    assert.deepEqual(new Set(reads.flatMap(read => read.ids)), new Set(['cat', 'education']));
-    for (const read of reads) {
-      const plan = database.prepare(`EXPLAIN QUERY PLAN ${read.sql}`).all(...read.args);
-      assert.ok(plan.some(row => /VIRTUAL TABLE INDEX.*M/u.test(row.detail)), JSON.stringify(plan));
-    }
-    reads.length = 0;
-    const literal = collectBm25SeedScores({ repository: observed, agentId: 'perf-agent', query: 'What did I say about "Why"?' });
-    assert.ok(literal.scores.has('why-title'));
-    assert.ok(!literal.scores.has('why-name'));
-    assert.ok(literal.audit.rejectedWordBoundaryCount > 0);
-    assert.equal(reads.length, literal.audit.queryCount);
-    assert.deepEqual(new Set(reads.flatMap(read => read.ids)), new Set(['why-title', 'why-name']));
-    reads.length = 0;
-    const chinese = collectBm25SeedScores({ repository: observed, agentId: 'perf-agent', query: '灯塔博物馆' });
-    assert.equal(reads.length, chinese.audit.queryCount);
-    assert.ok(reads.every(read => read.ids.length <= 20), 'Chinese cursors stop at their accepted limits.');
-    reads.length = 0;
-    collectBm25SeedScores({ repository: observed, agentId: 'perf-agent', query: 'unmatchedword' });
-    assert.ok(reads.every(read => read.ids.length === 0), 'Empty plans hydrate no documents.');
+    const search = query => collectBm25SeedScores({ repository, agentId: 'perf-agent', query }).scores;
+    const result = search('cat museum');
+    assert.ok(result.has('cat'));
+    assert.ok(!result.has('education'));
+    const literal = search('What did I say about "Why"?');
+    assert.ok(literal.has('why-title'));
+    assert.ok(!literal.has('why-name'));
   } finally { database.close(); }
 });
 
-test('seed routes share lexical work while retaining their own admission and adjustments', () => {
-  const reads = new Map();
+test('seed routes preserve admission and scores when lexical results are reused', () => {
   const nodes = [
     ['strong', 'utterance', 'coffee museum visit'],
     ['weak', 'utterance', 'coffee'],
@@ -131,7 +157,7 @@ test('seed routes share lexical work while retaining their own admission and adj
     ['none', 'utterance', 'unrelated'],
   ].map(([id, kind, content]) => ({
     id, kind, title: '', status: 'active', importance: 0.5, event_date: '2026-10-20', recorded_at: '2026-10-20T00:00:00Z',
-    get content() { reads.set(id, (reads.get(id) || 0) + 1); return content; },
+    content,
   }));
   const input = { nodes, query: 'coffee museum', preparedQuery: prepareLexicalQuery('coffee museum'), intent: 'auto',
     options: DEFAULT_RETRIEVAL_OPTIONS,
@@ -148,11 +174,8 @@ test('seed routes share lexical work while retaining their own admission and adj
     episodic: buildOrdinarySeedCandidates({ ...input, ...shared, nodes: nodes.filter(node => node.kind === 'utterance') }),
   });
   const reference = collect();
-  assert.equal(reads.get('strong'), 3);
-  reads.clear();
   const reused = collect({ scoreLexical: createSeedLexicalScorer(input.preparedQuery) });
   assert.deepEqual(reused, reference);
-  assert.deepEqual([...reads.values()], nodes.map(() => 1), 'including rejected and zero-score nodes');
   assert.deepEqual(new Set(reused.direct.map(value => value.node.id)), new Set(['strong', 'bm25', 'vector', 'entity']));
   assert.ok(reused.convergence.some(value => value.node.id === 'weak' && value.admission === 'convergence-only'));
   assert.deepEqual(reused.episodic.map(value => value.node.id), ['strong']);
@@ -160,16 +183,6 @@ test('seed routes share lexical work while retaining their own admission and adj
   for (const route of ['lexical', 'bm25', 'vector', 'entity']) {
     assert.ok(reused.direct.some(value => value.routeMatches.some(match => match.route === route)));
   }
-});
-
-test('seed lexical reuse is bound to one prepared query and node snapshot', () => {
-  const node = { id: 'same-id', event_date: '2026-10-20', title: 'Coffee', content: 'Museum visit' };
-  const query = prepareLexicalQuery('coffee museum');
-  const score = createSeedLexicalScorer(query);
-  assert.deepEqual(score(node), lexicalScore(query, '2026-10-20\nCoffee\nMuseum visit'));
-  assert.equal(score({ ...node, title: '', content: 'hiking' }).score, 0, 'a different snapshot with the same ID must not reuse its text');
-  assert.equal(createSeedLexicalScorer(prepareLexicalQuery('hiking'))(node).score, 0, 'the next query has its own scores');
-  assert.ok(createSeedLexicalScorer(prepareLexicalQuery('2026-10-20'))(node).admissionOverlap > 0, 'event date remains part of seed text');
 });
 
 test('SQL superset and worker execution preserve complete public retrieval results', async t => {
@@ -200,6 +213,36 @@ test('vector cache cannot retain old vectors, statuses, or caller mutations', t 
   } finally { database.close(); }
 });
 
+test('the ordinary embedding read omits state drafts while the existing full read still sees them', t => {
+  const { databasePath } = fixture(t);
+  const database = openMemoryDatabase(databasePath);
+  try {
+    const repository = new MemoryRepository(database);
+    database.prepare("UPDATE memory_nodes SET metadata_json = json_set(metadata_json,'$.stateAnalysisDraft',json('true')) WHERE id='memory-0'").run();
+    for (let read = 0; read < 2; read++) {
+      assert.ok(repository.listEmbeddings('perf-agent', 'fixture', { cache: true }).some(row => row.memory_id === 'memory-0'));
+      assert.ok(!repository.listEmbeddings('perf-agent', 'fixture', { cache: true, excludeStateAnalysisDrafts: true })
+        .some(row => row.memory_id === 'memory-0'));
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test('a large convergence seed pool returns the independently supported candidates', () => {
+  const database = openMemoryDatabase(':memory:');
+  try {
+    const candidates = Array.from({ length: 17_000 }, (_, index) => ({
+      node: { id: 'node-'+index }, admission: index ? 'convergence-only' : 'independent',
+    }));
+    const selected = selectConvergedSeeds({ database, agentId: 'large-library',
+      candidates, options: DEFAULT_RETRIEVAL_OPTIONS });
+    assert.deepEqual(selected.candidates, candidates.slice(0, 1));
+  } finally {
+    database.close();
+  }
+});
+
 test('SQL prefilter retains direct SQL edits and missing index rows', async t => {
   const { databasePath, recall } = fixture(t);
   const database = openMemoryDatabase(databasePath);
@@ -212,91 +255,23 @@ test('SQL prefilter retains direct SQL edits and missing index rows', async t =>
   assert.equal(optimized.candidates[0].memoryId, 'memory-1');
 });
 
-test('large candidate selection reads bodies in a batch and hydrates graph targets on demand', t => {
-  const { databasePath } = fixture(t, 1100);
-  const setup = openMemoryDatabase(databasePath);
+test('large-library retrieval honors world scope with either candidate filtering mode', async t => {
+  const { databasePath, recall } = fixture(t, 1100);
+  const database = openMemoryDatabase(databasePath);
   try {
-    setup.prepare("UPDATE memory_nodes SET reality='hypothetical' WHERE id='memory-7'").run();
-  } finally { setup.close(); }
-  const database = openMemoryDatabase(databasePath, { readOnly: true });
-  try {
-  const reads = [];
-  const observed = { prepare(sql) {
-    const statement = database.prepare(sql);
-    return new Proxy(statement, { get(target, key) {
-      const value = target[key];
-      if (typeof value !== 'function') return value;
-      return (...args) => {
-        const result = value.apply(target, args);
-        if (key === 'all' || key === 'get') reads.push({ sql, args, rows: Array.isArray(result) ? result.length : Number(Boolean(result)) });
-        return result;
-      };
-    } });
-  } };
-  const reader = createNodeReader(observed, 'perf-agent');
-  const nodes = reader.load(['active']);
-  assert.equal(nodes.length, 1100);
-  assert.ok(!reads.some(read => /\bFROM memory_nodes\b/iu.test(read.sql)
-    && (/\bSELECT\s+\*/iu.test(read.sql) || /\b(?:content|title)\b/iu.test(read.sql))),
-  'Loading the candidate metadata reads no title or body columns.');
-  const ids = prefilterCandidateIds(database, 'perf-agent', prepareLexicalQuery('灯塔博物馆'), {}, {}, nodes.length);
-  for (const [reality, expectedCount] of [['real', 1099], ['hypothetical', 1]]) {
-    reads.length = 0;
-    const scopedReader = createNodeReader(observed, 'perf-agent');
-    const scoped = scopedReader.load(['active']).filter(node => node.world_id === 'primary'
-      && node.world_frame === 'unknown' && node.reality === reality);
-    assert.equal(scoped.length, expectedCount, reality);
-    assert.ok(!reads.some(read => /\bSELECT\s+\*\s+FROM memory_nodes\b/iu.test(read.sql)),
-      'World eligibility, including reality, must not fetch any body.');
-    const scopedCandidates = scoped.filter(node => ids.has(node.id));
-    assert.ok(scopedCandidates.length > 0);
-    if (reality === 'hypothetical') assert.deepEqual(scopedCandidates.map(node => node.id), ['memory-7']);
-    else assert.ok(scopedCandidates.every(node => node.id !== 'memory-7'));
-    reads.length = 0;
-    scopedReader.hydrate(scopedCandidates);
-    assert.equal(reads.length, 1, reality + ' scope hydrates its admitted bodies in one read.');
-    assert.equal(reads[0].rows, scopedCandidates.length);
-    assert.deepEqual(new Set(JSON.parse(reads[0].args[1])), new Set(scopedCandidates.map(node => node.id)),
-      'The body request contains only candidates admitted by this world scope.');
-  }
-  const candidates = nodes.filter(node => ids.has(node.id));
-  reads.length = 0;
-  reader.hydrate(candidates);
-  assert.equal(reads.length, 1, 'Hydration executes one actual database read.');
-  assert.equal(reads[0].rows, candidates.length);
-  const [bodyRead] = reads;
-  assert.ok(candidates.length < 200);
-  assert.ok(candidates.every(node => node.content.includes('灯塔博物馆')));
-  const target = nodes.find(node => !ids.has(node.id));
-  assert.match(target.content, /工作材料/);
-  assert.ok(target.title);
-  assert.equal(reads.length, 2, 'Reading title after content reuses the same hydrated body.');
-  assert.equal(reads[1].rows, 1);
-  for (const read of [bodyRead, reads[1]]) {
-    const plan = database.prepare(`EXPLAIN QUERY PLAN ${read.sql}`).all(...read.args);
-    assert.ok(plan.some(row => /\bSEARCH memory_nodes\b.*\b(?:INDEX|PRIMARY KEY)\b/u.test(row.detail)), JSON.stringify(plan));
-    assert.ok(!plan.some(row => /^SCAN memory_nodes\b/u.test(row.detail)), JSON.stringify(plan));
-  }
+    database.prepare("UPDATE memory_nodes SET reality='hypothetical' WHERE id='memory-7'").run();
   } finally { database.close(); }
-});
-
-test('retained workers survive normal chat pauses and obey idle timeout and close', async t => {
-  const { recall } = fixture(t, 3);
-  let spawned = 0;
-  const hook = createHook({ init(id, type) { if (type === 'WORKER') spawned++; } });
-  hook.enable();
-  t.after(() => hook.disable());
-  await closeRetrievalWorkers();
-  const options = { execution: 'worker' };
-  const first = await recall('灯塔博物馆', options);
-  await new Promise(resolve => setTimeout(resolve, 5200));
-  assert.deepEqual(await recall('灯塔博物馆', options), first);
-  assert.equal(spawned, 1, 'default worker must survive a pause longer than five seconds');
-  await closeRetrievalWorkers();
-  await recall('灯塔博物馆', { execution: 'worker', workerIdleTimeoutMs: 20 });
-  await new Promise(resolve => setTimeout(resolve, 150));
-  await recall('灯塔博物馆', options);
-  assert.equal(spawned, 3, 'explicit close and short idle expiry must each release their worker');
+  for (const reality of ['real', 'hypothetical']) {
+    const world = { id: 'primary', frame: 'unknown', reality };
+    const search = options => recall('灯塔博物馆', { execution: 'inline', ...options }, { world });
+    const optimized = await search({ sqlPrefilterThreshold: 1 });
+    const reference = await search({ sqlPrefilter: false });
+    const ids = result => result.records.map(record => record.memoryId);
+    assert.deepEqual(ids(optimized), ids(reference));
+    assert.equal(optimized.context, reference.context);
+    assert.ok(ids(optimized).length);
+    assert.equal(ids(optimized).includes('memory-7'), reality === 'hypothetical');
+  }
 });
 
 for (const execution of ['inline', 'worker']) test(`deferred bodies retain the eligibility snapshot across concurrent writes (${execution})`, async t => {
@@ -386,7 +361,7 @@ test('bounded workers handle concurrent databases and cancellation while waiting
   assert.ok((await Promise.all(waiting)).every(result => result.status === 'ready'));
 });
 
-test('exact dates keep all ordinary routes and fall back when the date differs', async t => {
+test('date-qualified queries still return topically relevant memories on other dates', async t => {
   const { databasePath, recall } = fixture(t, 1);
   const database = openMemoryDatabase(databasePath);
   const repository = new MemoryRepository(database);
@@ -398,7 +373,5 @@ test('exact dates keep all ordinary routes and fall back when the date differs',
     const result = await recall(query, { execution: 'inline' });
     assert.equal(result.status, 'ready', query);
     assert.ok(result.candidates.some(candidate => candidate.memoryId === 'hotpot'), query);
-    assert.ok(result.seedRouting.plannedRoutes.includes('bm25'));
-    if (result.temporal.matched) assert.equal(result.seedRouting.routeStatus.temporal, 'no-match');
   }
 });

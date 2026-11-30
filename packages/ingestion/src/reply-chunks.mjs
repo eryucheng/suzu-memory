@@ -1,10 +1,20 @@
-import { measureCompanionExtractionRequest } from './processing-stages.mjs';
+import { MODEL_TOKEN_BUDGETS, countInputEventTokens, fittingPrefix, modelRequestTokenBudget } from '@suzu-memory/core';
 import { logicalArchiveEventId } from './archive-windows.mjs';
 
 export const DEFAULT_LENGTH_ARCHIVE_POLICY = Object.freeze({
   maximumCoreCharacters: 12_000, maximumCoreMessages: 100,
   maximumContextCharacters: 12_000, maximumRequestCharacters: 64_000,
 });
+
+const defaultTokenArchivePolicy = Object.freeze({ maximumCoreTokens: MODEL_TOKEN_BUDGETS.archive.coreTokens,
+  maximumCoreMessages: DEFAULT_LENGTH_ARCHIVE_POLICY.maximumCoreMessages,
+  maximumContextTokens: MODEL_TOKEN_BUDGETS.archive.contextTokens });
+
+export function archiveChunkPolicyDefaults(options = {}) {
+  const hasTokens = ['maximumCoreTokens', 'maximumContextTokens', 'maximumRequestTokens'].some(key => options?.[key] != null);
+  const hasCharacters = ['maximumCoreCharacters', 'maximumContextCharacters', 'maximumRequestCharacters'].some(key => options?.[key] != null);
+  return !hasTokens && hasCharacters ? DEFAULT_LENGTH_ARCHIVE_POLICY : defaultTokenArchivePolicy;
+}
 
 const sourceOf = row => row.metadata?.eventSource || {};
 const companionReply = row => row.actor_role === 'companion' ? {
@@ -47,33 +57,46 @@ async function roundEnds(groups, resolveReply, maximum, reverse = false) {
 const characters = rows => rows.reduce((sum, row) => sum + String(row.content?.text || '').length, 0);
 
 export async function planReplyChunk({ pending, previous = [], resolveReply = companionReply, measure,
-  maximumCoreCharacters = DEFAULT_LENGTH_ARCHIVE_POLICY.maximumCoreCharacters, maximumCoreMessages = 100,
-  maximumRequestCharacters = 64_000, maximumContextCharacters = maximumCoreCharacters, flush = false, scanFull = false,
-  readPrevious = null }) {
-  for (const value of [maximumCoreCharacters, maximumCoreMessages, maximumRequestCharacters, maximumContextCharacters]) {
-    if (!Number.isSafeInteger(value) || value < 1) throw new RangeError('Archive character limits must be positive integers.');
+  flush = false, scanFull = false, readPrevious = null, requestBudget, ...limits }) {
+  const defaults = archiveChunkPolicyDefaults(limits);
+  const useCharacters = defaults === DEFAULT_LENGTH_ARCHIVE_POLICY;
+  const coreField = useCharacters ? 'maximumCoreCharacters' : 'maximumCoreTokens';
+  const contextField = useCharacters ? 'maximumContextCharacters' : 'maximumContextTokens';
+  const requestField = useCharacters ? 'maximumRequestCharacters' : 'maximumRequestTokens';
+  const estimateField = useCharacters ? 'estimatedRequestCharacters' : 'estimatedRequestTokens';
+  const maximumCore = limits[coreField] ?? defaults[coreField];
+  const maximumCoreMessages = limits.maximumCoreMessages ?? defaults.maximumCoreMessages;
+  const budget = useCharacters ? null : requestBudget ?? modelRequestTokenBudget(null, { maximumRequestTokens: limits[requestField] });
+  const maximumRequest = budget?.maximumRequestTokens ?? limits[requestField] ?? defaults[requestField];
+  const hardLimit = budget?.hardRequestTokens ?? maximumRequest;
+  const maximumContext = limits[contextField] ?? (useCharacters ? maximumCore : defaults[contextField]);
+  for (const value of [maximumCore, maximumCoreMessages, maximumRequest, maximumContext]) {
+    if (!Number.isSafeInteger(value) || value < 1) throw new RangeError('Archive limits must be positive integers.');
   }
   const groups = logicalGroups(pending);
   if (!groups.length) return { status: pending.length ? 'blocked' : 'skipped',
     reason: pending.length ? 'incomplete-logical-event' : 'no-pending-events',
     inputEventIds: pending.length ? [pending[0].id] : [], eventsProcessed: 0 };
-  const total = characters(groups.flat());
-  if (!flush && !scanFull && total < maximumCoreCharacters && groups.length < maximumCoreMessages) return {
-    status: 'waiting', reason: 'content-length', characters: total, maximumCoreCharacters, eventsProcessed: 0,
+  const contentSize = useCharacters ? characters : countInputEventTokens;
+  const sizes = groups.map(contentSize);
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  const progress = { [useCharacters ? 'characters' : 'tokens']: total, [coreField]: maximumCore, eventsProcessed: 0 };
+  if (!flush && !scanFull && total < maximumCore && groups.length < maximumCoreMessages) return {
+    status: 'waiting', reason: 'content-length', ...progress,
   };
   const ends = await roundEnds(groups, resolveReply, groups.length);
   let count = 0, size = 0;
   while (count < Math.min(groups.length, maximumCoreMessages)
-    && (count === 0 || size + characters(groups[count]) <= maximumCoreCharacters)) {
-    size += characters(groups[count++]);
+    && (count === 0 || size + sizes[count] <= maximumCore)) {
+    size += sizes[count++];
   }
   count = ends.filter(end => end <= count).at(-1) || count;
   const followingEnd = ends.find(end => end > count);
   // Waiting for an ordinary following round is bounded by the next batch's
-  // character budget. A long ongoing round cannot grow the waiting tail forever.
-  if (!flush && !scanFull && followingEnd === undefined && total < maximumCoreCharacters * 2
+  // budget. A long ongoing round cannot grow the waiting tail forever.
+  if (!flush && !scanFull && followingEnd === undefined && total < maximumCore * 2
     && groups.length < maximumCoreMessages * 2) {
-    return { status: 'waiting', reason: 'following-round', characters: total, maximumCoreCharacters, eventsProcessed: 0 };
+    return { status: 'waiting', reason: 'following-round', ...progress };
   }
   if (readPrevious) previous = await readPrevious();
   const historyStart = previous.findIndex(row => !row.metadata?.suzuMemoryFragment || row.metadata.suzuMemoryFragment.index === 1);
@@ -83,36 +106,35 @@ export async function planReplyChunk({ pending, previous = [], resolveReply = co
   let afterGroups = groups.slice(count, followingEnd ?? groups.length);
   // Read-only overlap is optional when a whole source message cannot fit. Core
   // messages are never truncated or turned into duplicate evidence.
-  while (beforeGroups.length && characters(beforeGroups.flat()) > maximumContextCharacters) beforeGroups.shift();
-  while (afterGroups.length && characters(afterGroups.flat()) > maximumContextCharacters) afterGroups.pop();
+  while (beforeGroups.length && contentSize(beforeGroups.flat()) > maximumContext) beforeGroups.shift();
+  while (afterGroups.length && contentSize(afterGroups.flat()) > maximumContext) afterGroups.pop();
   let before = beforeGroups.flat(), after = afterGroups.flat();
-  const requestCharacters = (n, preceding = before, following = after) => measure({
+  const requestSize = (n, preceding = before, following = after) => measure({
     events: groups.slice(0, n).flat(), previousContextEvents: preceding, continuationGuidanceEvents: following,
   });
-  if (requestCharacters(count) > maximumRequestCharacters) after = [];
-  if (requestCharacters(count) > maximumRequestCharacters) before = [];
-  if (requestCharacters(count) > maximumRequestCharacters) {
-    let low = 0, high = count;
-    while (low < high) {
-      const middle = Math.ceil((low + high) / 2);
-      if (requestCharacters(middle, [], []) <= maximumRequestCharacters) low = middle;
-      else high = middle - 1;
-    }
+  if (requestSize(count) > maximumRequest) after = [];
+  if (requestSize(count) > maximumRequest) before = [];
+  if (requestSize(count) > maximumRequest) {
+    const low = fittingPrefix(groups.slice(0, count), prefix => requestSize(prefix.length, [], []) <= maximumRequest).length;
     count = ends.filter(end => end <= low).at(-1) || low;
-    if (!count) return { status: 'blocked', reason: 'input-event-exceeds-character-limit',
-      inputEventIds: groups[0].map(row => row.id), maximumRequestCharacters,
-      estimatedRequestCharacters: requestCharacters(1, [], []), eventsProcessed: 0 };
+    if (!count) {
+      const singleSize = requestSize(1, [], []);
+      if (singleSize > hardLimit) return { status: 'blocked', reason: useCharacters ? 'input-event-exceeds-character-limit' : 'input-event-exceeds-token-limit',
+        inputEventIds: groups[0].map(row => row.id), [requestField]: hardLimit, [estimateField]: singleSize, eventsProcessed: 0 };
+      count = 1;
+    }
   }
-  return { status: 'ready', reason: flush ? 'flush' : 'content-length', events: groups.slice(0, count).flat(),
+  const events = groups.slice(0, count).flat();
+  return { status: 'ready', reason: flush ? 'flush' : 'content-length', events,
     previousContextEvents: before, continuationGuidanceEvents: after,
-    coreCharacters: characters(groups.slice(0, count).flat()), maximumCoreCharacters,
+    coreCharacters: characters(events), ...(useCharacters ? {} : { coreTokens: contentSize(events) }), [coreField]: maximumCore,
     coreMessages: count, maximumCoreMessages,
-    estimatedRequestCharacters: requestCharacters(count), maximumRequestCharacters };
+    [estimateField]: requestSize(count), [requestField]: maximumRequest };
 }
 
 
 
-export async function selectReplyChunk({ repository, agentId, identity, systemPrompt, timeZone, policy }) {
+export async function selectReplyChunk({ repository, agentId, policy, measure, requestBudget }) {
   const scope = { hostId: policy.hostId, sessionId: policy.sessionId, sourceOrder: !policy.hostId };
   const page = repository.listInputEvents(agentId, { ...scope, statuses: ['pending'], limit: 500 });
   const retryTaskId = page.items[0]?.metadata?.suzuMemoryProcessing?.retryRequestedBy;
@@ -126,5 +148,5 @@ export async function selectReplyChunk({ repository, agentId, identity, systemPr
     policy.maximumCoreMessages ?? DEFAULT_LENGTH_ARCHIVE_POLICY.maximumCoreMessages, splitLimit), flush: true } : {};
   return planReplyChunk({ pending, readPrevious, scanFull: page.total > page.items.length,
     ...policy, ...(retryTaskId ? { flush: true } : {}), ...splitPolicy,
-    measure: selection => measureCompanionExtractionRequest({ ...selection, identity, systemPrompt, timeZone }) });
+    measure, requestBudget });
 }

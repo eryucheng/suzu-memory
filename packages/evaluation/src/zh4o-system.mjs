@@ -4,11 +4,12 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 import { createMemoryServiceFromConfig, loadMemoryConfig, normalizeMemoryConfig, validateMemoryProviderConfig } from "@suzu-memory/config";
+import { countInputEventTokens } from '@suzu-memory/core';
 import { createChatHostMemoryAdapter, buildConversationTurnEvents } from "@suzu-memory/host-adapter";
 import { calculateCost } from "@suzu-memory/usage-ledger";
 import { readEvaluationCodeRevision, evaluationPreparationKey } from './code-revision.mjs';
 import { questionFailure, runQuestionOperation, mergeUsageSummaries, memoryPreparationDiagnostics, summarizeMemoryPreparation,
-  finalInputBatches } from './zh4o-execution.mjs';
+  finalInputBatches, flushBenchmarkOrganization } from './zh4o-execution.mjs';
 
 
 import {
@@ -48,7 +49,8 @@ function unique(values) {
 }
 
 function copyGeneratorCapabilities(source, target) {
-  for (const key of ["supportsCombinedStateAnalysis", "supportsCombinedConsolidation", "supportsPlannedOrganization", "measureRequest", "assertRequestBudget"]) {
+  for (const key of ["supportsCombinedConsolidation", "supportsPlannedOrganization",
+    "measureRequest", "assertRequestBudget", "measureInputTokens", "outputTokenLimit", "contextTokenLimit", "maximumContextTokens"]) {
     if (Object.hasOwn(source, key)) target[key] = source[key];
   }
   return target;
@@ -304,13 +306,14 @@ export function buildZh4oRetrievedContext({
   };
 }
 
-export function buildZh4oAnswerRequest({ question, context } = {}) {
+export function buildZh4oAnswerRequest({ question, context, personInstruction = '' } = {}) {
   const questionText = clean(question?.question);
   if (!questionText) throw new Error("ZH-4O 作答需要题目。 ");
   return {
     systemPrompt: [
       "你正在回答一题中文角色扮演长期记忆单选题。",
       "依据提供的记忆材料回答题目；材料缺失时仍需从题目给出的选项中选择一个。",
+      ...(personInstruction ? [personInstruction] : []),
       "题目中已经列出 A 到 D 选项。必须选择且只选择其中一个字母。",
       "不要解释、不要复述题目、不要输出思考过程。",
     ].join("\n"),
@@ -906,26 +909,34 @@ export async function runZh4oMemorySystemBenchmark({
         degraded = saved.degraded === true;
         maintenanceFailures = saved.maintenance?.failures || [];
         finalProgress = await adapter.pendingWork();
-        sample.memoryDiagnostics = saved.memoryDiagnostics;
+        sample.memoryDiagnostics = { ...saved.memoryDiagnostics,
+          pendingWork: finalProgress.total, failedWork: finalProgress.failures };
       } else {
         service.initialize();
+        const { maximumCoreCharacters, maximumCoreTokens } = service.defaults.ingestion;
+        const maximumCore = maximumCoreTokens ?? maximumCoreCharacters;
+        const sizeOf = maximumCoreTokens == null
+          ? events => events.reduce((sum, event) => sum + String(event.content?.text || '').length, 0) : countInputEventTokens;
         for (const session of plan.sessions) {
-          let pendingCharacters = 0;
+          let pendingSize = 0;
           for (const reply of session.replies) {
             const appended = await adapter.afterReply(reply);
             imported += appended.archive.inserted;
-            pendingCharacters += appended.events.reduce((sum, event) => sum + event.content.text.length, 0);
-            if (pendingCharacters < service.defaults.ingestion.maximumCoreCharacters) continue;
+            pendingSize += sizeOf(appended.events);
+            if (pendingSize < maximumCore) continue;
             const pass = await adapter.onIdle({ sessionId: session.sessionId, now: conversation.questionDate });
             passes.push(pass);
             const pending = service.listInputEvents({ statuses: ["pending"], hostId: "zh4o", sessionId: session.sessionId, limit: 500 });
-            pendingCharacters = pending.items.reduce((sum, row) => sum + String(row.content?.text || "").length, 0);
+            pendingSize = sizeOf(pending.items);
           }
         }
         let stagnant = 0, previous = "";
         for (let n = 0; n < maximumDrainPasses; n++) {
-          const pass = await adapter.onSessionEnd({ now: conversation.questionDate });
+          const options = { now: conversation.questionDate };
+          const pass = await adapter.onSessionEnd(options);
           passes.push(pass); finalProgress = pass.progress;
+          const organization = await flushBenchmarkOrganization(adapter, service, pass, options);
+          if (organization) { passes.push(organization); finalProgress = organization.progress; }
           if (finalProgress?.total === 0) break;
           const fingerprint = JSON.stringify(finalProgress);
           stagnant = fingerprint === previous ? stagnant + 1 : 0; previous = fingerprint;
@@ -1000,13 +1011,17 @@ export async function runZh4oMemorySystemBenchmark({
             dialogueById, candidateDialogueIds });
           questionStage = 'answer';
           const answerStarted = performance.now();
-          let response;
+          let response, modelReply, choice;
           try {
-            response = await runQuestionOperation(() => answer(buildZh4oAnswerRequest({ question, context: prepared.memoryContext.content })),
+            modelReply = prepared.prepareModelReply?.();
+            response = await runQuestionOperation(() => answer(buildZh4oAnswerRequest({ question,
+              context: modelReply?.context ?? prepared.memoryContext.content, personInstruction: modelReply?.instruction })),
               { delayMs: retryDelayMs, onAttempts: attempts => { row.attempts.answer = attempts; } });
-          } finally { row.answerLatencyMs = performance.now() - answerStarted; }
+            choice = response?.output?.choice;
+            if (modelReply && typeof choice === 'string') choice = modelReply.decode(choice);
+          } finally { modelReply?.close(); row.answerLatencyMs = performance.now() - answerStarted; }
           row.answerDiagnostics = { rawOutput: response.output, model: response.model, usage: response.usage };
-          const prediction = normalizeChoice(response?.output?.choice);
+          const prediction = normalizeChoice(choice);
           if (!prediction) throw Object.assign(new Error('Answer must be exactly A, B, C or D.'), { code: 'ZH4O_INVALID_CHOICE' });
           Object.assign(row, { status: 'completed', prediction, correct: prediction === question.answer });
         } catch (error) {

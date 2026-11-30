@@ -12,7 +12,6 @@
     "defaultWorldFrame": "relational",
     "ingestion": {
       "maximumEventCharacters": 12000,
-      "maximumBatchCharacters": 48000,
       "leaseSeconds": 1800
     },
     "retrieval": {}
@@ -22,9 +21,8 @@
       "type": "openai-compatible",
       "name": "DeepSeek",
       "baseUrl": "https://api.deepseek.com",
-      "endpoint": "beta/chat/completions",
+      "endpoint": "chat/completions",
       "model": "deepseek-v4-flash",
-      "structuredOutputMode": "strict-tool",
       "apiKeyEnv": "SUZU_MEMORY_GENERATION_API_KEY",
       "timeoutMs": 180000,
       "maxOutputTokens": 16384,

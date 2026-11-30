@@ -1,5 +1,5 @@
-import { materializeMemoryRelationProposal, relationProposalOwnsEdge } from './relation-policy.mjs';
-import { readOrganizationInput, organizationInputIsCurrent } from './organization-input.mjs';
+import { materializeMemoryRelationProposal, relationProposalOwnsEdge, relationProposalInputIsCurrent } from './relation-policy.mjs';
+import { readOrganizationInput } from './organization-input.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 
 // Older consolidation checkpoints kept the actual evidence with their results.
@@ -67,7 +67,7 @@ export function materializePendingMemoryRelationProposals(repository, { agentId,
             toMemoryId: proposal.to_memory_id, relation: proposal.relation });
           const owner = edge && repository.getRelationProposal(agentId, edge.metadata?.relationProposalId);
           if (relationProposalOwnsEdge(owner, edge) && ['pending', 'accepted'].includes(owner.review_state)
-            && organizationInputIsCurrent(repository, agentId, owner.metadata.organizationInput)) {
+            && relationProposalInputIsCurrent(repository, owner)) {
             repository.resolveRelationProposal({ agentId, proposalId: id, resolution: 'dismissed',
               resolvedBy: 'system:relation-recovery', note: `Relation is already applied by ${owner.id}.` });
             return 'covered';

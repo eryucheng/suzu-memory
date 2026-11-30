@@ -3,12 +3,11 @@ export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, runImmediateMemoryMaintenanc
   assessReportedStateAutoAcceptance, autoAcceptReportedStateProposals } from '@suzu-memory/core';
 import { assertEventSourceExecutionCurrent, assertOrganizationInputCurrent } from '@suzu-memory/core';
 import { randomUUID } from "node:crypto";
-import { claimAccumulatedStructureTasks, inspectAccumulatedStructureTasks, deferSmallConsolidationRuns,
-  DEFAULT_MINIMUM_STRUCTURE_MEMORIES } from "./structure-batching.mjs";
-export { DEFAULT_MINIMUM_STRUCTURE_MEMORIES } from "./structure-batching.mjs";
+import { claimAccumulatedStructureTasks, inspectAccumulatedStructureTasks, planStructureProposalParts } from "./structure-batching.mjs";
 
-import { processPendingStateAnalysisRequests, prepareEventContinuity, applyEventContinuity } from "@suzu-memory/analysis";
+import { processPendingStateAnalysisRequests, DEFAULT_MAXIMUM_STATE_REQUESTS, findOrganizationHistoryCandidates } from "@suzu-memory/analysis";
 import {
+  DIRECT_INGESTION_MEMORY_KINDS,
   materializePendingReportedStateProposals,
   runImmediateMemoryMaintenance,
   updateAssociationGraph,
@@ -24,7 +23,6 @@ import {
   prepareStructureGeneration,
   refreshStructureSummary,
   runBudgetedMemoryParts,
-  memoryBudgetError,
   blockedMemoryPartsError,
 } from "@suzu-memory/structurer";
 
@@ -156,8 +154,10 @@ export async function runEmbeddingMaintenance({
   agentId,
   embeddingProvider,
   usageLedgerPath = "",
-  maximumTasks = 10,
+  maximumTasks = 50,
   batchSize = 10,
+  embeddingConcurrency,
+  deferAssociations = false,
   workerId = `embedding-${randomUUID()}`,
 } = {}) {
   if (!repository) throw new Error("Embedding maintenance requires a repository.");
@@ -170,7 +170,7 @@ export async function runEmbeddingMaintenance({
     agentId: normalizedAgentId,
     lane: MAINTENANCE_LANES.embedding,
     taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding],
-    maximumTasks: boundedInteger(maximumTasks, 10, 1, 100, "maximumTasks"),
+    maximumTasks: boundedInteger(maximumTasks, 50, 1, 100, "maximumTasks"),
     workerId,
   });
   if (!claimed.tasks.length) {
@@ -185,15 +185,17 @@ export async function runEmbeddingMaintenance({
       ledgerPath: usageLedgerPath,
       memoryIds,
       batchSize: boundedInteger(batchSize, 10, 1, 10, "batchSize"),
+      concurrency: embeddingConcurrency,
     });
-    // Keep semantic edges on the same durable task as their vectors. If this
-    // step fails, the embedding task is retried; a later retry also refreshes
-    // edges for vectors that were already written before the interruption.
-    const associations = updateAssociationGraph({
+    const associationMemoryIds = deferAssociations
+      ? memoryIds.filter(id => !DIRECT_INGESTION_MEMORY_KINDS.includes(repository.getMemory(id)?.kind)) : memoryIds;
+    const associations = associationMemoryIds.length ? updateAssociationGraph({
       repository,
       agentId: normalizedAgentId,
-      memoryIds,
-    });
+      memoryIds: associationMemoryIds,
+      candidateMemoryIds: [...associationMemoryIds, ...findOrganizationHistoryCandidates({ repository, agentId: normalizedAgentId,
+        memoryIds: associationMemoryIds, embeddingModel: embeddingProvider.model }).candidateIds],
+    }) : { status: 'deferred', reason: 'organization-owns-associations' };
     const taskResults = finishTaskGroup({
       repository,
       agentId: normalizedAgentId,
@@ -293,10 +295,11 @@ async function processRetrievalContextTasks({
 
 async function processStructureTasks({ repository, agentId, tasks, batch,
   workerId, generator, usageLedgerPath }) {
+  const { parts, ...queuedBatch } = batch;
   // A persisted old part keeps its original contract. New capable providers
   // transfer the batch directly to the one durable organization owner.
   const planned = batch.organizationMode === 'unified-v1'
-    || (generator.supportsPlannedOrganization === true && !batch.parts.some(part => part.result));
+    || (generator.supportsPlannedOrganization === true && !parts?.some(part => part.result));
   const checkpoint = () => repository.transaction(() => {
     for (const task of tasks) repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId,
       result: { structureBatch: batch } });
@@ -305,19 +308,27 @@ async function processStructureTasks({ repository, agentId, tasks, batch,
     assertOrganizationInputCurrent(repository, agentId, batch.organizationInput);
     if (planned) {
       const completed = repository.transaction(() => {
+        const { waitingMemoryIds, ...newMemoryPlan } = batch.newMemoryPlan || {};
         const runId = batch.organizationRunId || (batch.memoryIds.length ? planMemoryConsolidation({ repository, agentId,
           triggerMemoryIds: batch.memoryIds, organizeNewMemories: true,
-          metadata: { accumulatedStructureBatchId: batch.id } }).id : '');
-        const transferred = { ...batch, organizationRunId: runId, organizationMode: 'unified-v1' };
+          excludeNewMemoryIds: waitingMemoryIds,
+          metadata: { accumulatedStructureBatchId: batch.id,
+            ...(batch.newMemoryPlan ? { newMemoryPlan } : {}) } }).id : '');
+        const transferred = { ...queuedBatch, organizationRunId: runId, organizationMode: 'unified-v1' };
         return tasks.map(task => repository.finishMaintenanceTask({ agentId, taskId: task.id, workerId,
           result: { status: 'completed', structureBatch: transferred, processedMemoryVersions: batch.memoryVersions,
             consolidationRunId: runId } }));
       });
       return { reports: [{ status: 'planned', runId: completed[0]?.result.consolidationRunId || '' }], completed, failed: [] };
     }
+    if (!parts) {
+      batch.parts = planStructureProposalParts(repository, batch);
+      checkpoint();
+    }
     await runBudgetedMemoryParts({ parts: batch.parts, checkpoint,
       prepare: part => prepareStructureGeneration({ repository, agentId, batchId: part.id,
-        memoryIds: part.memoryIds, generator }),
+        memoryIds: part.memoryIds, generator,
+        snapshotOptions: { excludedGraphMemoryIds: new Set(batch.newMemoryPlan?.waitingMemoryIds) } }),
       execute: async (part, preparedGeneration) => {
         const report = await proposeStructuresForBatch({ repository, agentId, batchId: part.id,
           memoryIds: part.memoryIds, generator, usageLedgerPath, preparedGeneration });
@@ -335,6 +346,7 @@ async function processStructureTasks({ repository, agentId, tasks, batch,
     if (!batch.consolidationPlanned) {
       const consolidationPlan = finishedIds.length ? planMemoryConsolidation({
         repository, agentId, triggerMemoryIds: finishedIds,
+        excludeNewMemoryIds: batch.newMemoryPlan?.waitingMemoryIds,
         metadata: { accumulatedStructureBatchId: batch.id },
       }) : null;
       batch.consolidationPlanned = true;
@@ -350,7 +362,7 @@ async function processStructureTasks({ repository, agentId, tasks, batch,
     return { reports: batch.parts.map(part => part.result), completed, failed: [] };
   } catch (error) {
     assertEventSourceExecutionCurrent();
-    const blockedParts = batch.parts.filter(part => part.status === 'blocked');
+    const blockedParts = batch.parts?.filter(part => part.status === 'blocked') ?? [];
     const blockedIds = blockedParts.length ? new Set(blockedParts.flatMap(part => part.memoryIds)) : null;
     const completed = [];
     const failed = repository.transaction(() => tasks.flatMap(task => {
@@ -379,9 +391,10 @@ export async function runSemanticTaskMaintenance({
   agentId,
   retrievalContextGenerator,
   structureGenerator,
+  embeddingProvider,
   usageLedgerPath = "",
   maximumTasks = 10,
-  minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES,
+  flushStructure = false,
   workerId = `semantic-${randomUUID()}`,
 } = {}) {
   if (!repository) throw new Error("Semantic task maintenance requires a repository.");
@@ -403,8 +416,8 @@ export async function runSemanticTaskMaintenance({
     workerId,
   }) : { workerId, tasks: [] };
   const structureBatch = typeof structureGenerator === "function"
-    ? claimAccumulatedStructureTasks({ repository, agentId: normalizedAgentId, workerId,
-      minimumMemories: boundedInteger(minimumStructureMemories, DEFAULT_MINIMUM_STRUCTURE_MEMORIES, 2, 100, "minimumStructureMemories") })
+    ? claimAccumulatedStructureTasks({ repository, agentId: normalizedAgentId, workerId, flushStructure,
+      generator: structureGenerator, embeddingModel: embeddingProvider?.model })
     : { tasks: [], memoryIds: [], pendingMemoryCount: 0 };
   claimed.tasks.push(...structureBatch.tasks);
   if (!claimed.tasks.length) {
@@ -502,47 +515,6 @@ export async function runSemanticTaskMaintenance({
   };
 }
 
-export async function runEventContinuityMaintenance({ repository, agentId, generator, embeddingProvider,
-  maximumTasks = 10, usageLedgerPath = '', maximumRequestCharacters }) {
-  if (typeof generator !== 'function' || typeof embeddingProvider !== 'function') {
-    return { status: 'disabled', reason: 'event-continuity-provider-not-configured', completed: [], failed: [] };
-  }
-  const claimed = repository.claimMaintenanceTasks({ agentId, lane: 'semantic',
-    taskTypes: [MAINTENANCE_TASK_TYPES.eventContinuity], maximumTasks, workerId: `event-continuity-${randomUUID()}` });
-  const completed = [], failed = [];
-  for (const task of claimed.tasks) {
-    const progress = task.result?.eventContinuityProgress || { parts: [{ id: task.id, memoryIds: task.payload.memoryIds, status: 'pending' }] };
-    const checkpoint = () => repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
-      result: { eventContinuityProgress: progress } });
-    try {
-      await runBudgetedMemoryParts({ parts: progress.parts, checkpoint,
-        prepare: async part => {
-          try { return await prepareEventContinuity({ repository, agentId, memoryIds: part.memoryIds, generator, embeddingProvider,
-            usageLedgerPath, maximumRequestCharacters }); }
-          catch (error) {
-            if (error.code === 'MEMORY_STATE_ANALYSIS_INPUT_TOO_LARGE') throw memoryBudgetError(error.message);
-            throw error;
-          }
-        },
-        execute: (part, prepared) => applyEventContinuity({ repository, agentId, prepared, generator, usageLedgerPath }),
-      });
-      const blocked = blockedMemoryPartsError(progress.parts, 'Complete event continuity evidence exceeds the request budget.');
-      if (blocked) throw blocked;
-      completed.push(repository.finishMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
-        result: { eventContinuityProgress: progress } }));
-    } catch (error) {
-      assertEventSourceExecutionCurrent();
-      failed.push(repository.failMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
-        errorMessage: error.message, retry: !['MAX_TOKENS', 'MEMORY_STRUCTURE_INPUT_TOO_LARGE', 'MEMORY_STRUCTURE_OUTPUT_FULL', 'MEMORY_OUTPUT_LIMIT',
-          'MEMORY_EVENT_CONTINUITY_COVERAGE', 'MEMORY_TASK_SCHEMA_INVALID'].includes(error.code),
-          errorDetails: { stage: 'event-continuity', memoryIds: task.payload.memoryIds, errorCode: error.code || '',
-            providerDiagnostics: error.diagnostics || {} },
-        result: { eventContinuityProgress: progress } }));
-    }
-  }
-  return { status: failed.length ? 'partial-failure' : 'completed', completed, failed };
-}
-
 export async function runSemanticMemoryMaintenance({
   repository,
   embeddingProvider,
@@ -552,10 +524,10 @@ export async function runSemanticMemoryMaintenance({
   retrievalContextGenerator = null,
   usageLedgerPath = "",
   maximumTasks = 10,
-  minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES,
-  maximumStateRequests = 10,
+  flushStructure = false,
+  maximumStateRequests = DEFAULT_MAXIMUM_STATE_REQUESTS,
+  firstStageBatchOptions,
   maximumConsolidationRuns = 3,
-  maximumRequestCharacters,
 } = {}) {
   const normalizedAgentId = clean(agentId);
   if (!repository || !normalizedAgentId) {
@@ -569,12 +541,13 @@ export async function runSemanticMemoryMaintenance({
       generator,
       maxRequests: boundedInteger(
         maximumStateRequests,
-        10,
+        DEFAULT_MAXIMUM_STATE_REQUESTS,
         1,
         500,
         "maximumStateRequests",
       ),
       usageLedgerPath,
+      firstStageBatchOptions,
     })
     : { status: "disabled", reason: "generation-provider-not-configured", selected: 0 };
   const applications = new Map();
@@ -592,25 +565,22 @@ export async function runSemanticMemoryMaintenance({
   const pendingStateMaterialization = materializePendingReportedStateProposals(repository, {
     agentId: normalizedAgentId,
   });
-  const eventContinuity = await runEventContinuityMaintenance({ repository, agentId: normalizedAgentId,
-    generator, embeddingProvider, maximumTasks, usageLedgerPath, maximumRequestCharacters });
-  if (typeof structureGenerator === "function") deferSmallConsolidationRuns({
-    repository, agentId: normalizedAgentId, minimumMemories: minimumStructureMemories,
-  });
   const semanticTasks = await runSemanticTaskMaintenance({
     repository,
     agentId: normalizedAgentId,
+    embeddingProvider,
     retrievalContextGenerator,
     structureGenerator,
     usageLedgerPath,
     maximumTasks,
-    minimumStructureMemories,
+    flushStructure,
   });
   const consolidation = typeof structureGenerator === "function"
     ? await processPlannedConsolidationRuns({
       repository,
       agentId: normalizedAgentId,
       generator: structureGenerator,
+      embeddingProvider,
       maximumRuns: boundedInteger(
         maximumConsolidationRuns,
         3,
@@ -619,7 +589,6 @@ export async function runSemanticMemoryMaintenance({
         "maximumConsolidationRuns",
       ),
       usageLedgerPath,
-      minimumTriggerMemories: minimumStructureMemories,
     })
     : { status: "disabled", reason: "structure-provider-not-configured", selected: 0 };
   const hasFailures = [
@@ -627,7 +596,6 @@ export async function runSemanticMemoryMaintenance({
     stateAnalysis.status,
     automaticStateAcceptance.status,
     consolidation.status,
-    eventContinuity.status,
   ].some((status) => ["failed", "partial-failure", "completed-with-failures"].includes(status));
   return {
     status: hasFailures || pendingStateMaterialization.failed.length ? "completed-with-failures" : "completed",
@@ -635,13 +603,12 @@ export async function runSemanticMemoryMaintenance({
     stateAnalysis,
     automaticStateAcceptance,
     pendingStateMaterialization,
-    eventContinuity,
     consolidation,
   };
 }
 
-export function inspectMaintenance({ repository, agentId, limit = 100,
-  minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES } = {}) {
+export function inspectMaintenance({ repository, agentId, limit = 100, structureGenerator, embeddingProvider,
+  includeStructureReadiness = true, structurePlanObserver } = {}) {
   if (!repository || !clean(agentId)) {
     throw new Error("Inspecting maintenance requires repository and agentId.");
   }
@@ -662,9 +629,9 @@ export function inspectMaintenance({ repository, agentId, limit = 100,
     WHERE agent_id = ?
     GROUP BY lane, task_type, status
   `).all(normalizedAgentId).map(row => [`${row.lane}:${row.task_type}:${row.status}`, row.count]));
-  const structureQueue = taskCounts['semantic:structure-proposal:pending'] || taskCounts['semantic:structure-proposal:running']
+  const structureQueue = includeStructureReadiness && (taskCounts['semantic:structure-proposal:pending'] || taskCounts['semantic:structure-proposal:running'])
     ? inspectAccumulatedStructureTasks({ repository, agentId: normalizedAgentId,
-      minimumMemories: boundedInteger(minimumStructureMemories, DEFAULT_MINIMUM_STRUCTURE_MEMORIES, 2, 100, 'minimumStructureMemories') })
+      generator: structureGenerator, embeddingModel: embeddingProvider?.model, structurePlanObserver })
     : { accumulatingTaskCount: 0, pendingMemoryCount: 0 };
   const stateRequests = repository.listStateAnalysisRequests(normalizedAgentId, {
     statuses: ["pending", "blocked", "failed"],
@@ -680,8 +647,10 @@ export function inspectMaintenance({ repository, agentId, limit = 100,
     ]),
   );
   const consolidationTotals = Object.fromEntries(repository.database.prepare(`
-    SELECT status, COUNT(*) AS count FROM memory_consolidation_runs WHERE agent_id = ? GROUP BY status
-  `).all(normalizedAgentId).map(row => [row.status, row.count]));
+    SELECT CASE WHEN status IN ('completed', 'no_proposals') AND error_message <> ''
+      THEN 'incomplete' ELSE status END AS outcome, COUNT(*) AS count
+    FROM memory_consolidation_runs WHERE agent_id = ? GROUP BY outcome
+  `).all(normalizedAgentId).map(row => [row.outcome, row.count]));
   return {
     status: "ready",
     taskCounts,
@@ -700,6 +669,7 @@ export function inspectMaintenance({ repository, agentId, limit = 100,
       planned: Number(consolidationTotals.planned || 0),
       running: Number(consolidationTotals.running || 0),
       failed: Number(consolidationTotals.failed || 0),
+      incomplete: Number(consolidationTotals.incomplete || 0),
     },
   };
 }
@@ -709,12 +679,10 @@ export function maintenanceWorkStatus(status, providers = {}, { lane = 'all' } =
   if (!['all', 'embedding', 'semantic'].includes(lane)) throw new Error('Unknown maintenance lane.');
   const supported = type => type === MAINTENANCE_TASK_TYPES.memoryEmbedding
     ? typeof providers.embedding === 'function'
-    : type === MAINTENANCE_TASK_TYPES.eventContinuity
-      ? typeof providers.generator === 'function' && typeof providers.embedding === 'function'
-      : type === MAINTENANCE_TASK_TYPES.retrievalContext
-        ? typeof providers.retrievalContextGenerator === 'function' || providers.retrievalContextGenerator === null
-        : [MAINTENANCE_TASK_TYPES.structureProposal, MAINTENANCE_TASK_TYPES.structureSummary].includes(type)
-          && typeof providers.structureGenerator === 'function';
+    : type === MAINTENANCE_TASK_TYPES.retrievalContext
+      ? typeof providers.retrievalContextGenerator === 'function' || providers.retrievalContextGenerator === null
+      : [MAINTENANCE_TASK_TYPES.structureProposal, MAINTENANCE_TASK_TYPES.structureSummary].includes(type)
+        && typeof providers.structureGenerator === 'function';
   const pending = { tasks: 0, stateRequests: 0, consolidation: 0 };
   const completed = { tasks: 0, stateRequests: 0, consolidation: 0 };
   let allPending = 0, failures = 0, deferredTasks = 0;
@@ -748,7 +716,7 @@ export function maintenanceWorkStatus(status, providers = {}, { lane = 'all' } =
     }
     if (typeof providers.structureGenerator === 'function') {
       completed.consolidation = Number(status.consolidationRuns?.completed || 0);
-      failures += Number(status.consolidationRuns?.failed || 0);
+      failures += Number(status.consolidationRuns?.failed || 0) + Number(status.consolidationRuns?.incomplete || 0);
     }
   }
   return { pending, total: Object.values(pending).reduce((sum, value) => sum + value, 0),

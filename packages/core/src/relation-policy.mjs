@@ -1,7 +1,12 @@
+import { normalizePersonText } from './person-text.mjs';
+import { personEntity } from './person-storage.mjs';
 import { createHash } from "node:crypto";
 import { memoryWorldsCompatible } from './ontology.mjs';
-import { OrganizationCandidateError } from './organization-error.mjs';
-import { readOrganizationInput, assertOrganizationInputCurrent } from './organization-input.mjs';
+import { OrganizationCandidateError, OrganizationInputChangedError } from './organization-error.mjs';
+import { readMemoryInput } from './memory-input.mjs';
+import { executionEventSourceView } from './event-source-execution.mjs';
+import { readOrganizationInput, assertOrganizationInputCurrent, organizationInputIsCurrent,
+  organizationInputMatchesEarlierLinks } from './organization-input.mjs';
 
 export const MEMORY_EXPLANATORY_RELATIONS = Object.freeze({
   causes: '发生原因', reason_for: '决策理由', condition_for: '适用条件',
@@ -73,6 +78,49 @@ function validateEvidence(repository, {
   return evidence;
 }
 
+function readRelationInput(repository, agentId, endpointIds, sourceIds, version) {
+  return readMemoryInput(repository, agentId, endpointIds, {
+    version,
+    relationSourceIds: new Set(sourceIds), includeSpeakerIdentity: true,
+    fields: ['valid_from', 'valid_to', 'state_scope_key'],
+  });
+}
+
+export function currentRelationInput(repository, proposal, { version } = {}) {
+  return readRelationInput(repository, proposal.agent_id, [proposal.from_memory_id, proposal.to_memory_id],
+    (proposal.evidence || []).map(source => source.id), version);
+}
+
+export function relationProposalInputIsCurrent(repository, proposal) {
+  if (!proposal) return false;
+  const version = proposal.metadata.relationInput;
+  if (version) {
+    const current = currentRelationInput(repository, proposal, { version: version.version });
+    return current.hash === version.hash && current.memories.every(memory => memory.fingerprint);
+  }
+  const original = proposal.metadata.organizationInput;
+  if (organizationInputIsCurrent(repository, proposal.agent_id, original)) return true;
+  return organizationInputMatchesEarlierLinks(repository, proposal.agent_id, original, proposal.created_at);
+}
+
+export function retireStaleRelationProposal(repository, proposal, edge = repository.getEdge(proposal.agent_id, proposal.result_edge_id)) {
+  const view = executionEventSourceView(repository, proposal.agent_id);
+  if (view && proposal.evidence?.some(source => source.lifecycle === 'active' && !view.sourceIds.has(source.id))) return false;
+  if (relationProposalInputIsCurrent(repository, proposal)) {
+    if (!proposal.metadata.relationInput) repository.database.prepare(`UPDATE memory_relation_proposals
+      SET metadata_json=json_set(metadata_json, '$.relationInput', json(?)) WHERE agent_id=? AND id=?`)
+      .run(JSON.stringify(currentRelationInput(repository, proposal)), proposal.agent_id, proposal.id);
+    return false;
+  }
+  const actor = 'system:organization-invalidation';
+  const note = 'Organization evidence changed; the previous proposal is no longer current.';
+  if (proposal.review_state === 'pending') repository.resolveRelationProposal({ agentId: proposal.agent_id,
+    proposalId: proposal.id, resolution: 'dismissed', resolvedBy: actor, note });
+  else if (relationProposalOwnsEdge(proposal, edge)) repository.revokeRelationProposal({ agentId: proposal.agent_id,
+    proposalId: proposal.id, revokedBy: actor, note });
+  return true;
+}
+
 function normalizeCandidate(repository, input = {}) {
   if (!repository) throw new Error("Relation proposal requires a repository.");
   const agentId = clean(input.agentId);
@@ -97,12 +145,16 @@ function normalizeCandidate(repository, input = {}) {
     toMemoryId,
     evidenceSourceIds: input.evidenceSourceIds ?? input.evidence_source_ids,
   });
-  const rationale = clean(input.rationale);
-  if (!rationale) {
+  const textField = value => normalizePersonText(typeof value === 'string' ? value.trim() : value);
+  const rationale = textField(input.rationale ?? '');
+  const scope = textField(input.scope ?? input.metadata?.scope ?? '');
+  const personSpans = { rationale: rationale.personSpans, scope: scope.personSpans };
+  if (Object.values(personSpans).flat().some(span => !personEntity(repository, agentId, span.entity_id, from))) {
+    throw new OrganizationCandidateError('Relation wording requires people in the endpoints’ world.');
+  }
+  if (!rationale.text) {
     throw new OrganizationCandidateError("Causal relation proposal requires a reviewable rationale.");
   }
-  const scope = input.scope ?? input.metadata?.scope ?? '';
-  if (typeof scope !== 'string') throw new OrganizationCandidateError('Relation scope must be text.');
   return {
     agentId,
     batchId: clean(input.batchId),
@@ -111,12 +163,14 @@ function normalizeCandidate(repository, input = {}) {
     toMemoryId,
     weight: bounded(input.weight, 0.5),
     confidence: bounded(input.confidence, 0.5),
-    rationale,
+    rationale: rationale.text,
     provenance: clean(input.provenance) || "relation-proposal-v1",
     evidence,
     metadata: { ...(input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata) ? input.metadata : {}),
-      scope: scope.trim(),
-      organizationInput: readOrganizationInput(repository, agentId, [fromMemoryId, toMemoryId]) },
+      scope: scope.text,
+      ...(Object.values(personSpans).some(spans => spans.length) && { personSpans }),
+      organizationInput: readOrganizationInput(repository, agentId, [fromMemoryId, toMemoryId]),
+      relationInput: readRelationInput(repository, agentId, [fromMemoryId, toMemoryId], evidence.map(item => item.sourceId)) },
     createdAt: clean(input.createdAt) || new Date().toISOString(),
   };
 }
@@ -131,15 +185,18 @@ function candidateHash(candidate) {
   })).digest("hex");
 }
 
-function findWithdrawnRelation(repository, { agentId, fromMemoryId, toMemoryId, relation, metadata }) {
+function findWithdrawnRelation(repository, { agentId, fromMemoryId, toMemoryId, relation }) {
   // A legacy human withdrawal without a version cannot be silently superseded.
-  return repository.database.prepare(`SELECT id FROM memory_relation_proposals
+  const retired = repository.database.prepare(`SELECT id FROM memory_relation_proposals
       WHERE agent_id = ? AND from_memory_id = ? AND to_memory_id = ? AND relation = ?
         AND review_state IN ('dismissed', 'revoked')
         AND (CASE review_state WHEN 'dismissed' THEN resolved_by ELSE revoked_by END) NOT LIKE 'system:%'
-        AND (json_extract(metadata_json, '$.organizationInput.hash') = ?
-          OR json_type(metadata_json, '$.organizationInput') IS NULL)
-      ORDER BY updated_at DESC, id LIMIT 1`).get(agentId, fromMemoryId, toMemoryId, relation, metadata.organizationInput.hash);
+      ORDER BY updated_at DESC, id`).all(agentId, fromMemoryId, toMemoryId, relation);
+  return retired.find(({ id }) => {
+    const proposal = repository.getRelationProposal(agentId, id);
+    return (!proposal.metadata.organizationInput && !proposal.metadata.relationInput)
+      || relationProposalInputIsCurrent(repository, proposal);
+  });
 }
 
 export function proposeMemoryRelation(repository, input = {}) {
@@ -151,10 +208,8 @@ export function proposeMemoryRelation(repository, input = {}) {
     if (existing) {
       const owner = repository.getRelationProposal(candidate.agentId, existing.metadata?.relationProposalId);
       if (relationProposalOwnsEdge(owner, existing) && ['pending', 'accepted'].includes(owner.review_state)) {
-        assertOrganizationInputCurrent(repository, candidate.agentId, owner.metadata.organizationInput);
-        return { ...owner, wasInserted: false };
-      }
-      throw new OrganizationCandidateError('The causal relation already has an independent edge and will not be overwritten.');
+        if (!retireStaleRelationProposal(repository, owner, existing)) return { ...repository.getRelationProposal(candidate.agentId, owner.id), wasInserted: false };
+      } else throw new OrganizationCandidateError('The causal relation already has an independent edge and will not be overwritten.');
     }
     const proposalHash = candidateHash(candidate);
     const id = clean(input.id) || `relation-proposal-${createHash("sha256")
@@ -187,10 +242,11 @@ export function materializeMemoryRelationProposal(repository, { agentId, proposa
     const proposal = repository.getRelationProposal(clean(agentId), proposalId);
     if (!proposal) throw new Error('Relation proposal does not exist for this Agent.');
     if (proposal.review_state !== 'pending') throw new Error(`Only a pending relation proposal can be materialized; it is ${proposal.review_state}.`);
-    assertOrganizationInputCurrent(repository, proposal.agent_id, proposal.metadata.organizationInput);
+    if (!relationProposalInputIsCurrent(repository, proposal)) throw new OrganizationInputChangedError();
     const candidate = normalizeCandidate(repository, { agentId: proposal.agent_id, relation: proposal.relation,
       fromMemoryId: proposal.from_memory_id, toMemoryId: proposal.to_memory_id,
-      evidenceSourceIds: proposal.evidence.map(source => source.id), rationale: proposal.rationale, scope: proposal.metadata?.scope });
+      evidenceSourceIds: proposal.evidence.map(source => source.id), rationale: proposal.rationale, scope: proposal.metadata?.scope,
+      ...(proposal.metadata?.personSpans && { personSpans: proposal.metadata.personSpans }) });
     const withdrawn = findWithdrawnRelation(repository, candidate);
     if (withdrawn) return { status: 'retired', edge: null,
       proposal: repository.resolveRelationProposal({ agentId: proposal.agent_id, proposalId: proposal.id,
@@ -208,7 +264,8 @@ export function materializeMemoryRelationProposal(repository, { agentId, proposa
       toMemoryId: proposal.to_memory_id, relation: proposal.relation, direction: 'directed',
       weight: proposal.weight, confidence: proposal.confidence, provenance: 'memory-relation-proposal-v1',
       metadata: { relationProposalId: proposal.id, evidenceSourceIds: proposal.evidence.map(source => source.id),
-        rationale: proposal.rationale, scope: candidate.metadata.scope } });
+        rationale: proposal.rationale, scope: candidate.metadata.scope,
+        ...(candidate.metadata.personSpans && { personSpans: candidate.metadata.personSpans }) } });
     return { status: 'materialized-pending-review', edge,
       proposal: repository.setPendingRelationProposalResult({ agentId: proposal.agent_id, proposalId: proposal.id,
         resultEdgeId: edge.id, resultEdgeUpdatedAt: edge.updated_at }) };

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MemoryRepository, openMemoryDatabase, locateCausalExcerpt } from "@suzu-memory/core";
 import { planMemoryConsolidation, runMemoryConsolidation, processPlannedConsolidationRuns, proposeRelationsForBatch, memoryBudgetError, runBudgetedMemoryParts, blockedMemoryPartsError } from "../src/index.mjs";
-import { deferSmallConsolidationRuns } from '../../maintenance/src/structure-batching.mjs';
 import { prepareRelationGeneration } from '../src/relation-service.mjs';
 import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
 import { readUsageEvents } from '@suzu-memory/usage-ledger';
@@ -212,10 +211,10 @@ test('native consolidation shares full evidence and restores references without 
   const repository = new MemoryRepository(database), agentId = 'owner';
   const sourceText = '2026-10-21: Because the venue was closed, Lin cancelled the museum visit. '
     + '这是这次参观的相关背景。'.repeat(150) + '最后确认：不是因为下雨，而是场馆闭馆。';
-  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'conversation-1',
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation_turn', externalId: 'conversation-1',
     content: sourceText, occurredAt: '2026-10-21T08:00:00Z', speaker: 'Lin' });
   const update = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'conversation-2',
-    content: 'Lin rebooked for Friday.', occurredAt: '2026-10-22T08:00:00Z', speaker: 'Lin' });
+    content: 'Lin rebooked for Friday.', occurredAt: '2026-10-22T08:00:00Z', knownAt: '2026-10-23T08:00:00Z', speaker: 'Lin' });
   for (const [id, content] of [['old', 'The venue was closed.'], ['new', 'Lin cancelled the museum visit.'],
     ['outside-1', 'An earlier visit to another museum.'], ['outside-2', 'Another earlier museum visit.']]) {
     repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content,
@@ -225,6 +224,8 @@ test('native consolidation shares full evidence and restores references without 
     repository.upsertMemoryRole({ agentId, memoryId: id, role: 'speaker', actorRole: 'user', actorKey: 'r1', isPrimary: true, confidence: 1 });
   }
   repository.linkSource('new', update.id);
+  repository.upsertMemoryRole({ agentId, memoryId: 'new', role: 'participant', actorRole: 'other',
+    actorKey: 'guest', confidence: 0.8 });
   const topic = repository.upsertTopic({ agentId, title: 'Lin 的博物馆参观', content: 'Lin 的博物馆参观经历。',
     worldId: 'shared-history', worldFrame: 'physical' });
   for (const id of ['old', 'outside-1', 'outside-2']) repository.linkMemoryToTopic({ agentId, topicId: topic.id, memoryId: id });
@@ -232,7 +233,7 @@ test('native consolidation shares full evidence and restores references without 
   const plan = planMemoryConsolidation({ repository, agentId, triggerMemoryIds: ['new'], maximumCandidates: 1 });
   let wire, calls = 0;
   const generator = createOpenAiCompatibleStructuredGenerator({ connection: { baseUrl: 'https://fixture.test/v1',
-    apiKey: 'fixture-only', model: 'fixture-model', structuredOutputMode: 'strict-tool' }, fetchImpl: async (_url, init) => {
+    apiKey: 'fixture-only', model: 'fixture-model' }, fetchImpl: async (_url, init) => {
     calls++; wire = JSON.parse(init.body);
     assert.equal((wire.messages[1].content.match(/Lin cancelled the museum visit\./g) || []).length, 2,
       'The memory appears once and the unchanged original source contains its own occurrence.');
@@ -243,48 +244,57 @@ test('native consolidation shares full evidence and restores references without 
     assert.deepEqual(input.memories.map(memory => memory.content), ['Lin cancelled the museum visit.']);
     assert.deepEqual(historicalSources.map(record => record.content), [sourceText]);
     assert.deepEqual(input.sourceRecords.map(record => record.content), [update.content]);
+    assert.equal(historicalSources[0].occurredAt, '2026-10-21T16:00:00.000+08:00');
+    assert.equal(input.sourceRecords[0].occurredAt, '2026-10-22T16:00:00.000+08:00');
+    assert.ok(!Object.hasOwn(historicalSources[0], 'knownAt'));
+    assert.ok(!Object.hasOwn(historicalSources[0], 'sourceKind'));
+    assert.equal(input.sourceRecords[0].knownAt, '2026-10-23T16:00:00.000+08:00');
+    assert.equal(input.sourceRecords[0].sourceKind, 'conversation');
+    assert.ok([...historicalSources, ...input.sourceRecords].every(record => !Object.hasOwn(record, 'recordedAt')));
     assert.deepEqual(old.sourceIds, [historicalSources[0].id]);
     assert.deepEqual(new Set(incoming.sourceIds), new Set([historicalSources[0].id, input.sourceRecords[0].id]));
     assert.equal(incoming.subjectKey, 'r1'); assert.notEqual(incoming.id, 'r1');
-    assert.equal(incoming.actorRoles[0].actorKey, 'r1');
+    assert.deepEqual(incoming.actorRoles, [{ role: 'participant', actorRole: 'other', actorKey: 'guest' }]);
+    assert.ok(!Object.hasOwn(old, 'actorRoles'));
+    for (const row of [old, incoming, container]) {
+      for (const field of ['entities', 'confidence', 'importance']) assert.ok(!Object.hasOwn(row, field));
+    }
     assert.equal(incoming.eventDate, '2026-10-21'); assert.equal(incoming.worldId, 'shared-history');
+    assert.equal(incoming.eventStart, '2026-10-21T16:00:00.000+08:00');
     assert.equal(container.content, 'Lin 的博物馆参观经历。'); assert.equal(container.memberCount, 3);
     assert.deepEqual(container.memberIds, [old.id]);
     assert.equal(input.currentMemories, undefined);
     const output = { structure: { proposals: [{ operation: 'attach', targetMemoryId: container.id,
       title: '', content: 'Lin 参观过博物馆，后来因场馆闭馆取消了一次参观。', memberIds: [incoming.id], confidence: 0.9,
       rationale: 'The new visit belongs to the same ongoing topic.' }] }, relations: { proposals: [{ relation: 'causes',
-      fromMemoryId: old.id, toMemoryId: incoming.id, evidenceSourceIds: [historicalSources[0].id], confidence: 0.95,
+      fromMemoryId: old.id, toMemoryId: incoming.id, scope: '', evidenceSourceIds: [historicalSources[0].id], confidence: 0.95,
       rationale: 'The original statement explicitly links the closure to cancellation.' }] } };
     output.structure.proposals.push({ ...output.structure.proposals[0], memberIds: ['not-in-the-supplied-memories'] });
     output.relations.proposals.push({ ...output.relations.proposals[0], fromMemoryId: 'not-in-the-supplied-memories' });
-    output.relations.proposals = output.relations.proposals.map(({ relation, fromMemoryId, toMemoryId, ...fields }) => ({
-      ...fields, relation, scope: '', anchorMemoryId: toMemoryId, relatedMemoryId: fromMemoryId, direction: 'related_to_anchor',
-    }));
-    output.relations.proposals.push(null, { ...output.relations.proposals[0], direction: 'invalid-direction' });
+    output.relations.proposals.push(null, { ...output.relations.proposals[0], fromMemoryId: incoming.id });
     const { proposals } = output.structure;
     output.structure = { creations: [{ kind: 'episode', title: 'Cancelled museum visit',
       content: 'The venue closure caused Lin to cancel the museum visit.', firstMemberId: incoming.id, secondMemberId: old.id, additionalMemberIds: [],
       subjectRole: 'user', subjectKey: 'r1', actorRoles: [], confidence: 0.9, rationale: 'The closure and cancellation describe the same visit.' }],
-      attachments: proposals.map(({ operation, targetMemoryId, memberIds, ...item }) => ({ ...item,
-        selection: { targetMemoryId, firstMemberId: memberIds[0] }, additionalMemberIds: memberIds.slice(1) })) };
-    const schema = wire.tools[0].function.parameters.properties;
+      attachments: proposals.map(({ operation, rationale, ...item }) => item) };
+    const schema = JSON.parse(wire.messages[0].content.split('\n').at(-1)).properties;
     const creations = schema.structure.properties.creations.items.properties;
     assert.deepEqual(creations.firstMemberId?.enum, [incoming.id], 'Creation must offer only the selected incoming members.');
     assert.deepEqual(creations.secondMemberId.enum, [old.id]);
     assert.ok(schema.structure.properties.creations.items.required.includes('firstMemberId'));
     assert.ok(schema.structure.properties.creations.items.required.includes('secondMemberId'));
-    const attachments = schema.structure.properties.attachments.items.properties;
-    const targets = attachments.selection.anyOf;
+    const targets = schema.structure.properties.attachments.items.anyOf;
     assert.equal(targets.length, 1); assert.deepEqual(targets[0].properties.targetMemoryId.enum, [container.id]);
-    assert.deepEqual(targets[0].properties.firstMemberId.enum, [incoming.id], 'Existing members must not be offered as additions.');
-    assert.deepEqual(attachments.additionalMemberIds.items.enum, [incoming.id]);
+    assert.deepEqual(targets[0].properties.memberIds.items.enum, [incoming.id], 'Existing members must not be offered as additions.');
+    assert.equal(targets[0].properties.decisions, undefined);
+    assert.ok(!JSON.stringify(JSON.parse(wire.messages[0].content.split('\n').at(-1))).includes('"skip"'));
     const causal = schema.relations.properties.proposals.items.properties;
-    assert.deepEqual(causal.anchorMemoryId.enum, [incoming.id]);
-    assert.deepEqual(causal.relatedMemoryId.enum, [old.id]);
-    assert.deepEqual(causal.direction.enum, ['anchor_to_related', 'related_to_anchor'], 'History does not determine causal direction.');
-    return Response.json({ model: wire.model, choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
-      tool_calls: [{ type: 'function', function: { name: wire.tools[0].function.name, arguments: JSON.stringify(output) } }] } }],
+    assert.deepEqual(new Set(Object.keys(causal)), new Set(['relation', 'fromMemoryId', 'toMemoryId', 'evidenceSourceIds', 'confidence', 'rationale', 'scope']));
+    assert.deepEqual(causal.fromMemoryId.enum, [incoming.id, old.id]);
+    assert.deepEqual(causal.toMemoryId.enum, [incoming.id, old.id]);
+    assert.deepEqual(input.selectionScope.relations,
+      { currentMemoryIds: [incoming.id], historicalMemoryIds: [old.id], includeCurrentPairs: false });
+    return Response.json({ model: wire.model, choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }],
       usage: { prompt_tokens: 123, completion_tokens: 33 } });
   } });
   const result = await runMemoryConsolidation({ repository, agentId, runId: plan.id, structureGenerator: generator, relationGenerator: generator });
@@ -296,6 +306,7 @@ test('native consolidation shares full evidence and restores references without 
   const relation = repository.listRelationProposals(agentId)[0];
   assert.equal(relation.from_memory_id, 'old'); assert.equal(relation.to_memory_id, 'new');
   assert.deepEqual(relation.evidence.map(item => item.id), [source.id]);
+  assert.equal(repository.getSource(source.id).occurred_at, source.occurred_at);
   assert.ok(JSON.stringify(wire).length <= 80000);
 });
 
@@ -321,7 +332,7 @@ test('causal consolidation uses verified passages and restores full evidence on 
     const ledgerPath = path.join(createTestDirectory(path.join(os.tmpdir(), 'causal-usage-')), 'usage.jsonl');
     const schemas = [];
     const native = createOpenAiCompatibleStructuredGenerator({ connection: { baseUrl: 'https://fixture.test/v1',
-      apiKey: 'fixture-only', model: 'fixture-model', structuredOutputMode: 'strict-tool' }, fetchImpl: async (_url, init) => {
+      apiKey: 'fixture-only', model: 'fixture-model' }, fetchImpl: async (_url, init) => {
       const wire = JSON.parse(init.body), input = JSON.parse(wire.messages[1].content);
       const combined = schemas.at(-1) === 'memory-consolidation-combined-v2';
       const sources = [...(input.historicalMaterial?.sourceRecords || []), ...input.sourceRecords];
@@ -335,13 +346,11 @@ test('causal consolidation uses verified passages and restores full evidence on 
       assert.notEqual(older.id, 'old'); assert.notEqual(newer.id, 'new');
       assert.equal(newer.eventDate, '2026-10-21');
       const proposal = { relation: 'reason_for', scope: '这次场馆参观',
-        anchorMemoryId: newer.id, relatedMemoryId: older.id, direction: 'related_to_anchor',
+        fromMemoryId: older.id, toMemoryId: newer.id,
         evidenceSourceIds: [original.id], confidence: 0.95, rationale: passage };
       const relations = combined ? { needsFullEvidence, proposals: needsFullEvidence ? [] : [proposal] } : { proposals: [proposal] };
       const output = combined ? { structure: { creations: [], attachments: [] }, relations } : relations;
-      return Response.json({ model: wire.model, choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{
-        type: 'function', function: { name: wire.tools[0].function.name, arguments: JSON.stringify(output) },
-      }] } }], usage: { prompt_tokens: 100, completion_tokens: 20 } });
+      return Response.json({ model: wire.model, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(output) } }], usage: { prompt_tokens: 100, completion_tokens: 20 } });
     } });
     const generator = Object.assign(async request => {
       schemas.push(request.schemaName);
@@ -382,10 +391,16 @@ test('verified causal passages fit independently of unused full evidence, includ
   }
   repository.upsertEdge({ agentId, fromMemoryId: 'new', toMemoryId: 'old', relation: 'associated_with', weight: 1, confidence: 1 });
   let needsFullEvidence = false;
+  let allowLargeFullEvidence = false;
   const calls = [];
   const generator = Object.assign(async request => {
     calls.push(request);
     const input = JSON.parse(request.input);
+    if (input.sourceRecords[0].content === content) {
+      assert.ok(allowLargeFullEvidence);
+      assert.ok(request.budgetDiagnostics?.estimatedRequestTokens > 24_000);
+      return { output: { needsFullEvidence: false, proposals: [] } };
+    }
     assert.equal(input.sourceRecords[0].content, passage);
     return { output: request.schemaName === 'memory-consolidation-combined-v2'
       ? { structure: { proposals: [] }, relations: { needsFullEvidence, proposals: [] } }
@@ -400,6 +415,7 @@ test('verified causal passages fit independently of unused full evidence, includ
   assert.equal(result.status, 'no-proposals', result.error);
   assert.equal(calls.length, 2, 'Unused full evidence must not partition or block a request.');
   needsFullEvidence = true;
+  generator.contextTokenLimit = 24_000;
   const fallback = planMemoryConsolidation({ repository, agentId, triggerMemoryIds: ['new'], policyVersion: 'fallback-review' });
   const blocked = await runMemoryConsolidation({ repository, agentId, runId: fallback.id,
     structureGenerator: generator, relationGenerator: generator });
@@ -407,6 +423,14 @@ test('verified causal passages fit independently of unused full evidence, includ
   assert.equal(blocked.run.review_state, 'pending');
   assert.equal(calls.length, 3, 'An indivisible full request must enter review before contacting the provider.');
   assert.equal(repository.getSource(source.id).content, content);
+
+  delete generator.contextTokenLimit;
+  allowLargeFullEvidence = true;
+  const allowed = planMemoryConsolidation({ repository, agentId, triggerMemoryIds: ['new'], policyVersion: 'fallback-default-budget' });
+  const sent = await runMemoryConsolidation({ repository, agentId, runId: allowed.id,
+    structureGenerator: generator, relationGenerator: generator });
+  assert.equal(sent.status, 'no-proposals', sent.error);
+  assert.equal(calls.length, 5, 'Only the requested full pair goes over the soft target.');
 });
 
 test('requested full evidence partitions and resumes without repeating excerpts or completed structure work', async t => {
@@ -563,9 +587,8 @@ test('organization replans changed input after a partial run while retaining its
     assert.match(request.input, /Corrected historical event/);
     return { output: { proposals: [] } };
   };
-  deferSmallConsolidationRuns({ repository, agentId, minimumMemories: 20 });
-  const finished = await processPlannedConsolidationRuns({ repository, agentId, generator, minimumTriggerMemories: 20, maximumRuns: 10 });
-  assert.equal(finished.selected, 1, 'A replacement for already started work must not return to the initial accumulation threshold.');
+  const finished = await processPlannedConsolidationRuns({ repository, agentId, generator, maximumRuns: 10 });
+  assert.equal(finished.selected, 1, 'A replacement for already started work continues from its recorded plan.');
   assert.equal(finished.results[0].runId, resumed.replacementRun.id);
   assert.equal(finished.results[0].status, 'no-proposals');
   assert.equal(calls, 3);
@@ -617,18 +640,17 @@ test('retrospective attachments join old evidence to a topic already containing 
       : 'Lin regularly swims and hikes, and joins outdoor activities through a hiking club.';
     let calls = 0;
     const native = createOpenAiCompatibleStructuredGenerator({ connection: { baseUrl: 'https://fixture.test/v1', apiKey: 'fixture',
-      model: 'fixture', structuredOutputMode: 'strict-tool' }, fetchImpl: async (_url, init) => {
+      model: 'fixture' }, fetchImpl: async (_url, init) => {
       calls++; const wire = JSON.parse(init.body), material = JSON.parse(wire.messages[1].content);
       const older = material.historicalMaterial.memories.find(item => item.eventDate === '2026-10-20'), target = material.candidateContainers[0];
       assert.ok(target.memberIds.includes(material.memories[0].id));
-      const selection = wire.tools[0].function.parameters.properties.structure.properties.attachments.items.properties.selection;
-      assert.deepEqual(selection.anyOf[0].properties.firstMemberId.enum, [older.id]);
-      return Response.json({ model: 'fixture', choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ type: 'function',
-        function: { name: wire.tools[0].function.name, arguments: JSON.stringify({
-          structure: { creations: [], attachments: [{ selection: { targetMemoryId: target.id, firstMemberId: older.id }, title: '', content: summary,
-            additionalMemberIds: [], confidence: 0.9, rationale: 'The earlier activities develop the same topic.' }] },
+      const [attachment] = JSON.parse(wire.messages[0].content.split('\n').at(-1)).properties.structure.properties.attachments.items.anyOf;
+      assert.deepEqual(attachment.properties.memberIds.items.enum, [older.id]);
+      return Response.json({ model: 'fixture', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+          structure: { creations: [], attachments: [{ targetMemoryId: target.id, title: '', content: summary,
+            memberIds: [older.id], confidence: 0.9 }] },
           relations: { proposals: [] },
-        }) } }] } }], usage: { prompt_tokens: 123, completion_tokens: 45 } });
+        }) } }], usage: { prompt_tokens: 123, completion_tokens: 45 } });
     } });
     const generator = Object.assign(async request => {
       assertMemoryTaskRequest(request); const result = await native(request);

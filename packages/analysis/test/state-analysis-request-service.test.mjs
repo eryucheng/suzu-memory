@@ -1,35 +1,23 @@
-import assert from "node:assert/strict";
-import test from "node:test";
-import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import test from 'node:test';
 import os from 'node:os';
 import path from 'node:path';
-import { withUsageRecorder } from '@suzu-memory/usage-ledger';
-import { createRelatedAnalyzerBatch } from '../src/related-analyzer-batch.mjs';
-import { GOAL_ANALYZERS } from '../src/goal-contracts.mjs';
-import { PREFERENCE_SPECIALIST_ANALYZERS } from '../src/preference-specialist-contracts.mjs';
-import { BEHAVIOR_STATE_ANALYZERS } from '../src/behavior-state-contracts.mjs';
-import { stateAnalysisBudgetError } from "../src/request-budget.mjs";
-
+import { createTestDirectory } from '../../../test/support/suite-resources.mjs';
 import {
-  MemoryRepository,
-  openMemoryDatabase,
-  resolveReportedStateProposal,
-  memoryRetrievalContextSourceHash,
-  normalizeStateAnalysisTargetSpec,
-  modelCalendarFields,
-  withEventSourceExecution,
-} from "@suzu-memory/core";
-import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
+  MemoryRepository, openMemoryDatabase, readReportedStateDraft, resolveReportedStateProposal, resolvePreferenceStateProposal,
+  measureModelInputTokens, MEMORY_STATE_FAMILIES, MODEL_TOKEN_BUDGETS,
+} from '@suzu-memory/core';
 import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
-import { fallbackStateAnalysisToProvisionalReview } from '@suzu-memory/extraction';
-import { runEmbeddingMaintenance } from '@suzu-memory/maintenance';
+import { withUsageRecorder } from '@suzu-memory/usage-ledger';
+import { runSemanticMemoryMaintenance } from '@suzu-memory/maintenance';
+import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
+import { retrieveMemories } from '@suzu-memory/retriever';
+import { STATE_JUDGMENT_SCHEMAS, processStateAnalysisRequest, processPendingStateAnalysisRequests } from '../src/index.mjs';
+import { createStateJudgmentBatch } from '../src/state-judgment-batch.mjs';
+import { applyPreferenceJudgment } from '../src/state-judgment-engine.mjs';
+import { stateJudgmentFixture, taskEvidence } from './state-judgment-fixture.mjs';
+import { rankEventContinuityCandidates } from '../src/event-continuity.mjs';
 import { prepareStateMemoryCandidates } from '../src/state-memory-candidates.mjs';
-import { MemoryService, assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
-
-import {
-  processPendingStateAnalysisRequests,
-  processStateAnalysisRequest,
-} from "../src/index.mjs";
 
 function setupRequest({
   evidenceMode = "explicit",
@@ -43,9 +31,15 @@ function setupRequest({
   stateFamily = "preference",
   targetSpec = {},
   eventFields = {},
+  sourceMetadata = {},
+  hasSpeakerRole = true,
   content = `我一直很喜欢${targetLabel}，这个可以记住。`,
+  personSpans = [],
   sharedEvidence = null,
+  additionalEvidence = [],
   batchId,
+  subjectRole = 'user',
+  subjectKey = 'user',
 } = {}) {
   const database = existingDatabase || openMemoryDatabase(":memory:");
   const repository = existingRepository || new MemoryRepository(database);
@@ -58,28 +52,29 @@ function setupRequest({
     recordedAt: "2026-07-11T02:00:00.000Z",
     speaker: "用户",
     content,
+    metadata: sourceMetadata,
   });
   const memory = sharedEvidence?.memory || repository.upsertMemory({
     id: `utterance-preference-${suffix}`,
     agentId: "agent-test",
     kind: "utterance",
     layer: "evidence",
-    content,
-    subjectRole: "user",
-    subjectKey: "user",
+    content: personSpans.length ? { text: content, personSpans } : content,
+    subjectRole,
+    subjectKey,
     reality: "real",
     evidenceMode: "imported",
     temporalState: "historical",
     eventStart: sourceAt,
     knownAt: sourceAt,
     recordedAt: "2026-07-11T02:00:00.000Z",
-    actorRoles: [{
+    actorRoles: hasSpeakerRole ? [{
       role: "speaker",
-      actorRole: "user",
-      actorKey: "user",
+      actorRole: subjectRole,
+      actorKey: subjectKey,
       isPrimary: true,
       confidence: 1,
-    }],
+    }] : [],
   });
   repository.linkSource(memory.id, source.id, "verbatim", {
     authority: "verbatim_record",
@@ -91,15 +86,15 @@ function setupRequest({
     batchId: batchId || `compaction-boundary-${suffix}`,
     candidateIndex: Number(suffix) || 0,
     stateFamily,
-    subjectRole: "user",
-    subjectKey: "user",
+    subjectRole,
+    subjectKey,
     canonicalKey: `user:preference:target-${suffix}`,
     targetLabel,
     targetSpec,
     representationLayer,
     evidenceMode,
-    memoryIds: [memory.id],
-    sourceIds: [source.id],
+    memoryIds: [memory.id, ...additionalEvidence.map(item => item.memory.id)],
+    sourceIds: [source.id, ...additionalEvidence.map(item => item.source.id)],
     metadata: { subjectName: "用户" },
     createdAt,
   });
@@ -127,7 +122,8 @@ function setupRequest({
       kind: kindByFamily[stateFamily],
       title: targetLabel,
       content: source.content,
-      subjectRole: "user",
+      subjectRole,
+      ...(subjectKey !== 'user' && { subjectKey }),
       subjectName: "用户",
       canonicalKey: request.canonical_key,
       reality: "real",
@@ -147,1913 +143,1569 @@ function setupRequest({
   return { database, repository, source, memory, request };
 }
 
-for (const [family, explicitInterval] of [['preference', false], ['goal', false], ['goal', true]]) test(`untrusted calendar times never enter ${family} analysis while retaining explicit intervals: ${explicitInterval}`, async t => {
-  const f = setupRequest({ stateFamily: family, targetLabel: family === 'goal' ? '整理书单' : '解谜游戏',
-    eventFields: explicitInterval ? { eventDate: '2026-12-25', eventStart: '2026-12-25T01:00:00Z', eventEnd: '2026-12-26T01:00:00Z' } : {},
-    content: explicitInterval ? '我计划2026年12月25日至26日整理小说书单。'
-      : family === 'goal' ? '我答应周六九点整理小说书单。' : '我一直很喜欢解谜游戏。' });
-  t.after(() => f.database.close());
-  f.database.prepare("UPDATE source_records SET occurred_at=?, known_at=?, metadata_json=? WHERE id=?")
-    .run('2000-01-02T12:00:00Z', '2000-01-02T12:00:00Z', JSON.stringify({ sourceTimeKnown: false }), f.source.id);
-  f.database.prepare("UPDATE memory_nodes SET event_start=?, known_at=?, metadata_json=? WHERE id=?")
-    .run('2000-01-02T12:00:00Z', '2000-01-02T12:00:00Z', JSON.stringify({ sourceTimeKnown: false }), f.memory.id);
-  const calls = [];
-  const base = family === 'goal' ? combinedGoalGenerator(f, []) : directPreferenceGenerator(f);
-  const generator = Object.assign(async request => {
-    calls.push(request);
-    assert.doesNotMatch(request.input, /2000-01-02/);
-    return base(request);
-  }, { supportsCombinedStateAnalysis: family === 'goal' });
-  const result = await processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test', requestId: f.request.id, generator });
-  assert.equal(result.status, 'proposal-pending', JSON.stringify(result));
-  assert.ok(calls.length > 0);
-  const accepted = resolveReportedStateProposal(f.repository, { agentId: 'agent-test', proposalId: result.proposal.id, action: 'accept' });
-  const detail = f.repository.getMemoryDetail('agent-test', accepted.memory.id);
-  const calendar = modelCalendarFields(accepted.memory, ['knownAt', 'eventDate', 'eventStart', 'eventEnd'], detail.sources);
-  assert.equal(calendar.knownAt, null);
-  if (explicitInterval) {
-    assert.equal(calendar.eventDate, '2026-12-25');
-    assert.equal(calendar.eventStart, '2026-12-25T01:00:00Z');
-    assert.equal(calendar.eventEnd, '2026-12-26T01:00:00Z');
-  } else assert.equal(accepted.memory.metadata.sourceTimeKnown, false);
+
+
+const agentId = 'agent-test';
+
+test('event continuity ranks compatible legacy vectors without matching the template digest', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const model = 'legacy-event-vector';
+  for (const [id, content, vector] of [
+    ['prior-appointment', '上个月签了租约。', [1, 0]],
+    ['wrong-dimension', '烤蛋糕的烤箱送到了。', [1, 0, 0]],
+    ['current-event', '今早已经拿到钥匙。', [1, 0]],
+    ['later-stored-event', '房东约我周五搬家。', [1, 0]],
+  ]) {
+    const node = repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content, worldFrame: 'physical' });
+    const source = repository.upsertSource({ agentId, sourceKind: 'transcript-message', externalId: id, content });
+    repository.linkSource(node.id, source.id);
+    repository.upsertEmbedding({ memoryId: node.id, model, vector, contentHash: 'legacy-template-hash' });
+  }
+  const rank = (earlierMemoryIds = []) => rankEventContinuityCandidates({ repository, agentId,
+    memoryIds: ['current-event'], earlierMemoryIds, embeddingModel: model, embeddingDimensions: 2 });
+  const { origins: [origin] } = rank();
+  assert.equal(origin.leadingCandidateId, 'prior-appointment');
+  assert.deepEqual(origin.strongCandidateIds, ['prior-appointment']);
+  assert.ok(!origin.candidateIds.includes('later-stored-event'));
+  assert.ok(rank(['later-stored-event']).origins[0].strongCandidateIds.includes('later-stored-event'));
+  assert.deepEqual(rank().origins, [origin]);
+  repository.upsertEmbedding({ memoryId: 'prior-appointment', model, vector: [0, 1], contentHash: 'legacy-template-hash' });
+  assert.deepEqual(rank().origins[0].strongCandidateIds, []);
 });
 
-for (const scenario of ['active', 'pending', 'ambiguous', 'invalid']) test(`early state embedding and candidate matching: ${scenario}`, async t => {
-  const first = setupRequest({ stateFamily: 'goal', targetLabel: '周六整理书单', content: '我答应周六九点整理小说书单。' });
-  t.after(() => first.database.close());
-  const embeddingCalls = [];
-  const embeddingProvider = Object.assign(async text => {
-    embeddingCalls.push(text);
-    return { model: 'test-embedding', vector: [1, 0, 0] };
-  }, { model: 'test-embedding', dimensions: 3 });
-  const firstCalls = [];
-  const firstResult = await processStateAnalysisRequest({ repository: first.repository, agentId: 'agent-test',
-    requestId: first.request.id, generator: combinedGoalGenerator(first, firstCalls), embeddingProvider });
-  assert.equal(firstResult.status, 'proposal-pending', JSON.stringify(firstResult));
-  assert.equal(firstCalls.length, 1);
-  assert.equal(embeddingCalls.length, 1);
-  assert.equal(firstResult.proposal.review_state, 'pending');
-  let old = first.repository.getMemory(firstResult.proposal.resultMemoryId);
-  assert.equal(old.content, first.source.content);
-  if (scenario !== 'pending') old = resolveReportedStateProposal(first.repository, {
-    agentId: 'agent-test', proposalId: firstResult.proposal.id, action: 'accept',
-  }).memory;
-  const indexed = await syncMemoryEmbeddings({ repository: first.repository, agentId: 'agent-test',
-    embeddingProvider, memoryIds: [old.id] });
-  assert.equal(indexed.copied, 1);
-  assert.equal(embeddingCalls.length, 1, 'materialization must reuse the pre-analysis vector');
+test('state comparison finds older candidates and excludes unrelated or unreviewed drafts', async t => {
+  const { database, repository, request } = setupRequest({ stateFamily: 'identity', targetLabel: '常住地',
+    content: '目前在海边生活。', targetSpec: { identityField: 'residence', fieldCardinality: 'single' } });
+  t.after(() => database.close());
+  const common = { agentId, kind: 'fact', stateFamily: 'identity', representationLayer: 'reported',
+    subjectRole: 'user', subjectKey: 'user', metadata: { stateTarget: request.targetSpec } };
+  repository.transaction(() => {
+    for (let index = 0; index < 201; index++) {
+      const id = `newer-${index}`;
+      repository.upsertMemory({ ...common, id, canonicalKey: id, layer: 'semantic',
+        content: '城市里的北门公寓。', recordedAt: '2026-06-20T00:00:00Z' });
+    }
+    for (const [id, subjectKey, review] of [['earlier-pending', 'user', true], ['unreviewed', 'user', false], ['unrelated', 'other-user', true]]) {
+      repository.upsertMemory({ ...common, id, subjectKey, canonicalKey: id, layer: 'provisional',
+        status: 'archived', content: '目前在海边生活。', recordedAt: '2026-01-01T00:00:00Z' });
+      if (review) repository.recordIngestionDecision({ agentId, batchId: id, candidateIndex: 0,
+        decision: 'review', resultStatus: 'review_pending', provisionalMemoryId: id });
+    }
+  });
+  const embeddingProvider = Object.assign(async () => assert.fail('The eligible history has no embeddings to compare.'),
+    { model: 'fixture', dimensions: 2 });
+  const result = await prepareStateMemoryCandidates({ repository, request, embeddingProvider });
+  const ids = result.candidates.map(candidate => candidate.anchor.id);
+  assert.equal(ids[0], 'earlier-pending');
+  assert.ok(!ids.includes('unreviewed') && !ids.includes('unrelated'));
+});
 
-  const second = setupRequest({ database: first.database, repository: first.repository, suffix: '2', stateFamily: 'goal',
-    targetLabel: '取消书单安排', content: '我取消周六九点整理小说书单的安排，不是完成了。' });
-  const calls = [];
-  const native = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture', structuredOutputMode: 'strict-tool' },
-    fetchImpl: async (_url, { body }) => {
-      const { messages, tools } = JSON.parse(body);
-      const input = messages[1].content;
-      const snapshot = JSON.parse(input.slice(input.indexOf('{')));
-      const source = snapshot.sourceRecords.find(row => row.content === second.source.content);
-      assert.ok(source && source.id !== second.source.id, 'The provider must receive a local source reference.');
-      const evidence = snapshot.memories.find(memory => memory.contentSourceId === source.id);
-      assert.ok(evidence && evidence.id !== second.memory.id, 'The provider must receive a local memory reference.');
-      assert.equal(Object.hasOwn(evidence, 'content'), false, 'Verbatim content is shared through its own source.');
-      assert.ok(evidence.sourceIds.includes(source.id));
-      const common = { memoryId: evidence.id, sourceIds: [source.id], confidence: 0.98, rationale: '原话明确取消同一约定。' };
-      let output;
-      if (snapshot.currentState) {
-        assert.equal(Object.hasOwn(snapshot, 'stateCandidates'), false, 'Comparison reads the selected state without the matching pool.');
-        assert.equal(snapshot.currentState.content, old.content);
-        assert.notEqual(snapshot.currentState.id, old.id);
-        output = { analyses: [{ ...common, relation: 'cancels' }] };
-      } else {
-        const candidate = snapshot.stateCandidates.find(item => item.content === old.content);
-        assert.ok(candidate && candidate.id !== old.id);
-        const branches = tools[0].function.parameters.properties.stateMatch.anyOf;
-        assert.ok(Array.isArray(branches), 'Matching must declare candidate-bound resolution branches.');
-        const matched = branches.find(branch => branch.properties.resolution.enum.includes('matched'));
-        const unmatched = branches.find(branch => branch.properties.resolution.enum.includes('new'));
-        assert.deepEqual(new Set(matched.properties.candidateId.enum), new Set(snapshot.stateCandidates.map(item => item.id)));
-        assert.ok(!matched.properties.candidateId.enum.includes('not-a-candidate'));
-        assert.deepEqual(unmatched.properties.resolution.enum, ['new', 'ambiguous']);
-        assert.deepEqual(unmatched.properties.candidateId.enum, ['']);
-        output = { stateMatch: { resolution: scenario === 'ambiguous' ? 'ambiguous' : 'matched',
-          candidateId: scenario === 'ambiguous' ? '' : scenario === 'invalid' ? 'not-a-candidate' : candidate.id,
-          rationale: '比较具体约定。' }, analysis: { results: {
-          targetIntent: { analyses: [{ ...common, targetMatch: 'exact', goalText: '整理小说书单', intentionLevel: 'plan', specificity: 'actionable', peerRelations: [] }] },
-          holderResponsibility: { analyses: [{ ...common, holderMatch: 'yes', attribution: 'explicit_self_statement', responsibility: 'subject', agency: 'self_chosen', acceptsResponsibility: 'yes' }] },
-          lifecycle: { analyses: [{ ...common, lifecycle: 'cancelled', completionBasis: 'direct_cancellation', timeReference: '' }] },
-        } } };
+test('state comparison finds old goals through English word forms without embeddings', async t => {
+  for (const [content, earlier] of [['I am running again.', 'Run.'], ['I still hope to travel.', 'Hoping to go abroad.']]) {
+    const root = setupRequest({ stateFamily: 'goal', targetLabel: 'Earlier plan', content });
+    t.after(() => root.database.close());
+    seedComparisonStates(root, 8);
+    root.repository.upsertMemory({ id: 'old-goal', agentId, kind: 'plan', layer: 'semantic', content: earlier,
+      canonicalKey: 'old-goal', subjectRole: 'user', subjectKey: 'user', stateFamily: 'goal', representationLayer: 'reported',
+      recordedAt: '2025-01-01T00:00:00.000Z' });
+    const result = await prepareStateMemoryCandidates({ repository: root.repository, request: root.request });
+    assert.ok(result.candidates.some(candidate => candidate.anchor.id === 'old-goal'), content);
+  }
+});
+
+test('state candidate ranking keeps legacy vectors and refreshes a rewritten draft', async t => {
+  const fixture = setupRequest({ stateFamily: 'identity', targetLabel: '常住地', content: '目前在海边生活。',
+    targetSpec: { identityField: 'residence', fieldCardinality: 'single' } });
+  const { repository, database } = fixture;
+  t.after(() => database.close());
+  const model = 'legacy-state-vector';
+  const draft = repository.materializeStateAnalysisMemory(agentId, fixture.request.id);
+  repository.upsertEmbedding({ memoryId: draft.id, model, vector: [1, 0], contentHash: 'legacy-template-hash' });
+  for (let index = 0; index < 10; index++) {
+    const id = `earlier-address-${index}`;
+    repository.upsertMemory({ id, agentId, kind: 'fact', layer: 'semantic', content: '北门公寓', canonicalKey: id,
+      subjectRole: 'user', subjectKey: 'user', stateFamily: 'identity', representationLayer: 'reported',
+      metadata: { stateTarget: fixture.request.targetSpec }, recordedAt: `2026-06-${10 + index}T00:00:00Z` });
+    if (index === 0) repository.upsertEmbedding({ memoryId: id, model, vector: [1, 0], contentHash: 'legacy-template-hash' });
+  }
+  const texts = [];
+  const embeddingProvider = Object.assign(async text => { texts.push(text); return { vector: [1, 0], model }; }, { model, dimensions: 2 });
+  const select = () => prepareStateMemoryCandidates({ repository, request: fixture.request, embeddingProvider });
+  const original = await select();
+  assert.equal(original.candidates[0].anchor.id, 'earlier-address-0');
+  assert.equal(texts.length, 0);
+  repository.editMemoryManually({ agentId, memoryId: draft.id, patch: { content: '现在搬到湖边居住。' } });
+  assert.deepEqual(repository.listEmbeddings(agentId, model, { memoryIds: [draft.id], includeArchived: true }), []);
+  const updated = await select();
+  assert.equal(updated.candidates[0].anchor.id, 'earlier-address-0');
+  assert.equal(texts.length, 1);
+  assert.match(texts[0], /搬到湖边居住/u);
+});
+
+const roleTargets = {
+  identity: { identityField: 'name', fieldCardinality: 'single' },
+  belief: { objectRole: 'world', objectKey: '', objectLabel: '自然' },
+  relationship: { counterpartRole: 'other', counterpartKey: 'actor-b', counterpartLabel: '小乙', direction: 'holder_to_counterpart', relationshipDimension: 'trust' },
+  affective_association: { triggerRole: 'world', triggerKey: '', triggerLabel: '公园' },
+};
+
+function analyze(fixture, generator, options = {}) {
+  return processStateAnalysisRequest({ agentId, repository: fixture.repository, requestId: fixture.request.id, generator, ...options });
+}
+
+function add(fixture, options) {
+  return setupRequest({ database: fixture.database, repository: fixture.repository, ...options });
+}
+
+function seedComparisonStates({ repository, request }, count, embeddingModel) {
+  const family = request.state_family;
+  for (let index = 0; index < count; index++) {
+    const id = `${family}-${request.subject_key}-history-${index}`;
+    repository.upsertMemory({ id, agentId, kind: family === 'goal' ? 'plan' : 'fact',
+      layer: 'semantic', title: id, content: 'Earlier state', canonicalKey: id,
+      subjectRole: request.subject_role, subjectKey: request.subject_key,
+      stateFamily: family, representationLayer: 'reported' });
+    if (index === 0 && embeddingModel) repository.upsertEmbedding({ memoryId: id, model: embeddingModel, vector: [1, 0] });
+  }
+}
+
+const wire = createOpenAiCompatibleStructuredGenerator({
+  connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture' },
+  fetchImpl: () => assert.fail('Schema replay never calls the network.'),
+});
+test('each state family can judge singleton and batched requests with the same schema', async () => {
+  assert.deepEqual(new Set(Object.keys(STATE_JUDGMENT_SCHEMAS)), new Set(MEMORY_STATE_FAMILIES));
+  for (const family of MEMORY_STATE_FAMILIES) {
+    const root = setupRequest({ stateFamily: family, targetSpec: roleTargets[family], targetLabel: '第一个状态' });
+    const seen = [];
+    const generator = async call => {
+      assertMemoryTaskRequest(call);
+      const input = JSON.parse(call.input);
+      seen.push({ schema: call.modelSchema ?? call.schema, length: input.tasks.length, candidates: input.candidates.length });
+      assert.equal(call.stateFamily, family);
+      return stateJudgmentFixture(call);
+    };
+    try {
+      const first = await analyze(root, generator);
+      assert.equal(first.proposal?.review_state, 'pending', first.reason);
+      assert.equal(root.repository.getMemory(first.proposal.resultMemoryId).status, 'active');
+      for (let n = 2; n <= 3; n++) add(root, { suffix: String(n), stateFamily: family, batchId: 'second',
+        targetSpec: roleTargets[family], targetLabel: '其他状态 '+n });
+      await processPendingStateAnalysisRequests({ agentId, repository: root.repository, generator });
+      assert.deepEqual(seen.map(x=>x.length), [1,2]);
+      assert.equal(seen[0].candidates,0);
+      assert.ok(seen[1].candidates > 0);
+      assert.deepEqual(seen[0].schema, seen[1].schema);
+    } finally { root.database.close(); }
+  }
+});
+
+test('default semantic maintenance consumes the entire initial extraction batch and explicit limits still apply', async t => {
+  const root = setupRequest({ stateFamily: 'condition', batchId: 'large' });
+  t.after(()=>root.database.close());
+  for (let n=2;n<=24;n++) add(root,{suffix:String(n),stateFamily:'condition',batchId:'large',targetLabel:'条件 '+n});
+  const physical = [];
+  const generator = async call => {
+    physical.push({ jobs: call.stateAnalysisTasks.length, tokens: measureModelInputTokens(call, wire) });
+    return stateJudgmentFixture(call,()=>({ observations: [] }));
+  };
+  const options = { repository:root.repository, agentId, generator, structureGenerator:null };
+  const first = await runSemanticMemoryMaintenance({ ...options, maximumStateRequests: 3 });
+  assert.equal(first.stateAnalysis.selected,3);
+  const rest = await runSemanticMemoryMaintenance(options);
+  assert.equal(rest.stateAnalysis.selected,21);
+  assert.equal(physical.reduce((n,row)=>n+row.jobs,0),24);
+  assert.ok(physical.some(row=>row.jobs>10));
+  const { maximumReservedOutputTokens, templateTokens, maximumRequestTokens } = MODEL_TOKEN_BUDGETS.request;
+  assert.ok(physical.every(row => row.tokens + templateTokens + maximumReservedOutputTokens <= maximumRequestTokens));
+});
+
+test('state jobs of other families never share a call', async t => {
+  const root=setupRequest({stateFamily:'condition',batchId:'mixed'});
+  t.after(()=>root.database.close());
+  add(root,{stateFamily:'goal',suffix:'2',batchId:'mixed'});
+  add(root,{stateFamily:'condition',suffix:'3',batchId:'mixed'});
+  const calls=[];
+  await processPendingStateAnalysisRequests({repository:root.repository,agentId,generator:async call=>{
+    calls.push([call.stateFamily,call.stateAnalysisTasks.length]);
+    return stateJudgmentFixture(call);
+  }});
+  assert.deepEqual(calls,[['condition',2],['goal',1]]);
+});
+
+test('subjects share the state-family request and evidence while predecessor writes stay in their own lane', async t => {
+  const root = setupRequest({ stateFamily: 'goal', batchId: 'shared-goal-batch', targetLabel: '交初稿',
+    content: '我接下了初稿。小周也接了一个任务。' });
+  t.after(() => root.database.close());
+  const { repository } = root;
+  repository.upsertMemoryRole({ agentId, memoryId: root.memory.id, role: 'participant', actorRole: 'other', actorKey: 'zhou' });
+  const other = add(root, { stateFamily: 'goal', batchId: root.request.batch_id, suffix: '2',
+    subjectRole: 'other', subjectKey: 'zhou', targetLabel: '小周的任务', sharedEvidence: root });
+  const later = add(root, { stateFamily: 'goal', batchId: root.request.batch_id, suffix: '3', targetLabel: '取消初稿',
+    content: '初稿不用交了，我取消了这项安排。', sourceAt: '2026-07-10T13:00:00Z' });
+  seedComparisonStates(root, 1);
+  seedComparisonStates(other, 1);
+  let calls = 0;
+  const result = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+    calls++;
+    const input = JSON.parse(call.input);
+    const byRequest = new Map(call.stateAnalysisTasks.map(({ taskId, stateAnalysisRequestId }) =>
+      [stateAnalysisRequestId, input.tasks.find(task => task.taskId === taskId)]));
+    const first = byRequest.get(root.request.id), separate = byRequest.get(other.request.id), last = byRequest.get(later.request.id);
+    assert.equal(input.sourceRecords.length, 2);
+    assert.deepEqual(first.sourceIds, separate.sourceIds);
+    assert.deepEqual(first.candidateIds, last.candidateIds);
+    assert.equal(first.candidateIds.length, 1);
+    assert.equal(separate.candidateIds.length, 1);
+    assert.notEqual(first.candidateIds[0], separate.candidateIds[0]);
+    for (const task of [first, separate, last]) {
+      const candidate = input.candidates.find(candidate => candidate.id === task.candidateIds[0]);
+      assert.equal(candidate.anchor.subjectKey, task.target.subjectKey);
+      assert.ok(!Object.hasOwn(candidate, 'current'), 'Identical current versions are represented by the anchor.');
+    }
+    assert.deepEqual(first.earlierTaskIds, []);
+    assert.deepEqual(separate.earlierTaskIds, []);
+    assert.deepEqual(last.earlierTaskIds, [first.taskId]);
+    return stateJudgmentFixture(call, task => {
+      if (task.taskId === separate.taskId) return { row: { verdict: 'evidence', basis: 'report' } };
+      if (task.taskId === first.taskId) return { row: { intent: 'commitment' } };
+      return { matchRef: first.taskId, row: { stance: 'deny', phase: 'cancelled', change: 'cancel', intent: 'commitment' },
+        links: [{ from: task.memoryIds[0], to: first.taskId, relation: 'replaces', overlap: 'exact' }] };
+    });
+  } });
+  assert.equal(calls, 1);
+  const byRequest = new Map(result.results.map(item => [item.request.id, item]));
+  const created = byRequest.get(root.request.id).proposal;
+  assert.equal(created.action, 'create');
+  assert.equal(byRequest.get(later.request.id).proposal.action, 'cancel');
+  assert.equal(repository.getMemory(created.resultMemoryId).state_phase, 'cancelled');
+  assert.equal(byRequest.get(other.request.id).proposal, null);
+  assert.equal(repository.getMemory('goal-zhou-history-0').status, 'active');
+});
+
+test('independent state families overlap while languages in one state lane commit in evidence order', { timeout: 5000 }, async t => {
+  const root = setupRequest({ stateFamily: 'condition', batchId: 'lanes', sourceAt: '2026-07-10T10:00:00Z' });
+  t.after(() => root.database.close());
+  const later = add(root, { stateFamily: 'condition', suffix: '2', batchId: 'lanes', sourceAt: '2026-07-10T11:00:00Z',
+    content: 'I have consistently needed a walking aid due to a long-term knee problem.' });
+  const independent = add(root, { stateFamily: 'goal', suffix: '3', batchId: 'lanes', sourceAt: '2026-07-10T10:30:00Z' });
+  const started = [], firstGoal = Promise.withResolvers();
+  const result = await processPendingStateAnalysisRequests({ repository: root.repository, agentId,
+    firstStageBatchOptions: { concurrency: 2 }, generator: async call => {
+      assert.equal(call.stateAnalysisTasks.length, 1);
+      const id = call.stateAnalysisTasks[0].stateAnalysisRequestId;
+      started.push(id);
+      if (id === root.request.id) await firstGoal.promise;
+      if (id === independent.request.id && started.filter(item => item === id).length === 1) {
+        firstGoal.resolve();
+        throw new Error('One physical call failed.');
       }
-      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ type: 'function',
-        function: { name: tools[0].function.name, arguments: JSON.stringify(output) } }] } }] });
+      if (id === later.request.id) assert.equal(root.repository.getStateAnalysisRequest(agentId, root.request.id).status, 'completed');
+      return stateJudgmentFixture(call);
     },
   });
-  const generator = Object.assign(async request => {
-    assert.equal(embeddingCalls.length, 2, 'new semantic content must be embedded before the specialist');
-    calls.push(request);
-    const canonical = JSON.parse(request.input.slice(request.input.indexOf('{')));
-    assert.equal(canonical.memories[0].content, second.memory.content);
-    assert.ok(canonical.stateCandidates.length, 'Canonical evidence retains the matching material for validation.');
-    assertMemoryTaskRequest(request);
-    const generation = await native(request);
-    validateMemoryTaskOutput(request, generation.output);
-    return generation;
-  }, { supportsCombinedStateAnalysis: true });
-  const result = await processStateAnalysisRequest({ repository: second.repository, agentId: 'agent-test',
-    requestId: second.request.id, generator, embeddingProvider });
-  assert.equal(calls.length, ['ambiguous', 'invalid'].includes(scenario) ? 1 : 2, JSON.stringify(result));
-  if (scenario === 'invalid') {
-    assert.equal(result.status, 'retry-pending');
-    assert.equal(first.repository.getMemory(old.id).state_phase, 'active');
+  assert.deepEqual(started, [root.request.id, independent.request.id, later.request.id, independent.request.id]);
+  assert.deepEqual(result.results.map(row => row.automaticRetries).sort(), [0, 0, 1]);
+  assert.ok(result.results.every(row => row.request.status === 'completed'));
+});
+
+test('a state lane failure before grouping settles every job in the lane', { timeout: 2000 }, async () => {
+  const batch = createStateJudgmentBatch({ agentId: 'agent', requestIds: ['first', 'second', 'other'],
+    generator: async () => assert.fail('No job requires generation.') });
+  const snapshot = { world: { reality: 'real', worldFrame: 'physical' }, memories: [], sourceRecords: [] };
+  const submit = (id, family, checkpoint) => batch.submit({
+    request: { id, batch_id: 'archive', state_family: family, subject_role: 'user', subject_key: 'owner',
+      created_at: '2026-04-02T10:00:00Z' }, snapshot, checkpoint,
+    execution: { finishAnalysis() {} }, finished: Promise.resolve(),
+  });
+  const generation = { output: { unchanged: true } };
+  const [first, second, other] = await Promise.allSettled([
+    submit('first', 'goal', undefined), submit('second', 'goal', { generation }),
+    submit('other', 'identity', { generation }),
+  ]);
+  assert.equal(first.status, 'rejected');
+  assert.equal(second.status, 'rejected');
+  assert.equal(first.reason, second.reason);
+  assert.equal(other.status, 'fulfilled');
+  assert.equal(other.value.generation, generation);
+});
+
+test('state drafts share an embedding request and retry only the invalid vector', async t => {
+  const root = setupRequest({ stateFamily: 'condition', batchId: 'drafts' });
+  t.after(() => root.database.close());
+  const invalid = add(root, { stateFamily: 'condition', batchId: 'drafts', suffix: '2',
+    content: '我持续需要助听设备，记录这次听力变化。' });
+  const goal = add(root, { stateFamily: 'goal', batchId: 'drafts', suffix: '3' });
+  const provider = Object.assign(async () => assert.fail('Use the batch-capable provider.'), { model: 'draft-test', dimensions: 2 });
+  seedComparisonStates(root, 7, provider.model);
+  seedComparisonStates(goal, 7, provider.model);
+  const batches = [];
+  provider.embedMany = async texts => {
+    batches.push(texts);
+    return { model: provider.model, vectors: texts.map(text => texts.length > 1 && text.includes('助听设备') ? [0, 0] : [1, 0]) };
+  };
+  const result = await processPendingStateAnalysisRequests({ repository: root.repository, agentId, embeddingProvider: provider,
+    generator: async call => stateJudgmentFixture(call),
+  });
+  assert.deepEqual(batches.map(texts => texts.length), [3, 1]);
+  assert.ok(batches[1][0].includes('助听设备'));
+  assert.equal(result.results.find(row => row.request.id === invalid.request.id).automaticRetries, 1);
+  assert.ok(result.results.every(row => row.request.status === 'completed'));
+  const draftIds = root.database.prepare(`SELECT id FROM memory_nodes WHERE json_extract(metadata_json,'$.stateAnalysisDraft') = 1`).all();
+  assert.equal(draftIds.length, 3);
+  assert.equal(root.repository.listEmbeddings(agentId, provider.model, {
+    includeArchived: true, memoryIds: draftIds.map(row => row.id),
+  }).length, 3);
+  for (const { id } of draftIds) assert.equal(root.database.prepare('SELECT 1 FROM memory_fts_rows WHERE memory_id = ?').get(id), undefined);
+});
+
+for (const batch of [false, true]) test(`six state candidates skip draft embeddings and all remain available (batch=${batch})`, async t => {
+  const root = setupRequest({ stateFamily: 'condition', batchId: 'six-candidates' });
+  t.after(() => root.database.close());
+  seedComparisonStates(root, 6);
+  const neverEmbed = async () => assert.fail('A complete candidate set needs no vector ranking.');
+  const embeddingProvider = Object.assign(neverEmbed, { model: 'fixture', dimensions: 2, embedMany: neverEmbed });
+  const generator = async call => {
+    const { tasks: [task], candidates } = JSON.parse(call.input);
+    const selected = candidates.filter(candidate => task.candidateIds.includes(candidate.id));
+    assert.deepEqual(selected.map(candidate => candidate.anchor.title).sort(),
+      Array.from({ length: 6 }, (_, index) => `condition-user-history-${index}`));
+    return stateJudgmentFixture(call);
+  };
+  const result = batch
+    ? (await processPendingStateAnalysisRequests({ repository: root.repository, agentId, embeddingProvider, generator })).results[0]
+    : await analyze(root, generator, { embeddingProvider });
+  assert.equal(result.request.status, 'completed', result.reason);
+  assert.ok(result.proposal, result.reason);
+});
+
+test('six saved preferences retain their comparison slots when stronger lexical observations are present', async t => {
+  for (const batch of [false, true]) {
+    const content = '周末参观陶瓷展先走北门。';
+    const root = setupRequest({ stateFamily: 'preference', targetLabel: '陶瓷展', content });
+    const { repository } = root;
+    t.after(() => root.database.close());
+    const subject = { subjectRole: 'user', subjectKey: 'user' };
+    const savedAt = '2026-07-01T10:00:00Z', observedAt = '2026-07-08T10:00:00Z';
+    const titles = [];
+    for (let index = 0; index < 6; index++) {
+      const title = `手工兴趣 ${index}`;
+      titles.push(title);
+      repository.upsertMemory({ agentId, ...subject, kind: 'preference', layer: 'semantic', title,
+        content: '我一直喜欢竹编和读诗。', canonicalKey: `saved-interest-${index}`,
+        stateFamily: 'preference', representationLayer: 'reported', knownAt: savedAt, recordedAt: savedAt });
+      const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: `choice-${index}`,
+        content, occurredAt: observedAt });
+      const memory = repository.upsertMemory({ agentId, ...subject, kind: 'event', layer: 'episodic', content,
+        knownAt: observedAt, recordedAt: observedAt });
+      repository.linkSource(memory.id, source.id, 'evidence', { authority: 'subject_firsthand', sourceTrust: 1 });
+      repository.recordStateEvidenceObservation({ agentId, ...subject, stateFamily: 'preference',
+        canonicalKey: `unpromoted-choice-${index}`, memoryId: memory.id, evidenceGroupId: source.id,
+        signal: 'active_choice', claimedDirection: 'support', effectiveDirection: 'support', qualification: 'qualified',
+        origin: 'deterministic', scope: { currentRepresentationLayer: 'inferred' }, payloadSchemaVersion: 'test-behavior-v1',
+        payload: { preferenceTarget: { label: content } }, sourceIds: [source.id] });
+    }
+    const neverEmbed = async () => assert.fail('Six stored preferences need no vector ranking.');
+    const embeddingProvider = Object.assign(neverEmbed, { model: 'fixture', dimensions: 2, embedMany: neverEmbed });
+    const requests = [];
+    const generator = async call => {
+      requests.push(JSON.parse(call.input));
+      return stateJudgmentFixture(call);
+    };
+    const result = batch
+      ? (await processPendingStateAnalysisRequests({ repository, agentId, embeddingProvider, generator })).results[0]
+      : await analyze(root, generator, { embeddingProvider });
+    assert.equal(result.request.status, 'completed', result.reason);
+    assert.equal(requests.length, 1);
+    const { tasks: [task], candidates } = requests[0];
+    const selected = task.candidateIds.map(id => candidates.find(candidate => candidate.id === id).anchor);
+    assert.deepEqual(selected.slice(0, 6).map(candidate => candidate.title).sort(), titles);
+    assert.ok(selected.slice(6).some(candidate => candidate.evidenceOnly));
+  }
+});
+
+test('one malformed task retries in isolation through the host validator and one usage receipt per physical call', async t => {
+  const root=setupRequest({stateFamily:'goal',batchId:'fault'});
+  t.after(()=>root.database.close());
+  add(root,{stateFamily:'goal',suffix:'2',batchId:'fault'});
+  const calls=[], charges=[];
+  const result=await withUsageRecorder(event=>charges.push(event),()=>
+    processPendingStateAnalysisRequests({agentId,repository:root.repository,usageLedgerPath:'test-usage.jsonl',generator:async call=>{
+      calls.push(call.stateAnalysisTasks.map(task=>task.stateAnalysisRequestId));
+      const good = stateJudgmentFixture(call);
+      if(calls.length===1)good.output.results[1].observations[0].identityField='name';
+      assertMemoryTaskRequest(call);
+      return {...good,output:validateMemoryTaskOutput(call,good.output),requestId:'call-'+calls.length,usage:{prompt_tokens:32}};
+    }}));
+  assert.deepEqual(calls.map(items=>items.length),[2,1]);
+  assert.equal(calls[0][1],calls[1][0]);
+  assert.equal(charges.length,2);
+  assert.deepEqual(result.results.map(item=>item.automaticRetries),[0,1]);
+  assert.ok(result.results.every(item=>item.proposal?.resultMemoryId));
+});
+
+test('malformed reply JSON is charged and retried within the existing task limit', async t => {
+  const root=setupRequest({stateFamily:'goal'});
+  t.after(()=>root.database.close());
+  let calls=0, call;
+  const native=createOpenAiCompatibleStructuredGenerator({
+    connection:{baseUrl:'https://provider.test',apiKey:'fixture',model:'fixture'},
+    fetchImpl:async ()=>{
+      calls++;
+      return new Response(JSON.stringify({id:'wire-'+calls,model:'fixture',
+        usage:{prompt_tokens:120,completion_tokens:12},choices:[{finish_reason:'stop',message:{
+          content: calls===1?'{wrong':JSON.stringify(stateJudgmentFixture(call).output),
+        }}]}),{status:200});
+    },
+  });
+  const charges=[];
+  const result=await withUsageRecorder(event=>charges.push(event),()=>processPendingStateAnalysisRequests({
+    agentId,repository:root.repository,usageLedgerPath:'test-usage.jsonl',generator:async input=>{call=input;return native(input);},
+  }));
+  assert.equal(calls,2);
+  assert.equal(charges.length,2);
+  assert.equal(result.automaticRetries,1);
+  assert.equal(result.results[0].proposal?.review_state,'pending');
+});
+
+test('state analysis splits a multi-task request at the default token target and keeps a large single task intact', async t => {
+  for (const lengths of [[9_000], [5_000, 5_000]]) {
+    const labels = ['值夜班', '仓库检修'];
+    const fields = index => ({ stateFamily: 'condition', batchId: 'analysis-token-target', targetLabel: labels[index],
+      content: '我这周一直在' + labels[index] + '。' + (index === 0 ? '甲' : '乙').repeat(lengths[index]) + '原话结尾。' });
+    const root = setupRequest(fields(0));
+    t.after(() => root.database.close());
+    if (lengths.length > 1) add(root, { ...fields(1), suffix: '2', sourceAt: '2026-07-11T14:00:00Z' });
+    const requests = [], combinedEstimates = [];
+    const { maximumReservedOutputTokens, templateTokens } = MODEL_TOKEN_BUDGETS.request;
+    const reserve = maximumReservedOutputTokens + templateTokens;
+    const generator = Object.assign(async request => {
+      requests.push(request);
+      return stateJudgmentFixture(request);
+    }, { measureInputTokens(request) {
+      const inputTokens = measureModelInputTokens(request);
+      if (JSON.parse(request.input).tasks.length > 1) combinedEstimates.push(inputTokens + reserve);
+      return inputTokens;
+    } });
+    const result = await processPendingStateAnalysisRequests({ repository: root.repository, agentId, generator });
+    assert.equal(requests.length, lengths.length);
+    assert.equal(result.results.filter(item => item.proposal?.review_state === 'pending').length, lengths.length);
+    for (const request of requests) {
+      assert.equal(JSON.parse(request.input).tasks.length, 1);
+      assert.equal(request.maxOutputTokens, undefined);
+      const total = measureModelInputTokens(request) + reserve;
+      if (total > 24_000) {
+        assert.deepEqual(request.budgetDiagnostics, { estimatedRequestTokens: total, targetRequestTokens: 24_000 });
+      } else {
+        assert.equal(request.budgetDiagnostics, undefined);
+      }
+    }
+    if (lengths.length === 1) assert.ok(requests[0].budgetDiagnostics?.estimatedRequestTokens > 24_000);
+    else {
+      assert.ok(combinedEstimates.some(total => total > 24_000));
+      assert.equal(requests[0].budgetDiagnostics, undefined);
+    }
+  }
+});
+
+test('chronological dependency sees the committed goal and preserves date at a local day boundary', async t => {
+  const root=setupRequest({stateFamily:'goal',targetLabel:'交初稿',content:'我接下初稿了，最晚到下周三交。',
+    sourceAt:'2026-07-05T16:20:00Z',batchId:'goal'});
+  t.after(()=>root.database.close());
+  add(root,{stateFamily:'goal',suffix:'2',targetLabel:'取消初稿',content:'初稿现在不用交了，我把这项安排取消了。',
+    sourceAt:'2026-07-06T18:30:00Z',batchId:'goal'});
+  let calls=0;
+  const result=await processPendingStateAnalysisRequests({agentId,repository:root.repository,generator:async call=>{
+    calls++;
+    return stateJudgmentFixture(call,(task,data,index)=>{
+      if(index===0){
+        assert.match(taskEvidence(task,data)[0].occurredAt,/2026-07-06T00:20:00.000\+08:00/u);
+        return {row:{intent:'commitment',deadline:[{sourceId:task.sourceIds[0],relation:'on-or-before',unit:'week',
+          offset:1,weekday:3,month:null,day:null,date:null,boundary:'none'}]}};
+      }
+      assert.deepEqual(task.earlierTaskIds,['t1']);
+      return {matchRef:'t1',row:{stance:'deny',phase:'cancelled',change:'cancel',intent:'commitment'},
+        links:[{from:task.memoryIds[0],to:'t1',relation:'replaces',overlap:'exact'}]};
+    });
+  }});
+  assert.equal(calls,1);
+  const [create,cancel]=result.results.map(item=>item.proposal);
+  const actual=root.repository.getMemory(create.resultMemoryId);
+  assert.equal(readReportedStateDraft(actual).goalClaim.deadlineDate,'2026-07-15');
+  assert.equal(actual.state_phase,'cancelled');
+  assert.equal(cancel.review_state,'pending');
+  resolveReportedStateProposal(root.repository,{agentId,proposalId:cancel.id,action:'dismiss'});
+  assert.equal(root.repository.getMemory(actual.id).state_phase,'active');
+});
+
+test('a truncated response retries the missing predecessor before its same-subject successor can write', async t => {
+  const root = setupRequest({ stateFamily: 'goal', batchId: 'truncated-order', targetLabel: '交初稿',
+    content: '我答应交初稿。' });
+  t.after(() => root.database.close());
+  const { repository } = root;
+  const later = add(root, { stateFamily: 'goal', batchId: root.request.batch_id, suffix: '2', targetLabel: '取消初稿',
+    content: '我明确取消了交初稿这项安排。', sourceAt: '2026-07-10T13:00:00Z' });
+  const calls = [];
+  const result = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+    const ids = call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId);
+    calls.push(ids);
+    if (calls.length === 1) return {
+      ...stateJudgmentFixture(call, (task, _input, index) => index === 0 ? null : { matchRef: task.earlierTaskIds[0] }),
+      metadata: { outputTruncated: true },
+    };
+    if (ids[0] === root.request.id) return stateJudgmentFixture(call, () => ({ row: { intent: 'commitment' } }));
+    const predecessor = repository.getStateAnalysisRequest(agentId, root.request.id);
+    assert.equal(predecessor.status, 'completed');
+    assert.ok(predecessor.metadata.stateJudgmentResult.stateId);
+    return stateJudgmentFixture(call, task => {
+      assert.deepEqual(task.earlierTaskIds, []);
+      const [candidate] = task.candidateIds;
+      assert.ok(candidate);
+      return { matchRef: candidate, row: { stance: 'deny', phase: 'cancelled', change: 'cancel', intent: 'commitment' },
+        links: [{ from: task.memoryIds[0], to: candidate, relation: 'replaces', overlap: 'exact' }] };
+    });
+  } });
+  assert.deepEqual(calls, [[root.request.id, later.request.id], [root.request.id], [later.request.id]]);
+  assert.deepEqual(result.results.map(item => item.proposal?.action), ['create', 'cancel']);
+  assert.equal(repository.getMemory(result.results[0].proposal.resultMemoryId).state_phase, 'cancelled');
+});
+
+async function judgeOne(fixture, decision = () => ({})) {
+  return processStateAnalysisRequest({ repository: fixture.repository, agentId, requestId: fixture.request.id,
+    generator: async call => stateJudgmentFixture(call, decision) });
+}
+
+for (const [scenario, modelTarget, count, rejected, expectedReason] of [
+  ['ambiguous', 'ambiguous', 0, {}, 'model-target-ambiguous'],
+  ['empty', 'new', 0, {}, 'model-returned-no-observations'],
+  ['citation', 'new', 1, { invalidCitation: 1 }, 'all-observations-dropped-invalid-citation'],
+  ['unbound', 'new', 1, { unboundMemory: 1 }, 'all-observations-dropped-unbound-memory'],
+  ['explained-ambiguity', 'ambiguous', 1, {}, 'model-target-ambiguous'],
+]) test(`preserves the state judgment audit for ${scenario}`, async t => {
+  const fixture = setupRequest({ stateFamily: 'condition', targetLabel: '值夜班', content: '我这几天在值夜班。' });
+  const { database, repository, source, request } = fixture;
+  t.after(() => database.close());
+  let calls = 0;
+  const rationale = '原话里的夜班可能是另一处排班。';
+  const result = await analyze(fixture, async call => {
+    calls++;
+    const response = stateJudgmentFixture(call, () => ({ matchRef: modelTarget === 'ambiguous' ? 'ambiguous' : '',
+      ...(count === 0 && { observations: [] }), row: { reason: rationale } }));
+    const rows = response.output.results[0].observations;
+    if (scenario === 'citation') rows[0].sourceIds = ['s99'];
+    if (scenario === 'unbound') rows[0].memoryId = 'm99';
+    return response;
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.status, 'provisional-review');
+  assert.equal(result.request.error_message, expectedReason);
+  assert.equal(result.proposal, null);
+  assert.equal(repository.getMemory(result.provisional.id).layer, 'provisional');
+  assert.deepEqual(repository.listMemorySources(result.provisional.id).map(row => row.id), [source.id]);
+  const [run] = repository.listStateAnalysisRuns(agentId, { analysisRequestId: request.id, analyzerRole: 'state-judgment' });
+  assert.deepEqual(run.sourceIds, [source.id]);
+  const kept = scenario === 'explained-ambiguity';
+  assert.equal(run.output.observations.length, kept ? 1 : 0);
+  assert.deepEqual(run.metadata.judgmentDiagnostics, { modelTarget, returnedObservations: count,
+    rejected: { unboundMemory: 0, duplicateMemory: 0, invalidCitation: 0, ...rejected },
+    resolution: scenario === 'empty' ? 'new' : 'ambiguous', reason: expectedReason, ...(kept && { rationale }) });
+});
+
+test('duplicate observations keep the best cited judgment for a memory and redact protected evidence', async t => {
+  for (const protectedEvidence of [false, true]) {
+    const f = setupRequest({ stateFamily: 'identity', targetLabel: '职业',
+      targetSpec: { identityField: 'occupation', fieldCardinality: 'single' }, content: '我在图书馆当馆员。' });
+    t.after(() => f.database.close());
+    const result = await analyze(f, async call => {
+      const response = stateJudgmentFixture(call);
+      const rows = response.output.results[0].observations;
+      rows.unshift({ ...rows[0], verdict: 'evidence', basis: 'inference', confidence: 1 },
+        { ...rows[0], sourceIds: ['s99'] });
+      if (protectedEvidence) rows.push({ ...rows[0], verdict: 'protected', sensitivity: 'credential' });
+      return response;
+    });
+    const [run] = f.repository.listStateAnalysisRuns(agentId, { analysisRequestId: f.request.id });
+    assert.equal(run.output.observations.length, 1);
+    assert.equal(run.output.observations[0].verdict, protectedEvidence ? 'protected' : 'assertion');
+    assert.equal(run.output.observations[0].value, protectedEvidence ? undefined : '职业');
+    assert.equal(Boolean(result.proposal?.resultMemoryId), !protectedEvidence);
+  }
+});
+
+test('conflicting current assertions from one memory cannot publish one side', async t => {
+  for (const [family, first, second, stance] of [['preference', '喜欢香菜', '讨厌香菜', 'deny'],
+    ['identity', '馆员', '编辑', 'affirm']]) {
+    const f = setupRequest({ stateFamily: family, targetLabel: family === 'identity' ? '职业' : '香菜',
+      ...(family === 'identity' && { targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } }) });
+    t.after(() => f.database.close());
+    const result = await analyze(f, async call => {
+      const response = stateJudgmentFixture(call, () => ({ row: { value: first } }));
+      const rows = response.output.results[0].observations;
+      rows.push({ ...rows[0], value: second, stance, time: 'timeless' });
+      return response;
+    });
+    assert.equal(result.status, 'provisional-review');
+    assert.equal(result.proposal, null);
+    assert.equal(result.request.error_message, 'conflicting-duplicate-memory-observations');
+    const [run] = f.repository.listStateAnalysisRuns(agentId, { analysisRequestId: f.request.id });
+    assert.equal(run.metadata.judgmentDiagnostics.resolution, 'ambiguous');
+    assert.deepEqual(run.output.observations, []);
+  }
+});
+
+test('a former and a current job in one memory publish the current job in either model order', async t => {
+  for (const pastFirst of [true, false]) {
+    const f = setupRequest({ stateFamily: 'identity', targetLabel: '职业', content: '以前做结构工程，现在是工作室合伙人。',
+      targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } });
+    t.after(() => f.database.close());
+    const result = await analyze(f, async call => {
+      const response = stateJudgmentFixture(call, () => ({ row: { value: '工作室合伙人', change: 'update' } }));
+      const rows = response.output.results[0].observations;
+      const former = { ...rows[0], time: 'past', value: '结构工程', change: 'end' };
+      if (pastFirst) rows.unshift(former); else rows.push(former);
+      return response;
+    });
+    const memory = f.repository.getMemory(result.proposal.resultMemoryId);
+    assert.equal(memory.status, 'active');
+    assert.match(memory.content, /工作室合伙人/u);
+    const [run] = f.repository.listStateAnalysisRuns(agentId, { analysisRequestId: f.request.id });
+    assert.deepEqual(run.output.observations.map(row => [row.time, row.value]), [['current', '工作室合伙人']]);
+  }
+});
+
+test('single-valued identity conflicts keep both current statements and scope and change retain their own actions', async t => {
+  for (const [change, targetMatch, action] of [['none', 'exact', 'dispute'], ['unknown', 'exact', 'dispute'],
+    ['update', 'exact', 'supersede'], ['none', 'narrower', undefined]]) {
+    const config = { stateFamily: 'identity', targetLabel: '居住地', targetSpec: { identityField: 'residence', fieldCardinality: 'single' } };
+    const first = setupRequest({ ...config, content: '我住在东区。' });
+    t.after(() => first.database.close());
+    const before = await judgeOne(first, () => ({ row: { value: '东区' } }));
+    const second = add(first, { ...config, suffix: '2', content: '我住在西区。', sourceAt: '2026-07-12T02:01:00.000Z' });
+    const after = await judgeOne(second, task => matchCurrent(task, { change, targetMatch, value: '西区' }, 'partial', 'conflicts'));
+    assert.equal(after.proposal?.action, action, after.reason);
+    const edges = first.repository.expand(agentId, [before.proposal.resultMemoryId], { relations: ['contradicts'], maxDepth: 1 }).edges;
+    assert.equal(edges.length, action === 'dispute' ? 1 : 0);
+  }
+});
+
+function matchCurrent(task, row, overlap = 'exact', relation = 'replaces') {
+  assert.equal(task.candidateIds.length, 1);
+  return { matchRef: task.candidateIds[0], row,
+    links: [{ from: task.memoryIds[0], to: task.candidateIds[0], relation, overlap }] };
+}
+
+for (const [family, change, phase, label] of [
+  ['goal', 'complete', 'completed', '已完成'],
+  ['goal', 'cancel', 'cancelled', '已取消'],
+  ['condition', 'end', 'ended', '已结束'],
+  ['identity', 'end', 'retired', '不再适用'],
+]) test('recall shows an automatically applied closure before review: ' + phase, async t => {
+  const databasePath = path.join(createTestDirectory(path.join(os.tmpdir(), 'state-auto-closure-')), 'memory.db');
+  const database = openMemoryDatabase(databasePath);
+  t.after(() => database.close());
+  const config = { stateFamily: family, targetLabel: { goal: '参赛照片', condition: '夜班', identity: '职业' }[family],
+    ...(family === 'identity' && { targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } }) };
+  const root = setupRequest({ ...config, database,
+    content: { goal: '我承诺提交参赛照片。', condition: '我现在正在值夜班。', identity: '我现在做夜班客服。' }[family] });
+  const row = family === 'goal' ? { intent: 'commitment' } : {};
+  const initial = await judgeOne(root, () => ({ row }));
+  const memoryId = initial.proposal.resultMemoryId;
+  const closedAt = '2026-07-11T14:00:00.000Z';
+  const closure = add(root, { ...config, suffix: '2', sourceAt: closedAt,
+    content: { complete: '我交完了参赛照片。', cancel: '我取消了提交照片的计划。', end: '我已经结束夜班工作了。' }[change] });
+  const result = await judgeOne(closure, task => matchCurrent(task, { ...row, change, time: 'past' }));
+  assert.equal(result.proposal?.review_state, 'pending');
+  assert.equal(result.proposal.resultMemoryId, memoryId);
+  assert.equal(root.repository.getMemory(memoryId).state_phase, phase);
+  assert.equal(root.repository.getMemory(memoryId).valid_to, closedAt);
+  assert.ok(!root.repository.listPendingProvisionalMemories(agentId).some(node => node.metadata.reportedStateProposalId === result.proposal.id));
+  const recall = () => retrieveMemories({ databasePath, agentId, query: config.targetLabel, anchorMemoryIds: [memoryId],
+    options: { execution: 'inline', maximumContextMemories: 1 } });
+  const captured = await recall();
+  assert.deepEqual(captured.records.map(record => record.memoryId), [memoryId]);
+  assert.match(captured.context, new RegExp('状态：' + label + '；结束时间：2026-07-11', 'u'));
+  resolveReportedStateProposal(root.repository, { agentId, proposalId: result.proposal.id, action: 'dismiss' });
+  assert.equal(root.repository.getMemory(memoryId).status, 'active');
+  assert.equal(root.repository.getMemory(memoryId).valid_to, null);
+  assert.doesNotMatch((await recall()).context, /结束时间：/u);
+});
+
+test('pause and resume normalize the modeled goal phase before storing each version', async t => {
+  const config = { stateFamily: 'goal', targetLabel: '完成作品集' };
+  const root = setupRequest({ ...config, content: '我在做作品集，准备这月完成。' });
+  t.after(() => root.database.close());
+  const initial = await judgeOne(root, () => ({ row: { phase: 'in_progress' } }));
+  const pause = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z', content: '资料没到，我先暂停做作品集。' });
+  const resume = add(root, { ...config, suffix: '3', sourceAt: '2026-07-12T14:00:00Z', content: '资料到了，我继续做作品集。' });
+  const apply = async (request, action, modelPhase, storedPhase) => {
+    let calls = 0;
+    const result = await analyze(request, async call => {
+      calls++;
+      return stateJudgmentFixture(call, (task, data) => {
+        const current = task.candidateIds.find(id => data.candidates.some(candidate => candidate.id === id && candidate.current));
+        assert.ok(current);
+        return { matchRef: current, row: { phase: modelPhase, change: action },
+          links: [{ from: task.memoryIds[0], to: current, relation: 'complements', overlap: 'exact' }] };
+      });
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.proposal?.action, action, result.reason);
+    assert.equal(result.proposal.review_state, 'pending');
+    assert.equal(result.evaluation.judgment.observations[0].phase, modelPhase);
+    assert.equal(root.repository.getMemory(result.proposal.resultMemoryId).state_phase, storedPhase);
+    return result.proposal;
+  };
+  const paused = await apply(pause, 'pause', 'blocked', 'paused');
+  const resumed = await apply(resume, 'resume', 'in_progress', 'active');
+  assert.equal(root.repository.getMemory(paused.resultMemoryId).status, 'superseded');
+  resolveReportedStateProposal(root.repository, { agentId, proposalId: resumed.id, action: 'dismiss' });
+  assert.equal(root.repository.getMemory(paused.resultMemoryId).status, 'active');
+  assert.equal(root.repository.getMemory(paused.resultMemoryId).state_phase, 'paused');
+  resolveReportedStateProposal(root.repository, { agentId, proposalId: paused.id, action: 'dismiss' });
+  assert.equal(root.repository.getMemory(initial.proposal.resultMemoryId).status, 'active');
+  assert.equal(root.repository.getMemory(initial.proposal.resultMemoryId).state_phase, 'in_progress');
+});
+
+for (const firstKind of ['accumulating', 'report', 'report-with-current', 'failed']) test('same-batch target references follow a valid earlier ' + firstKind + ' result', async t => {
+  const accumulates = firstKind === 'accumulating';
+  const config = accumulates
+    ? { batchId: 'same-batch-selection', stateFamily: 'preference', targetLabel: '爵士乐', representationLayer: 'inferred', evidenceMode: 'observed' }
+    : { batchId: 'same-batch-selection', stateFamily: 'condition', targetLabel: '值夜班' };
+  const root = setupRequest({ ...config, content: accumulates ? '播放列表里，我点了爵士乐。' : '同事说，林这周在值夜班。',
+    ...(!accumulates && { sourceMetadata: { speakerIdentity: { actorRole: 'other', actorKey: 'colleague' } } }) });
+  t.after(() => root.database.close());
+  let existing;
+  if (firstKind === 'report-with-current') {
+    const earlier = add(root, { ...config, batchId: 'earlier-condition', suffix: '0', sourceAt: '2026-07-09T02:00:00Z',
+      content: '我最近在值夜班。' });
+    existing = (await judgeOne(earlier)).proposal.resultMemoryId;
+  }
+  const next = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z',
+    content: accumulates ? '我又选了一张爵士唱片。' : '我这周的确在值夜班。' });
+  let calls = 0;
+  const result = await processPendingStateAnalysisRequests({ repository: root.repository, agentId,
+    generator: async call => {
+      calls++;
+      return stateJudgmentFixture(call, (task, _data, index) => {
+        if (firstKind === 'failed' && index === 0) return null;
+        const row = accumulates ? { verdict: 'evidence', basis: 'choice', signal: 'active_choice' }
+          : index === 0 ? { verdict: 'evidence', basis: 'report' } : {};
+        if (index === 0) return { row, ...(existing && { matchRef: task.candidateIds[0] }) };
+        assert.deepEqual(task.earlierTaskIds, ['t1']);
+        return { matchRef: 't1', row, ...(existing && {
+          links: [{ from: task.memoryIds[0], to: 't1', relation: 'supports', overlap: 'exact' }],
+        }) };
+      });
+    } });
+  const previous = root.repository.getStateAnalysisRequest(agentId, root.request.id);
+  const later = root.repository.getStateAnalysisRequest(agentId, next.request.id);
+  const stored = result.results.find(item => item.request.id === next.request.id);
+  if (firstKind === 'failed') {
+    assert.equal(calls, 3);
+    assert.equal(previous.metadata.outcome, 'provisional-review');
+    assert.equal(previous.metadata.stateJudgmentResult?.canonicalKey, undefined);
+    assert.equal(stored.reason, 'earlier-state-unavailable');
+    assert.equal(stored.proposal, null);
     return;
   }
-  if (['active', 'pending'].includes(scenario)) {
-    assert.equal(result.status, 'proposal-pending', JSON.stringify(result));
-    assert.equal(result.proposal.action, 'cancel');
-    assert.equal(result.proposal.previousMemoryId, old.id);
-    assert.equal(result.request.canonical_key, old.canonical_key);
-    assert.equal(first.repository.getMemory(old.id).state_phase, 'cancelled');
-    assert.equal(first.repository.getMemory(old.id).status, 'superseded');
-    assert.equal(result.proposal.review_state, 'pending');
-    const cancelled = resolveReportedStateProposal(first.repository, { agentId: 'agent-test',
-      proposalId: result.proposal.id, action: 'accept' });
-    assert.equal(cancelled.memory.state_phase, 'cancelled');
-  } else {
-    assert.equal(result.status, 'provisional-review', JSON.stringify(result));
-    assert.equal(result.provisional.content, second.source.content);
-  }
-  const pending = first.repository.listPendingProvisionalMemories('agent-test').filter(memory => memory.id !== old.id);
-  if (pending.length) {
-    const queuedIds = new Set(first.repository.listMaintenanceTasks('agent-test', {
-      taskTypes: ['memory-embedding'], statuses: ['pending'], limit: 100,
-    }).flatMap(task => task.payload.memoryIds));
-    for (const memory of pending) assert.ok(queuedIds.has(memory.id), 'pending evidence must enter the embedding queue');
-    await runEmbeddingMaintenance({ repository: first.repository, agentId: 'agent-test', embeddingProvider,
-      maximumTasks: 100 });
-    for (const memory of pending) assert.ok(first.repository.listEmbeddings('agent-test', 'test-embedding', {
-      includeArchived: true,
-    }).some(row => row.memory_id === memory.id));
-    assert.equal(embeddingCalls.length, 2);
-  }
-  if (scenario === 'active') {
-    const closed = first.repository.getMemory(old.id);
-    const third = setupRequest({ database: first.database, repository: first.repository, suffix: '3', stateFamily: 'goal',
-      targetLabel: '恢复书单安排', content: '我恢复之前取消的周六九点整理小说书单安排，按原计划进行。' });
-    const resumeCalls = [];
-    const activeEvidence = combinedGoalGenerator(third, []);
-    const resumeGenerator = Object.assign(async request => {
-      resumeCalls.push(request);
-      let output;
-      if (request.schemaName === 'memory-state-match-analysis-v1') {
-        const snapshot = JSON.parse(request.input.slice(request.input.indexOf('快照：\n') + '快照：\n'.length));
-        assert.ok(snapshot.stateCandidates.some(candidate => candidate.id === old.id && candidate.statePhase === 'cancelled'));
-        output = { stateMatch: { resolution: 'matched', candidateId: old.id, rationale: '明确恢复原来取消的安排。' },
-          analysis: (await activeEvidence(request)).output };
-      } else {
-        const snapshot = JSON.parse(request.input.slice(request.input.indexOf('{')));
-        assert.equal(snapshot.currentState.id, old.id);
-        assert.equal(snapshot.currentState.statePhase, 'cancelled');
-        output = { analyses: [{ memoryId: third.memory.id, sourceIds: [third.source.id], confidence: 0.98,
-          rationale: '直接恢复同一安排。', relation: 'resumes' }] };
-      }
-      validateMemoryTaskOutput(request, output);
-      return { output, model: 'test' };
-    }, { supportsCombinedStateAnalysis: true });
-    const resumed = await processStateAnalysisRequest({ repository: first.repository, agentId: 'agent-test',
-      requestId: third.request.id, generator: resumeGenerator, embeddingProvider });
-    assert.equal(resumed.status, 'proposal-pending', JSON.stringify(resumed));
-    assert.equal(resumed.proposal.action, 'resume');
-    assert.equal(resumed.proposal.previousMemoryId, old.id);
-    const accepted = resolveReportedStateProposal(first.repository, { agentId: 'agent-test', proposalId: resumed.proposal.id, action: 'accept' });
-    assert.equal(accepted.memory.state_phase, 'active');
-    assert.equal(accepted.memory.canonical_key, closed.canonical_key);
-    assert.equal(first.repository.getMemory(old.id).state_phase, 'cancelled');
-    assert.equal(first.repository.getMemory(old.id).valid_to, closed.valid_to);
-    // Matching an earlier version must compare against the latest accepted version.
-    const fourth = setupRequest({ database: first.database, repository: first.repository, suffix: '4', stateFamily: 'goal',
-      targetLabel: '书单安排进展', content: '整理书单正在进行中。' });
-    const context = await prepareStateMemoryCandidates({ repository: first.repository, request: fourth.request, embeddingProvider });
-    context.resolve({ resolution: 'matched', candidateId: old.id, rationale: '原计划的后续进展。' });
-    assert.equal(context.selected.id, accepted.memory.id);
-    assert.equal(context.selected.statePhase, 'active');
-  }
-});
-
-test('hiding a synthetic validity date preserves storage concurrency checks for historical state candidates', async t => {
-  for (const changed of [false, true]) {
-    const f = setupRequest({ stateFamily: 'goal', targetLabel: '周六整理书单', content: '我答应周六九点整理小说书单。' });
-    t.after(() => f.database.close());
-    const old = f.repository.upsertMemory({ id: 'old-plan', agentId: 'agent-test', kind: 'plan', layer: 'semantic',
-      status: 'superseded', content: '我答应周六九点整理小说书单。', subjectRole: 'user', subjectKey: 'user',
-      stateFamily: 'goal', representationLayer: 'reported', canonicalKey: 'old-target', reality: 'real',
-      evidenceMode: 'explicit', statePhase: 'completed', temporalState: 'historical',
-      validTo: '2000-01-02T12:00:00Z', metadata: { sourceTimeKnown: false } });
-    f.repository.linkSource(old.id, f.source.id, 'evidence');
-    const embeddingProvider = Object.assign(async () => ({ model: 'test-embedding', vector: [1, 0] }), { model: 'test-embedding', dimensions: 2 });
-    const context = await prepareStateMemoryCandidates({ repository: f.repository, request: f.request, embeddingProvider });
-    assert.equal(context.candidates.find(candidate => candidate.id === old.id).validTo, null);
-    if (changed) f.database.prepare('UPDATE memory_nodes SET valid_to=? WHERE id=?').run('2000-01-03T12:00:00Z', old.id);
-    const resolve = () => context.resolve({ resolution: 'matched', candidateId: old.id, rationale: '同一目标的历史记录。' });
-    if (changed) assert.throws(resolve, /candidate changed during analysis/);
-    else assert.doesNotThrow(resolve);
-  }
-});
-
-for (const newerState of [false, true]) test(`a changed comparison state invalidates the waiting analysis before it can record observations; newer state ${newerState}`, async t => {
-  const first = setupRequest({ stateFamily: 'goal', targetLabel: '整理书单', content: '我准备整理书单。' });
-  t.after(() => first.database.close());
-  const established = await processStateAnalysisRequest({ repository: first.repository, agentId: 'agent-test',
-    requestId: first.request.id, generator: combinedGoalGenerator(first, []) });
-  const old = resolveReportedStateProposal(first.repository, { agentId: 'agent-test', proposalId: established.proposal.id, action: 'accept' }).memory;
-  const second = setupRequest({ database: first.database, repository: first.repository, suffix: '2',
-    stateFamily: 'goal', targetLabel: '整理书单', content: '我继续准备整理书单。' });
-  const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  let comparison = old;
-  const base = combinedGoalGenerator(second, []);
-  const generator = Object.assign(async request => {
-    if (request.schemaName === 'memory-state-match-analysis-v1') {
-      if (newerState) {
-        // A newer state can become visible after candidate selection. Identity
-        // resolution follows the canonical history to this comparison target.
-        comparison = first.repository.upsertMemory({ id: 'newer-current-plan', agentId: 'agent-test', kind: 'plan',
-          layer: 'semantic', status: 'active', content: '书单已列好分类，继续整理。', subjectRole: 'user', subjectKey: 'user',
-          stateFamily: 'goal', representationLayer: 'reported', canonicalKey: old.canonical_key, reality: 'real',
-          evidenceMode: 'explicit', statePhase: 'active', temporalState: 'current', recordedAt: '2026-07-12T00:00:00Z' });
-        first.repository.linkSource(comparison.id, first.source.id, 'evidence');
-        const evidence = first.repository.expand('agent-test', [old.id], {
-          maxDepth: 1, relations: ['supported_by', 'challenged_by'], traversal: 'outgoing' });
-        for (const edge of evidence.edges) first.repository.upsertEdge({ agentId: 'agent-test',
-          fromMemoryId: comparison.id, toMemoryId: edge.to_memory_id, relation: edge.relation });
-      }
-      const evidence = await base(request);
-      return { ...evidence, output: { stateMatch: { resolution: 'matched', candidateId: old.id, rationale: '同一个整理书单的计划。' },
-        analysis: evidence.output } };
-    }
-    assert.equal(request.analyzerRole, 'current-relation');
-    const snapshot = JSON.parse(request.input.slice(request.input.indexOf('{')));
-    assert.equal(snapshot.currentState.id, comparison.id);
-    entered.resolve(); await release.promise;
-    return { output: { analyses: [{ memoryId: second.memory.id, sourceIds: [second.source.id],
-      confidence: 0.98, rationale: '同一个计划。', relation: 'same_goal' }] } };
-  }, { supportsCombinedStateAnalysis: true });
-  const before = first.database.prepare('SELECT COUNT(*) AS n FROM memory_state_evidence_observations').get().n;
-  const pending = processStateAnalysisRequest({ repository: first.repository, agentId: 'agent-test', requestId: second.request.id, generator });
-  await Promise.race([entered.promise, pending.then(result => assert.fail('Comparison was not reached: ' + result.reason))]);
-  first.repository.editMemoryManually({ agentId: 'agent-test', memoryId: comparison.id, patch: { content: '原计划的对象已由人工修正。' } });
-  release.resolve();
-  assert.equal((await pending).reason, 'STATE_ANALYSIS_INPUT_CHANGED');
-  assert.equal(first.database.prepare('SELECT COUNT(*) AS n FROM memory_state_evidence_observations').get().n, before);
-  assert.equal(first.repository.getStateAnalysisRequest('agent-test', second.request.id).status, 'pending');
-});
-
-test('a specialist retry reuses its persisted semantic vector', async t => {
-  const fixture = setupRequest({ stateFamily: 'goal', targetLabel: '整理书单' });
-  t.after(() => fixture.database.close());
-  let embeddings = 0;
-  const embeddingProvider = Object.assign(async () => {
-    embeddings++;
-    return { model: 'test-embedding', vector: [1, 0] };
-  }, { model: 'test-embedding', dimensions: 2 });
-  const options = { repository: fixture.repository, agentId: 'agent-test', requestId: fixture.request.id, embeddingProvider };
-  const failed = await processStateAnalysisRequest({ ...options,
-    generator: Object.assign(async () => { throw new Error('temporary provider failure'); }, { supportsCombinedStateAnalysis: true }) });
-  assert.equal(failed.status, 'retry-pending');
-  const calls = [];
-  const result = await processStateAnalysisRequest({ ...options, generator: combinedGoalGenerator(fixture, calls) });
-  assert.equal(result.status, 'proposal-pending', JSON.stringify(result));
-  assert.equal(embeddings, 1);
-});
-
-for (const contextChanged of [false, true]) {
-  test(`semantic candidates use the indexed retrieval context; changed context ${contextChanged}`, async t => {
-    const fixture = setupRequest({ stateFamily: 'goal', targetLabel: '取消安排', content: '那件事取消吧。' });
-    t.after(() => fixture.database.close());
-    const { repository } = fixture;
-    for (let index = 0; index < 12; index++) repository.upsertMemory({
-      id: `old-${index}`, agentId: 'agent-test', kind: 'plan', layer: 'prospective',
-      title: `事项${index}`, content: `准备参加活动${index}`, subjectRole: 'user', subjectKey: 'user',
-      canonicalKey: `old-${index}`, stateFamily: 'goal', representationLayer: 'reported',
-      evidenceMode: 'explicit', reality: 'real',
-      recordedAt: `2026-07-${String(index + 1).padStart(2, '0')}T00:00:00.000Z`,
-    });
-    const old = repository.getMemory('old-0');
-    const saveContext = (contextText, policyVersion = 'test-v1') => repository.upsertMemoryRetrievalContext({
-      agentId: 'agent-test', memoryId: old.id, policyVersion, promptVersion: 'test',
-      sourceHash: memoryRetrievalContextSourceHash(old), contextText, queryTerms: ['旧约定'],
-    });
-    saveContext('这件旧约定的详细语义上下文。');
-    let embeddingCalls = 0;
-    const provider = Object.assign(async text => {
-      embeddingCalls++;
-      return { model: 'test-context', vector: text.includes('事项0') || text.includes('那件事') ? [1, 0] : [0, 1] };
-    }, { model: 'test-context', dimensions: 2 });
-    await syncMemoryEmbeddings({ repository, agentId: 'agent-test', embeddingProvider: provider,
-      memoryIds: Array.from({ length: 12 }, (_, index) => `old-${index}`) });
-    if (contextChanged) {
-      saveContext('这条记忆的检索上下文已经变化。', 'test-v2');
-      assert.equal(repository.getCurrentMemoryRetrievalContext(old.id).context_text, '这条记忆的检索上下文已经变化。');
-    }
-    const previousCalls = embeddingCalls;
-    const result = await prepareStateMemoryCandidates({ repository, request: fixture.request, embeddingProvider: provider });
-    assert.equal(embeddingCalls, previousCalls + 1, 'candidate checks must not re-embed stored memories');
-    assert.equal(result.candidates.some(candidate => candidate.id === old.id), !contextChanged,
-      'only a vector matching its current semantic document may supply the old semantic match');
-    if (contextChanged) {
-      await syncMemoryEmbeddings({ repository, agentId: 'agent-test', embeddingProvider: provider, memoryIds: [old.id] });
-      const refreshed = await prepareStateMemoryCandidates({ repository, request: fixture.request, embeddingProvider: provider });
-      assert.ok(refreshed.candidates.some(candidate => candidate.id === old.id));
-    }
-  });
-}
-
-function directGoalGenerator(fixture) {
-  return async ({ analyzerRole }) => {
-    const common = {
-      memoryId: fixture.memory.id,
-      sourceIds: [fixture.source.id],
-      confidence: 0.98,
-      rationale: "原话直接支持该字段。",
-    };
-    const outputs = {
-      "target-intent": { analyses: [{
-        ...common,
-        targetMatch: "exact",
-        goalText: fixture.request.target_label,
-        intentionLevel: "plan",
-        specificity: "actionable",
-        peerRelations: [],
-      }] },
-      "holder-responsibility": { analyses: [{
-        ...common,
-        holderMatch: "yes",
-        attribution: "explicit_self_statement",
-        responsibility: "subject",
-        agency: "self_chosen",
-        acceptsResponsibility: "yes",
-      }] },
-      "lifecycle": { analyses: [{
-        ...common,
-        lifecycle: "active",
-        completionBasis: "none",
-        timeReference: "",
-      }] },
-      "current-relation": { analyses: [{
-        ...common,
-        relation: "unknown",
-      }] },
-    };
-    return {
-      output: outputs[analyzerRole],
-      model: `test-${analyzerRole}`,
-      metadata: { provider: "test" },
-    };
-  };
-}
-
-for (const stateFamily of ['identity', 'relationship']) {
-  test(`semantic state candidates respect ${stateFamily} target dimensions even with identical vectors`, async t => {
-    const targetSpec = stateFamily === 'identity' ? { identityField: 'relationship_status', fieldCardinality: 'single' }
-      : { counterpartRole: 'agent', counterpartKey: 'agent-test', counterpartLabel: 'Agent',
-        direction: 'holder_to_counterpart', relationshipDimension: 'trust' };
-    const f = setupRequest({ stateFamily, targetSpec, targetLabel: 'Current state' });
-    t.after(() => f.database.close());
-    const records = stateFamily === 'identity'
-      ? [['matching', { identityClaim: { identityField: 'relationship_status' } }],
-        ['different-field', { identityClaim: { identityField: 'occupation' } }]]
-      : [['matching', { counterpart: { role: 'agent', key: 'agent-test' }, relationshipView: { relationType: 'trust' } }],
-        ['different-dimension', { counterpart: { role: 'agent', key: 'agent-test' }, relationshipView: { relationType: 'support' } }],
-        ['different-counterpart', { counterpart: { role: 'agent', key: 'another-agent' }, relationshipView: { relationType: 'trust' } }]];
-    for (const [id, draft] of records) f.repository.upsertMemory({ id, agentId: 'agent-test',
-      kind: stateFamily === 'identity' ? 'fact' : 'relationship', layer: 'semantic',
-      content: 'Current personal state', subjectRole: 'user', subjectKey: 'user', canonicalKey: id,
-      stateFamily, representationLayer: 'reported', evidenceMode: 'explicit', reality: 'real',
-      temporalState: 'current', metadata: { reportedStateDraft: draft } });
-    let calls = 0;
-    const embeddingProvider = Object.assign(async () => {
-      calls++;
-      return { model: 'target-isolation', vector: [1, 0] };
-    }, { model: 'target-isolation', dimensions: 2 });
-    await syncMemoryEmbeddings({ repository: f.repository, agentId: 'agent-test', embeddingProvider,
-      memoryIds: records.map(([id]) => id) });
-    const before = calls;
-    const prepared = await prepareStateMemoryCandidates({ repository: f.repository, request: f.request, embeddingProvider });
-    assert.deepEqual(prepared.candidates.map(candidate => candidate.id), ['matching']);
-    assert.equal(calls, before + 1, 'only the new draft needs an embedding');
-    assert.ok(prepared.candidates[0].targetSpec);
-  });
-}
-
-function directConditionGenerator(fixture) {
-  return async ({ analyzerRole }) => {
-    assert.equal(analyzerRole, "condition-evidence");
-    return {
-      output: { analyses: [{
-        memoryId: fixture.memory.id,
-        sourceIds: [fixture.source.id],
-        confidence: 0.98,
-        rationale: "原话直接报告当前现实条件。",
-        targetMatch: "exact",
-        matchedLabel: fixture.request.target_label,
-        conditionPresence: "present",
-        conditionKind: "work",
-        effect: "constrains",
-        temporality: "current",
-        evidenceBasis: "explicit_self_report",
-        scopeLabel: fixture.request.target_label,
-        revisionCue: "none",
-      }] },
-      model: "test-condition-evidence",
-      metadata: { provider: "test" },
-    };
-  };
-}
-
-function directPreferenceGenerator(fixture, { failRole = "" } = {}) {
-  return async ({ analyzerRole }) => {
-    if (analyzerRole === failRole) throw new Error("temporary-provider-failure");
-    const common = {
-      memoryId: fixture.memory.id,
-      sourceIds: [fixture.source.id],
-      confidence: 0.98,
-      rationale: "原话直接支持该字段。",
-    };
-    const outputs = {
-      "object-grounding": {
-        analyses: [{ ...common, targetMatch: "exact", matchedLabel: fixture.request.target_label }],
-      },
-      "explicit-expression": {
-        analyses: [{
-          ...common,
-          expressionType: "likes",
-          directness: "explicit_self_statement",
-        }],
-      },
-      "behavior-conditions": { analyses: [] },
-      "sharing-affect": { analyses: [] },
-      "time-scope": {
-        analyses: [{
-          ...common,
-          stateTime: "current",
-          occurrencePattern: "repeated",
-          scopeKind: "category",
-          scopeLabel: fixture.request.target_label,
-          contextLabel: "",
-          revisionCue: "none",
-        }],
-      },
-    };
-    return {
-      output: outputs[analyzerRole],
-      model: `test-${analyzerRole}`,
-      metadata: { provider: "test" },
-    };
-  };
-}
-
-function combinedGoalGenerator(fixture, calls) {
-  const common = {
-    memoryId: fixture.memory.id,
-    sourceIds: [fixture.source.id],
-    confidence: 0.98,
-    rationale: "原话直接支持该字段。",
-  };
-  const generator = async ({ analyzerRole, combinedAnalyzerKeys }) => {
-    calls.push({ analyzerRole, combinedAnalyzerKeys });
-    assert.equal(analyzerRole, "combined-evidence");
-    assert.deepEqual(combinedAnalyzerKeys, [
-      "targetIntent",
-      "holderResponsibility",
-      "lifecycle",
-    ]);
-    return {
-      output: {
-        results: {
-          targetIntent: { analyses: [{
-            ...common,
-            targetMatch: "exact",
-            goalText: fixture.request.target_label,
-            intentionLevel: "plan",
-            specificity: "actionable",
-        peerRelations: [],
-          }] },
-          holderResponsibility: { analyses: [{
-            ...common,
-            holderMatch: "yes",
-            attribution: "explicit_self_statement",
-            responsibility: "subject",
-            agency: "self_chosen",
-            acceptsResponsibility: "yes",
-          }] },
-          lifecycle: { analyses: [{
-            ...common,
-            lifecycle: "active",
-            completionBasis: "none",
-            timeReference: "",
-          }] },
-        },
-      },
-      usage: { prompt_tokens: 100, completion_tokens: 30 },
-      model: "test-combined-goal",
-      metadata: { provider: "test" },
-    };
-  };
-  generator.supportsCombinedStateAnalysis = true;
-  return generator;
-}
-
-function sharedStateRequests(options = {}) {
-  const goal = setupRequest({ ...options, stateFamily: 'goal', targetLabel: '整理书单', batchId: 'shared-state-evidence',
-    content: '我喜欢解谜游戏。最近工作很忙，但计划整理书单。', eventFields: { content: '用户计划整理书单。' } });
-  const condition = setupRequest({ database: goal.database, repository: goal.repository, sharedEvidence: goal,
-    suffix: '2', stateFamily: 'condition', targetLabel: '工作繁忙', batchId: goal.request.batch_id,
-    eventFields: { content: '用户最近工作繁忙。' } });
-  return [goal, condition];
-}
-
-async function stateFixtureOutput(request, fixtures, supplied = JSON.parse(request.input.slice(request.input.indexOf('{')))) {
-  if (request.stateAnalysisTasks) {
-    return { results: Object.fromEntries(await Promise.all(request.stateAnalysisTasks.map(async child => [child.key,
-      await stateFixtureOutput(child, fixtures, { ...supplied.shared, ...supplied.tasks[child.key] }),
-    ]))) };
-  }
-  const fixture = fixtures.find(item => item.request.id === request.stateAnalysisRequestId);
-  assert.ok(fixture, 'Each returned task must belong to its original request.');
-  if (request.stateMatchAnalysisTask) return {
-    stateMatch: { resolution: 'matched', candidateId: supplied.stateCandidates[0].id, rationale: '同一主体同一事项的后续证据。' },
-    analysis: await stateFixtureOutput({ ...request.stateMatchAnalysisTask, stateAnalysisRequestId: fixture.request.id }, fixtures, supplied),
-  };
-  const local = { ...fixture, memory: { ...fixture.memory, id: supplied.memories[0].id },
-    source: { ...fixture.source, id: supplied.memories[0].sourceIds[0] } };
-  const definitions = fixture.request.state_family === 'goal' ? GOAL_ANALYZERS
-    : fixture.request.state_family === 'preference' ? PREFERENCE_SPECIALIST_ANALYZERS : BEHAVIOR_STATE_ANALYZERS;
-  const generator = fixture.request.state_family === 'goal' ? directGoalGenerator(local)
-    : fixture.request.state_family === 'preference' ? directPreferenceGenerator(local) : directConditionGenerator(local);
-  if (request.combinedAnalyzerKeys) return { results: Object.fromEntries(await Promise.all(request.combinedAnalyzerKeys.map(async key =>
-    [key, (await generator({ analyzerRole: definitions[key].role })).output]))) };
-  const definition = Object.values(definitions).find(item => item.schemaName === request.schemaName);
-  return (await generator({ analyzerRole: definition.role })).output;
-}
-
-// Produce the provider's compact representation from the fixture's independent
-// semantic judgments; assertions below verify the engine restores their contract.
-function packedStateFixture(schema, output) {
-  if (schema.properties?.analysis) return { ...output, analysis: packedStateFixture(schema.properties.analysis, output.analysis) };
-  const roles = schema.properties?.analyses?.items?.properties?.judgments?.properties;
-  if (!roles) return schema.properties?.results ? { results: Object.fromEntries(Object.entries(output.results).map(([key, value]) =>
-    [key, packedStateFixture(schema.properties.results.properties[key], value)])) } : output;
-  const rows = new Map();
-  for (const [key, result] of Object.entries(output.results)) for (const item of result.analyses) {
-    const { memoryId, sourceIds, rationale, ...fields } = item;
-    if (!rows.has(memoryId)) rows.set(memoryId, { memoryId, sourceIds, rationale,
-      judgments: Object.fromEntries(Object.keys(roles).map(role => [role, null])) });
-    rows.get(memoryId).judgments[key] = { ...fields, sourceIds: null, note: '' };
-  }
-  return { analyses: [...rows.values()] };
-}
-
-for (const confirmsScope of [true, false]) test(`reported preference adds evidence only when it supports the prior scope: ${confirmsScope}`, async t => {
-  const old = setupRequest({ targetLabel: '无糖热茶', content: '半夜写稿我只喜欢喝无糖热茶。', sourceAt: '2026-07-09T12:00:00.000Z' });
-  const { repository } = old;
-  t.after(() => old.database.close());
-  const earlierScope = { scopeKind: 'exact_object', scopeLabel: '无糖热茶', contextLabel: '半夜写稿' };
-  const first = await processStateAnalysisRequest({ repository, agentId: 'agent-test', requestId: old.request.id,
-    generator: Object.assign(async request => {
-      const output = await stateFixtureOutput(request, [old]);
-      Object.assign(output.results.timeScope.analyses[0], earlierScope);
-      return { output, model: 'fixture' };
-    }, { supportsCombinedStateAnalysis: true }) });
-  const stored = resolveReportedStateProposal(repository, {
-    agentId: 'agent-test', proposalId: first.proposal.id, action: 'accept',
-  }).memory;
-  const fresh = setupRequest({ database: old.database, repository, suffix: '2', targetLabel: '无糖热茶',
-    content: confirmsScope ? '深夜动笔我还是爱喝不放糖的热茶。' : '我写稿时喜欢喝无糖热茶。' });
-  let request;
-  const native = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture', structuredOutputMode: 'strict-tool' },
-    fetchImpl: async (_url, { body }) => {
-      const { messages, tools } = JSON.parse(body);
-      const supplied = JSON.parse(messages[1].content);
-      const candidate = supplied.stateCandidates.find(item => item.content === old.source.content);
-      assert.equal(candidate.preferenceClaim.scope.context, earlierScope.contextLabel);
-      assert.ok(!Object.hasOwn(supplied, 'omitted'));
-      assert.ok(!Object.hasOwn(supplied.memories[0], 'sourcesTruncated'));
-      assert.ok(!Object.hasOwn(candidate, 'reviewState'));
-      assert.ok(!Object.hasOwn(supplied.target, 'canonicalKey'));
-      assert.ok(supplied.stateCandidates.every(item => !Object.hasOwn(item, 'canonicalKey')));
-      assert.doesNotMatch(messages[0].content, /身份字段|婚恋状态/u);
-      const output = await stateFixtureOutput(request, [fresh], supplied);
-      output.stateMatch.supportingMemoryIds = confirmsScope ? [supplied.memories[0].id] : [];
-      Object.assign(output.analysis.results.timeScope.analyses[0], {
-        scopeKind: 'exact_object', scopeLabel: confirmsScope ? '不放糖的热茶' : '无糖热茶',
-        contextLabel: confirmsScope ? '深夜动笔' : '写稿时',
-      });
-      const tool = tools[0].function;
-      const packed = packedStateFixture(tool.parameters, output);
-      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{
-        type: 'function', function: { name: tool.name, arguments: JSON.stringify(packed) },
-      }] } }] });
-    },
-  });
-  const generator = Object.assign(async call => {
-    request = call;
-    const generation = await native(call);
-    validateMemoryTaskOutput(call, generation.output);
-    return generation;
-  }, native);
-  const result = await processStateAnalysisRequest({ repository, agentId: 'agent-test', requestId: fresh.request.id, generator });
-  if (confirmsScope) {
-    assert.equal(result.proposal?.action, 'reinforce', result.reason);
-    assert.equal(result.proposal.review_state, 'pending');
-    assert.equal(result.proposal.resultMemoryId, stored.id);
-    assert.deepEqual(repository.listPendingProvisionalMemories('agent-test'), []);
-    const memory = repository.getMemory(stored.id);
-    assert.equal(memory.content, old.source.content);
-    assert.deepEqual(memory.metadata.reportedStateDraft.preferenceClaim, stored.metadata.reportedStateDraft.preferenceClaim);
-  } else {
-    assert.equal(result.status, 'provisional-review');
-    assert.equal(result.reason, 'latest-direct-preference-does-not-prove-a-safe-transition');
-  }
-  assert.deepEqual(new Set(repository.listMemorySources(stored.id).map(source => source.id)),
-    new Set(confirmsScope ? [old.source.id, fresh.source.id] : [old.source.id]));
-});
-
-test('cross-family first stages share evidence on the provider wire and retain independent contracts and billing', async t => {
-  const fixtures = sharedStateRequests();
-  const f = fixtures[0]; t.after(() => f.database.close());
-  fixtures.push(setupRequest({ database: f.database, repository: f.repository, sharedEvidence: f,
-    suffix: '3', stateFamily: 'preference', targetLabel: '解谜游戏', batchId: f.request.batch_id,
-    eventFields: { content: '用户喜欢解谜游戏。' } }));
-  const calls = [], charges = [];
-  let current;
-  const native = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture', structuredOutputMode: 'strict-tool' },
-    fetchImpl: async (_url, { body }) => {
-      const payload = JSON.parse(body), material = JSON.parse(payload.messages[1].content), tool = payload.tools[0].function;
-      assert.equal(current.schemaName, 'memory-state-first-stage-batch-v1');
-      assert.equal(material.shared.sourceRecords.length, 1);
-      assert.equal(payload.messages[1].content.split(f.source.content).length - 1, 1, 'The shared source body is purchased once.');
-      assert.equal(Object.keys(material.tasks).length, 3);
-      assert.deepEqual(current.decodeOutput(material), JSON.parse(current.input), 'Shared fields and per-task references must round-trip exactly.');
-      assert.deepEqual(current.stateAnalysisTasks.map(task => task.stateFamily), ['goal', 'condition', 'preference']);
-      assertMemoryTaskRequest(current);
-      assert.throws(() => assertMemoryTaskRequest({ ...current, stateAnalysisTasks: current.stateAnalysisTasks.map((child, index) =>
-        index === 0 ? { ...child, stateFamily: 'condition' } : child) }), { code: 'MEMORY_TASK_SCHEMA_INVALID' });
-      const canonical = await stateFixtureOutput(current, fixtures, material);
-      const output = packedStateFixture(tool.parameters, canonical);
-      assert.ok(output.results.task1.analyses[0].judgments.targetIntent);
-      assert.equal(output.results.task3.analyses[0].judgments.behaviorConditions, null, 'No evidence remains an abstention.');
-      validateMemoryTaskOutput(current, current.decodeOutput(output));
-      return { ok: true, json: async () => ({ id: 'cross-family-receipt', model: 'fixture', usage: { prompt_tokens: 100, completion_tokens: 30 },
-        choices: [{ message: { tool_calls: [{ function: { name: tool.name, arguments: JSON.stringify(output) } }] } }] }) };
-    },
-  });
-  const generator = Object.assign(async request => { current = request; calls.push(request); return native(request); },
-    { supportsCombinedStateAnalysis: true, measureRequest: native.measureRequest });
-  const report = await withUsageRecorder(charge => charges.push(charge), () => processPendingStateAnalysisRequests({
-    repository: f.repository, agentId: 'agent-test', maxRequests: 3, generator, usageLedgerPath: path.join(os.tmpdir(), 'unused-state-ledger.jsonl'),
-  }));
-  assert.equal(calls.length, 1, JSON.stringify(report.results.map(result => ({ status: result.status, reason: result.reason }))));
-  assert.equal(report.selected, 3);
-  assert.ok(report.results.every(result => result.status === 'proposal-pending'), JSON.stringify(report.results.map(result => ({ status: result.status, reason: result.reason }))));
-  assert.equal(charges.length, 1);
-  assert.deepEqual(charges[0].metadata.stateAnalysisRequestIds, fixtures.map(item => item.request.id));
-  const runs = f.repository.listStateAnalysisRuns('agent-test', { limit: 100 });
-  assert.equal(runs.reduce((sum, run) => sum + Number(run.usage.prompt_tokens || 0), 0), 100);
-  for (const fixture of fixtures) {
-    const saved = f.repository.getStateAnalysisRequest('agent-test', fixture.request.id);
-    assert.equal(saved.status, 'completed');
-    assert.equal(saved.lease_owner, '');
-    assert.equal(saved.metadata.firstStage, undefined, 'Completed work releases its temporary recovery checkpoint.');
-  }
-});
-
-for (const failure of ['missing-task', 'invalid-source']) test(`cross-family partial success retries only the failed task: ${failure}`, async t => {
-  const fixtures = sharedStateRequests(), f = fixtures[0]; t.after(() => f.database.close());
-  const calls = [], charges = [];
-  const generator = Object.assign(async request => {
-    calls.push(request);
-    const output = await stateFixtureOutput(request, fixtures);
-    if (calls.length === 1) {
-      const failed = request.stateAnalysisTasks.find(task => task.stateFamily === 'condition').key;
-      if (failure === 'missing-task') delete output.results[failed];
-      else output.results[failed].analyses[0].sourceIds = ['unrelated-source'];
-    } else assert.equal(request.stateAnalysisRequestId, fixtures[1].request.id, 'A successful sibling cannot be regenerated.');
-    return { output, model: 'fixture', requestId: `partial-${calls.length}`, usage: { prompt_tokens: 100, completion_tokens: 30 } };
-  }, { supportsCombinedStateAnalysis: true });
-  const report = await withUsageRecorder(charge => charges.push(charge), () => processPendingStateAnalysisRequests({
-    repository: f.repository, agentId: 'agent-test', maxRequests: 2, generator, usageLedgerPath: path.join(os.tmpdir(), 'unused-state-ledger.jsonl'),
-  }));
-  assert.equal(calls.length, 2);
-  assert.deepEqual(report.results.map(result => result.automaticRetries), [0, 1]);
-  assert.ok(report.results.every(result => result.status === 'proposal-pending'));
-  assert.deepEqual(charges.map(charge => charge.requestId), ['partial-1', 'partial-2']);
-  assert.equal(f.repository.listStateAnalysisRuns('agent-test', { limit: 100 })
-    .reduce((sum, run) => sum + Number(run.usage.prompt_tokens || 0), 0), 200);
-  const goalRuns = f.repository.listStateAnalysisRuns('agent-test', { stateFamily: 'goal', limit: 100 });
-  assert.equal(goalRuns.filter(run => run.analyzer_role === 'target-intent').length, 1);
-});
-
-async function establishStateCandidates(fixtures) {
-  const memories = [];
-  for (const [index, fixture] of fixtures.entries()) {
-    const previous = setupRequest({ database: fixture.database, repository: fixture.repository, suffix: String(20 + index),
-      stateFamily: fixture.request.state_family, targetLabel: fixture.request.target_label,
-      content: fixture.request.state_family === 'goal' ? '我计划整理书单。' : '我最近工作很忙。', createdAt: '2026-07-09T02:00:00.000Z' });
-    const result = await processStateAnalysisRequest({ repository: fixture.repository, agentId: 'agent-test', requestId: previous.request.id,
-      generator: Object.assign(async request => ({ output: await stateFixtureOutput(request, [previous]), model: 'fixture' }), { supportsCombinedStateAnalysis: true }) });
-    assert.equal(result.status, 'proposal-pending', result.reason);
-    memories.push(resolveReportedStateProposal(fixture.repository, { agentId: 'agent-test', proposalId: result.proposal.id, action: 'accept' }).memory);
-  }
-  return memories;
-}
-
-test('cross-family matching binds each schema to its own candidates and keeps comparison calls separate', async t => {
-  const fixtures = sharedStateRequests(), f = fixtures[0]; t.after(() => f.database.close());
-  const candidates = await establishStateCandidates(fixtures);
-  const calls = [];
-  const generator = Object.assign(async request => {
-    calls.push(request);
-    if (request.stateAnalysisTasks) {
-      const input = JSON.parse(request.modelInput);
-      const candidateSets = request.stateAnalysisTasks.map(task => {
-        const schema = request.modelSchema.properties.results.properties[task.key].properties.stateMatch;
-        const matched = schema.anyOf.find(branch => branch.properties.resolution.enum.includes('matched'));
-        const expected = input.tasks[task.key].stateCandidates.map(item => item.id);
-        assert.deepEqual(matched.properties.candidateId.enum, expected);
-        return new Set(expected);
-      });
-      assert.ok([...candidateSets[0]].every(id => !candidateSets[1].has(id)), 'The two tasks cannot select each other\'s candidates.');
-      assertMemoryTaskRequest(request);
-    } else {
-      assert.equal(request.analyzerRole, 'current-relation');
-      const input = JSON.parse(request.modelInput);
-      assert.equal(Object.hasOwn(input, 'stateCandidates'), false);
-      assert.equal(input.currentState.title, f.request.target_label);
-    }
-    const output = await stateFixtureOutput(request, fixtures);
-    validateMemoryTaskOutput(request, output);
-    return { output, model: 'fixture' };
-  }, { supportsCombinedStateAnalysis: true });
-  const report = await processPendingStateAnalysisRequests({ repository: f.repository, agentId: 'agent-test', maxRequests: 2, generator });
-  assert.equal(calls.length, 2, JSON.stringify({ calls: calls.map(call => call.schemaName),
-    results: report.results.map(result => ({ status: result.status, reason: result.reason })),
-    runs: f.repository.listStateAnalysisRuns('agent-test', { limit: 100 }).map(run => ({ role: run.analyzer_role, error: run.error_message, rejected: run.rejected })) }));
-  assert.equal(report.results.length, 2);
-  for (const [index, fixture] of fixtures.entries()) {
-    const saved = f.repository.getStateAnalysisRequest('agent-test', fixture.request.id);
-    assert.equal(saved.metadata.stateIdentityResolution.candidateId, candidates[index].id);
-    assert.equal(saved.status, 'completed');
-  }
-});
-
-for (const changed of ['none', 'evidence', 'candidate']) test(`cross-family first-stage checkpoints resume after closing the database; changed ${changed}`, async t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'state-first-stage-restart-'));
-  let database = openMemoryDatabase(path.join(directory, 'memory.db'));
-  t.after(() => { database.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const fixtures = sharedStateRequests({ database }), f = fixtures[0];
-  const candidates = await establishStateCandidates(fixtures);
-  const comparisonEntered = Promise.withResolvers(), release = Promise.withResolvers(), controller = new AbortController();
-  const charges = [];
-  const generator = Object.assign(async request => {
-    if (!request.stateAnalysisTasks) {
-      comparisonEntered.resolve(); await release.promise;
-      controller.signal.throwIfAborted();
-    }
-    return { output: await stateFixtureOutput(request, fixtures), model: 'fixture', requestId: 'before-restart', usage: { prompt_tokens: 100, completion_tokens: 30 } };
-  }, { supportsCombinedStateAnalysis: true });
-  const pending = withUsageRecorder(charge => charges.push(charge), () => withEventSourceExecution(f.repository,
-    () => processPendingStateAnalysisRequests({ repository: f.repository, agentId: 'agent-test', maxRequests: 2, generator,
-      usageLedgerPath: path.join(directory, 'usage.jsonl') }), { signal: controller.signal }));
-  const rejected = assert.rejects(pending, { name: 'AbortError' });
-  await comparisonEntered.promise;
-  await new Promise(resolve => setImmediate(resolve));
-  const beforeStop = fixtures.map(fixture => f.repository.getStateAnalysisRequest('agent-test', fixture.request.id));
-  controller.abort(); release.resolve(); await rejected;
-  assert.ok(beforeStop[0].metadata.firstStage);
-  assert.equal(beforeStop[1].status, 'completed', JSON.stringify({ checkpoint: beforeStop[1].metadata.firstStage,
-    failures: beforeStop[1].metadata.failureHistory }));
-  database.close(); database = openMemoryDatabase(path.join(directory, 'memory.db'));
-  const repository = new MemoryRepository(database);
-  repository.recoverStateAnalysisRequests('agent-test', { force: true });
-  if (changed !== 'none') {
-    const memory = changed === 'evidence' ? f.memory : candidates[0];
-    repository.editMemoryManually({ agentId: 'agent-test', memoryId: memory.id,
-      patch: { content: memory.content + ' 这条记录已补充说明。' } });
-  }
-  const resumed = [];
-  const report = await withUsageRecorder(charge => charges.push(charge), () => processPendingStateAnalysisRequests({
-    repository, agentId: 'agent-test', maxRequests: 2, usageLedgerPath: path.join(directory, 'usage.jsonl'),
-    generator: Object.assign(async request => {
-      resumed.push(request);
-      return { output: await stateFixtureOutput(request, fixtures), model: 'fixture', requestId: 'after-restart', usage: { prompt_tokens: 40, completion_tokens: 10 } };
-    }, { supportsCombinedStateAnalysis: true }),
-  }));
-  assert.equal(report.selected, 1);
-  assert.deepEqual(resumed.map(request => request.analyzerRole), changed === 'none'
-    ? ['current-relation'] : ['combined-evidence', 'current-relation'], 'Only a checkpoint with unchanged evidence and candidates may be reused.');
-  assert.deepEqual(charges.map(charge => charge.requestId), changed === 'none'
-    ? ['before-restart', 'after-restart'] : ['before-restart', 'after-restart', 'after-restart']);
-  assert.equal(repository.getStateAnalysisRequest('agent-test', f.request.id).status, 'completed');
-  assert.equal(repository.getStateAnalysisRequest('agent-test', f.request.id).metadata.firstStage, undefined);
-  assert.equal(repository.listStateAnalysisRuns('agent-test', { stateFamily: 'condition', limit: 100 })
-    .filter(run => run.metadata.stateAnalysisRequestId === fixtures[1].request.id).length, 1);
-});
-
-for (const change of ['evidence', 'edit-and-restore', 'source-record', 'candidate']) test(`cross-family source checks isolate obsolete work and preserve one paid receipt: ${change}`, async t => {
-  const fixtures = sharedStateRequests(), f = fixtures[0]; t.after(() => f.database.close());
-  const candidates = await establishStateCandidates(fixtures);
-  const entered = Promise.withResolvers(), release = Promise.withResolvers(), charges = [];
-  let calls = 0;
-  const generator = Object.assign(async request => {
-    calls++; entered.resolve(); await release.promise;
-    return { output: await stateFixtureOutput(request, fixtures), model: 'fixture', requestId: 'obsolete-group', usage: { prompt_tokens: 100, completion_tokens: 30 } };
-  }, { supportsCombinedStateAnalysis: true });
-  const pending = withUsageRecorder(charge => charges.push(charge), () => processPendingStateAnalysisRequests({
-    repository: f.repository, agentId: 'agent-test', maxRequests: 2, generator, usageLedgerPath: path.join(os.tmpdir(), 'unused-state-ledger.jsonl'),
-  }));
-  await entered.promise;
-  const memory = change === 'candidate' ? candidates[0] : f.memory;
-  if (change === 'source-record') f.repository.upsertSource({ agentId: 'agent-test', sourceKind: f.source.source_kind,
-    externalId: f.source.external_id, content: '原始来源已更正。', speaker: f.source.speaker });
-  else f.repository.editMemoryManually({ agentId: 'agent-test', memoryId: memory.id, patch: { content: '记录有误，已更正。' } });
-  if (change === 'edit-and-restore') f.repository.editMemoryManually({ agentId: 'agent-test', memoryId: memory.id, patch: { content: memory.content } });
-  release.resolve();
-  const report = await pending;
   assert.equal(calls, 1);
-  assert.equal(charges.length, 1);
-  assert.equal(charges[0].requestId, 'obsolete-group');
-  for (const [index, result] of report.results.entries()) {
-    if (change === 'candidate' && index === 1) {
-      assert.equal(result.request.status, 'completed');
-      assert.equal(f.repository.listStateAnalysisRuns('agent-test', { stateFamily: 'condition', limit: 100 })
-        .filter(run => run.metadata.stateAnalysisRequestId === fixtures[index].request.id).length, 1);
-    }
-    else {
-      assert.equal(result.status, 'deferred');
-      assert.equal(result.reason, 'STATE_ANALYSIS_INPUT_CHANGED');
-      const saved = f.repository.getStateAnalysisRequest('agent-test', fixtures[index].request.id);
-      assert.equal(saved.metadata.firstStage, undefined);
-      assert.equal(saved.metadata.attemptCount || 0, 0);
-    }
-  }
-  assert.equal(f.repository.listStateAnalysisRuns('agent-test', { stateFamily: 'goal', limit: 100 })
-    .filter(run => run.metadata.stateAnalysisRequestId === f.request.id).length, 0);
-});
-
-for (const limit of ['request', 'judgments', 'truncation']) test(`cross-family batching splits complete tasks at the ${limit} boundary and records every receipt`, async t => {
-  const fixtures = sharedStateRequests(), f = fixtures[0]; t.after(() => f.database.close());
-  const calls = [], charges = [];
-  const generator = Object.assign(async request => {
-    calls.push(request);
-    const receipt = { model: 'fixture', requestId: `budget-${calls.length}`, usage: { prompt_tokens: 100, completion_tokens: 30 } };
-    if (request.stateAnalysisTasks && limit === 'truncation') throw Object.assign(new Error('Output truncated.'), receipt, { code: 'MAX_TOKENS' });
-    assert.equal(request.stateAnalysisTasks, undefined, 'A split must retain the original complete child task.');
-    return { ...receipt, output: await stateFixtureOutput(request, fixtures) };
-  }, { supportsCombinedStateAnalysis: true,
-    measureRequest: request => (request.modelInput || request.input).length + request.systemPrompt.length + JSON.stringify(request.modelSchema || request.schema).length });
-  const report = await withUsageRecorder(charge => charges.push(charge), () => processPendingStateAnalysisRequests({
-    repository: f.repository, agentId: 'agent-test', maxRequests: 2, generator, usageLedgerPath: path.join(os.tmpdir(), 'unused-state-ledger.jsonl'),
-    firstStageBatchOptions: limit === 'request' ? { maximumRequestCharacters: 1000 } : limit === 'judgments' ? { maximumJudgments: 3 } : {},
-  }));
-  assert.equal(calls.length, limit === 'truncation' ? 3 : 2);
-  assert.equal(charges.length, calls.length);
-  assert.equal(new Set(charges.map(charge => charge.requestId)).size, calls.length);
-  assert.deepEqual(calls.slice(-2).map(call => call.stateAnalysisRequestId), fixtures.map(fixture => fixture.request.id));
-  assert.ok(report.results.every(result => result.status === 'proposal-pending'));
-  assert.equal(report.automaticRetries, 0, 'Shrinking the transport batch is not a failed domain judgment.');
-});
-
-for (const replace of [false, true]) test(`cross-family groups own one Agent lane across connections; replacement ${replace}`, async t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'state-group-lease-'));
-  const database = openMemoryDatabase(path.join(directory, 'memory.db'));
-  const fixtures = sharedStateRequests({ database }), f = fixtures[0];
-  const peerDatabase = openMemoryDatabase(path.join(directory, 'memory.db')), peer = new MemoryRepository(peerDatabase);
-  t.after(() => { peerDatabase.close(); database.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const gates = [0, 1].map(() => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() }));
-  const charges = [], calls = [];
-  const run = (repository, index) => withUsageRecorder(charge => charges.push(charge), () => processPendingStateAnalysisRequests({
-    repository, agentId: 'agent-test', maxRequests: 2, usageLedgerPath: path.join(directory, 'usage.jsonl'),
-    generator: Object.assign(async request => {
-      calls.push(index); gates[index].entered.resolve(); await gates[index].release.promise;
-      return { output: await stateFixtureOutput(request, fixtures), model: 'fixture', requestId: `owner-${index}`, usage: { prompt_tokens: 100, completion_tokens: 30 } };
-    }, { supportsCombinedStateAnalysis: true }),
-  }));
-  const first = run(f.repository, 0); await gates[0].entered.promise;
-  const owners = fixtures.map(fixture => peer.getStateAnalysisRequest('agent-test', fixture.request.id).lease_owner);
-  assert.ok(owners[0]); assert.equal(owners[0], owners[1]);
-  if (replace) peerDatabase.prepare("UPDATE memory_state_analysis_requests SET lease_expires_at='2000-01-01T00:00:00Z'").run();
-  const second = run(peer, 1);
-  if (replace) await gates[1].entered.promise;
-  else assert.deepEqual((await second).results.map(result => result.status), ['deferred', 'deferred']);
-  const activeOwner = peer.getStateAnalysisRequest('agent-test', fixtures[0].request.id).lease_owner;
-  gates[0].release.resolve(); const original = await first;
-  if (replace) {
-    assert.ok(original.results.every(result => result.reason === 'STATE_ANALYSIS_LEASE_LOST'));
-    assert.equal(peer.getStateAnalysisRequest('agent-test', fixtures[0].request.id).lease_owner, activeOwner);
-    assert.equal(f.repository.listStateAnalysisRuns('agent-test', { limit: 100 }).length, 0);
-    gates[1].release.resolve();
-    assert.ok((await second).results.every(result => result.status === 'proposal-pending'));
-  } else assert.ok(original.results.every(result => result.status === 'proposal-pending'));
-  assert.equal(calls.length, replace ? 2 : 1);
-  assert.equal(charges.length, calls.length);
-  assert.ok(fixtures.every(fixture => !peer.getStateAnalysisRequest('agent-test', fixture.request.id).lease_owner));
-});
-
-test('cross-family scheduling respects earlier same-family tasks and distinct extraction boundaries', async t => {
-  const fixtures = sharedStateRequests(), f = fixtures[0]; t.after(() => f.database.close());
-  const nextGoal = setupRequest({ database: f.database, repository: f.repository, sharedEvidence: f,
-    suffix: '3', stateFamily: 'goal', targetLabel: '完成书单', batchId: f.request.batch_id,
-    eventFields: { content: '用户计划完成书单。' } });
-  const nextCondition = setupRequest({ database: f.database, repository: f.repository, sharedEvidence: f,
-    suffix: '4', stateFamily: 'condition', targetLabel: '工作繁忙', batchId: 'another-extraction-boundary' });
-  fixtures.push(nextGoal, nextCondition);
-  const calls = [];
-  const report = await processPendingStateAnalysisRequests({ repository: f.repository, agentId: 'agent-test', maxRequests: 4,
-    generator: Object.assign(async request => {
-      calls.push(request);
-      if (request.stateAnalysisRequestId === nextGoal.request.id) {
-        assert.equal(f.repository.getStateAnalysisRequest('agent-test', f.request.id).status, 'completed');
-      }
-      return { output: await stateFixtureOutput(request, fixtures), model: 'fixture' };
-    }, { supportsCombinedStateAnalysis: true }),
-  });
-  assert.equal(report.selected, 4);
-  assert.equal(calls.filter(call => call.stateAnalysisTasks).length, 1);
-  assert.deepEqual(calls[0].stateAnalysisTasks.map(task => task.stateAnalysisRequestId), fixtures.slice(0, 2).map(fixture => fixture.request.id));
-  assert.ok(calls.some(call => call.stateAnalysisRequestId === nextGoal.request.id && call.schemaName === 'memory-state-match-analysis-v1'),
-    'A later goal must see the completed earlier goal before matching.');
-  assert.ok(calls.some(call => call.stateAnalysisRequestId === nextCondition.request.id));
-});
-
-test('cross-family preparation failure releases the ready sibling and does not regenerate it', async t => {
-  const fixtures = sharedStateRequests(), f = fixtures[0]; t.after(() => f.database.close());
-  const calls = [];
-  const report = await processPendingStateAnalysisRequests({ repository: f.repository, agentId: 'agent-test', maxRequests: 2,
-    embeddingProvider: Object.assign(async text => {
-      if (text.includes('用户最近工作繁忙')) throw new Error('The condition embedding is temporarily unavailable.');
-      return { model: 'fixture-embedding', vector: [1, 0] };
-    }, { model: 'fixture-embedding', dimensions: 2 }),
-    generator: Object.assign(async request => {
-      calls.push(request.stateAnalysisRequestId);
-      return { output: await stateFixtureOutput(request, fixtures), model: 'fixture' };
-    }, { supportsCombinedStateAnalysis: true }),
-  });
-  assert.deepEqual(calls, [f.request.id]);
-  assert.deepEqual(report.results.map(result => result.status), ['proposal-pending', 'provisional-review']);
-  assert.deepEqual(report.results.map(result => result.automaticRetries), [0, 2]);
-  assert.ok(fixtures.every(fixture => !f.repository.getStateAnalysisRequest('agent-test', fixture.request.id).lease_owner));
-});
-
-test('state requests are claimed across connections and preserve the Agent analysis order', async t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'state-request-lease-'));
-  const database = openMemoryDatabase(path.join(directory, 'memory.db'));
-  const f = setupRequest({ database, stateFamily: 'goal' });
-  const peerDatabase = openMemoryDatabase(path.join(directory, 'memory.db'));
-  const peer = new MemoryRepository(peerDatabase);
-  t.after(() => { peerDatabase.close(); database.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const next = setupRequest({ database, repository: f.repository, suffix: '2', stateFamily: 'goal' });
-  const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  let calls = 0;
-  const base = combinedGoalGenerator(f, []);
-  const generator = Object.assign(async request => { calls++; entered.resolve(); await release.promise; return base(request); },
-    { supportsCombinedStateAnalysis: true });
-  const pending = processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test', requestId: f.request.id, generator });
-  await entered.promise;
-  const competing = [f.request.id, next.request.id].map(requestId =>
-    processStateAnalysisRequest({ repository: peer, agentId: 'agent-test', requestId, generator }));
-  const settled = Promise.allSettled([pending, ...competing]);
-  await new Promise(resolve => setImmediate(resolve));
-  release.resolve();
-  const results = await settled;
-  assert.equal(calls, 1, 'a concurrent maintenance pass must not purchase another analysis');
-  assert.equal(results[0].value.status, 'proposal-pending');
-  for (const result of results.slice(1)) assert.equal(result.value.status, 'deferred');
-  assert.equal(peer.getStateAnalysisRequest('agent-test', f.request.id).lease_owner, '');
-  assert.equal(peer.getStateAnalysisRequest('agent-test', next.request.id).status, 'pending');
-});
-
-test('expired state leases reject late results and keep the replacement worker claim', async t => {
-  const f = setupRequest({ stateFamily: 'goal' });
-  t.after(() => f.database.close());
-  const gates = [0, 1].map(() => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() }));
-  const base = combinedGoalGenerator(f, []);
-  const run = index => processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test', requestId: f.request.id,
-    generator: Object.assign(async request => { gates[index].entered.resolve(); await gates[index].release.promise; return base(request); },
-      { supportsCombinedStateAnalysis: true }) });
-  const original = run(0);
-  await gates[0].entered.promise;
-  f.database.prepare("UPDATE memory_state_analysis_requests SET lease_expires_at='2000-01-01T00:00:00.000Z'").run();
-  const replacement = run(1);
-  await gates[1].entered.promise;
-  const owner = f.repository.getStateAnalysisRequest('agent-test', f.request.id).lease_owner;
-  gates[0].release.resolve();
-  const obsolete = await original;
-  assert.equal(obsolete.status, 'deferred');
-  assert.equal(obsolete.reason, 'STATE_ANALYSIS_LEASE_LOST');
-  assert.equal(f.repository.getStateAnalysisRequest('agent-test', f.request.id).lease_owner, owner);
-  assert.equal(f.database.prepare('SELECT COUNT(*) AS n FROM memory_state_evidence_observations').get().n, 0);
-  gates[1].release.resolve();
-  assert.equal((await replacement).status, 'proposal-pending');
-});
-
-for (const change of ['edit', 'edit-and-restore', 'cancel']) test(`in-flight state analysis fences ${change} while retaining its paid receipt`, async t => {
-  const f = setupRequest({ stateFamily: 'goal', targetLabel: '整理书单', content: '我准备整理书单。' });
-  t.after(() => f.database.close());
-  const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  const controller = new AbortController(), charges = [];
-  const base = combinedGoalGenerator(f, []);
-  const generator = Object.assign(async request => { entered.resolve(); await release.promise;
-    return { ...await base(request), requestId: 'state-late-receipt' }; }, { supportsCombinedStateAnalysis: true });
-  const pending = withUsageRecorder(charge => charges.push(charge), () => withEventSourceExecution(f.repository,
-    () => processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test', requestId: f.request.id,
-      generator, usageLedgerPath: path.join(os.tmpdir(), 'unused-state-ledger.jsonl') }), { signal: controller.signal }));
-  const rejected = change === 'cancel' ? assert.rejects(pending, { name: 'AbortError' }) : null;
-  await entered.promise;
-  if (change === 'cancel') controller.abort();
+  assert.equal(previous.metadata.stateJudgmentResult.stateId, '');
+  assert.equal(previous.metadata.stateJudgmentResult.canonicalKey, previous.canonical_key);
+  assert.equal(later.metadata.stateIdentityResolution.resolution, 'matched');
+  assert.equal(later.canonical_key, previous.canonical_key);
+  const observations = root.repository.listStateEvidenceObservations(agentId, { canonicalKey: later.canonical_key,
+    stateFamily: config.stateFamily, qualifications: ['qualified'] });
+  assert.ok([root.memory.id, next.memory.id].every(id => observations.some(item => item.memory_id === id)));
+  assert.equal(observations.length, existing ? 3 : 2);
+  if (accumulates) assert.equal(later.metadata.outcome, 'accumulating');
   else {
-    f.repository.editMemoryManually({ agentId: 'agent-test', memoryId: f.memory.id, patch: { content: '这条记录写错了。' } });
-    if (change === 'edit-and-restore') f.repository.editMemoryManually({ agentId: 'agent-test', memoryId: f.memory.id,
-      patch: { content: f.memory.content } });
-  }
-  release.resolve();
-  if (rejected) await rejected;
-  else assert.equal((await pending).reason, 'STATE_ANALYSIS_INPUT_CHANGED');
-  assert.equal(charges.length, 1);
-  assert.equal(charges[0].requestId, 'state-late-receipt');
-  assert.equal(charges[0].usage.prompt_tokens, 100);
-  assert.equal(f.database.prepare('SELECT COUNT(*) AS n FROM memory_state_evidence_observations').get().n, 0);
-  assert.equal(f.database.prepare('SELECT COUNT(*) AS n FROM memory_reported_state_proposals').get().n, 0);
-  const current = f.repository.getStateAnalysisRequest('agent-test', f.request.id);
-  assert.equal(current.status, 'pending');
-  assert.equal(current.metadata.attemptCount || 0, 0, 'obsolete material is not a model failure or an automatic retry');
-  if (change === 'cancel') {
-    assert.ok(current.lease_owner, 'cancelled executions preserve the lease until recovery');
-    assert.equal(f.repository.recoverStateAnalysisRequests('agent-test', { force: true }).recovered, 1);
-  }
-  assert.equal((await processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test',
-    requestId: f.request.id, generator: combinedGoalGenerator(f, []) })).status, 'proposal-pending');
-});
-
-for (const language of ['zh', 'en']) test(`specialist fallback queues searchable evidence without provider retries: ${language}`, async t => {
-  const fixture = setupRequest({ content: language === 'en' ? 'I have always enjoyed puzzle games.' : '我一直很喜欢解谜游戏。' });
-  t.after(() => fixture.database.close());
-  let calls = 0;
-  const generator = async () => { calls += 1; throw new Error("Provider must not be called"); };
-  generator.supportsCombinedStateAnalysis = true;
-  generator.assertRequestBudget = () => { throw stateAnalysisBudgetError("Complete specialist material exceeds the token budget."); };
-  const report = await processPendingStateAnalysisRequests({ repository: fixture.repository, agentId: "agent-test",
-    generator, maxRequests: 10 });
-  assert.equal(calls, 0);
-  assert.equal(report.results[0].status, "provisional-review");
-  assert.equal(report.results[0].automaticRetries, 0);
-  assert.equal(report.results[0].attempts.length, 1);
-  assert.equal(fixture.repository.getMemory(fixture.memory.id).content, fixture.source.content);
-  const pending = fixture.repository.listPendingProvisionalMemories("agent-test");
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0].content, fixture.source.content);
-  const tasks = fixture.repository.listMaintenanceTasks('agent-test', { taskTypes: ['memory-embedding'] });
-  assert.equal(tasks.length, 1);
-  assert.deepEqual(tasks[0].payload.memoryIds, [pending[0].id]);
-  let embeddingCalls = 0;
-  const embeddingProvider = Object.assign(async () => {
-    embeddingCalls++;
-    return { model: 'fallback-test', vector: [1, 0] };
-  }, { model: 'fallback-test', dimensions: 2 });
-  const indexed = await runEmbeddingMaintenance({ repository: fixture.repository, agentId: 'agent-test', embeddingProvider });
-  assert.equal(indexed.status, 'completed');
-  assert.equal(embeddingCalls, 1);
-  assert.ok(fixture.repository.listEmbeddings('agent-test', 'fallback-test', { includeArchived: true })
-    .some(row => row.memory_id === pending[0].id));
-  assert.equal(fixture.repository.getMemory(pending[0].id).layer, 'provisional');
-  assert.equal(fixture.repository.listPendingProvisionalMemories('agent-test').length, 1);
-  assert.equal((await processPendingStateAnalysisRequests({ repository: fixture.repository, agentId: "agent-test",
-    generator, maxRequests: 10 })).selected, 0);
-  assert.equal((await runEmbeddingMaintenance({ repository: fixture.repository, agentId: 'agent-test', embeddingProvider })).selected, 0);
-  assert.equal(embeddingCalls, 1);
-});
-
-test('fallback evidence and its embedding task commit together', t => {
-  const fixture = setupRequest();
-  t.after(() => fixture.database.close());
-  const enqueue = fixture.repository.enqueueMaintenanceTask;
-  fixture.repository.enqueueMaintenanceTask = () => { throw new Error('Queue unavailable'); };
-  assert.throws(() => fallbackStateAnalysisToProvisionalReview({ repository: fixture.repository, request: fixture.request }),
-    /Queue unavailable/);
-  assert.equal(fixture.repository.getStateAnalysisRequest('agent-test', fixture.request.id).status, 'pending');
-  assert.equal(fixture.repository.listPendingProvisionalMemories('agent-test').length, 0);
-  assert.equal(fixture.database.prepare("SELECT COUNT(*) AS count FROM memory_nodes WHERE layer='provisional'").get().count, 0);
-  fixture.repository.enqueueMaintenanceTask = enqueue;
-  const result = fallbackStateAnalysisToProvisionalReview({ repository: fixture.repository, request: fixture.request });
-  assert.equal(result.request.status, 'completed');
-  assert.equal(fixture.repository.listMaintenanceTasks('agent-test', { taskTypes: ['memory-embedding'] }).length, 1);
-});
-
-test("oversized complete evidence snapshots enter review without repeated preparation", async t => {
-  const content = "完整原始材料".repeat(6000) + "尾部保留";
-  const fixture = setupRequest({ content });
-  t.after(() => fixture.database.close());
-  let calls = 0;
-  const result = await processStateAnalysisRequest({ repository: fixture.repository, agentId: "agent-test",
-    requestId: fixture.request.id, generator: async () => { calls += 1; } });
-  assert.equal(result.status, "provisional-review");
-  assert.match(result.reason, /budget/u);
-  assert.equal(calls, 0);
-  assert.equal(fixture.repository.getMemory(fixture.memory.id).content, content);
-  assert.equal(fixture.repository.listPendingProvisionalMemories("agent-test")[0].content, content);
-});
-
-test("processes a request-bound utterance into a pending reported preference proposal", async () => {
-  const fixture = setupRequest();
-  const beforeNodes = Number(
-    fixture.database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count,
-  );
-  const result = await processStateAnalysisRequest({
-    repository: fixture.repository,
-    agentId: "agent-test",
-    requestId: fixture.request.id,
-    generator: directPreferenceGenerator(fixture),
-  });
-  assert.equal(result.status, "proposal-pending");
-  assert.equal(result.request.status, "completed");
-  assert.equal(result.review.status, "ready");
-  assert.equal(result.review.representationLayer, "reported");
-  assert.equal(result.proposal.review_state, "pending");
-  assert.equal(result.proposal.state_family, "preference");
-  assert.equal(result.proposal.representation_layer, "reported");
-  assert.equal(result.proposal.metadata.stateAnalysisRequestId, fixture.request.id);
-  const draft = fixture.repository.getMemory(result.proposal.metadata.semanticMemoryId);
-  assert.equal(draft.metadata.stateAnalysisDraft, true);
-  assert.equal(draft.status, 'archived', 'The source narrative draft is not an additional active memory.');
-  assert.equal(draft.content, fixture.source.content);
-  assert.deepEqual(result.proposal.metadata.semanticMemorySnapshot, { title: draft.title, content: draft.content });
-  assert.equal(fixture.repository.listStateAnalysisRequests("agent-test", {
-    statuses: ["pending"],
-  }).length, 0);
-  assert.equal(fixture.repository.listReportedStateProposals("agent-test", {
-    reviewStates: ["pending"],
-    stateFamily: "preference",
-  }).length, 1);
-  assert.equal(
-    Number(fixture.database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count),
-    beforeNodes + 2,
-  );
-  fixture.database.close();
-});
-
-test('reprocessing a withdrawn preference leaves its source and creates no replacement memory', async t => {
-  const first = setupRequest();
-  t.after(() => first.database.close());
-  const { repository } = first;
-  const analyze = fixture => processStateAnalysisRequest({ repository, agentId: 'agent-test', requestId: fixture.request.id,
-    generator: directPreferenceGenerator(fixture) });
-  const created = await analyze(first);
-  const memoryId = created.proposal.resultMemoryId;
-  assert.equal(repository.getMemory(memoryId).status, 'active');
-  resolveReportedStateProposal(repository, { agentId: 'agent-test', proposalId: created.proposal.id, action: 'dismiss' });
-
-  const replay = setupRequest({ database: first.database, repository, sharedEvidence: first, suffix: '2' });
-  const analyzedAgain = await analyze(replay);
-  assert.equal(analyzedAgain.status, 'completed-without-proposal');
-  assert.equal(repository.getMemory(memoryId).status, 'deleted');
-  assert.equal(repository.getMemory(first.memory.id).content, first.source.content);
-  assert.equal(repository.listMemories('agent-test', { kinds: ['preference'] }).total, 0);
-  assert.deepEqual(repository.listPendingProvisionalMemories('agent-test'), []);
-});
-
-test("processes a request-bound explicit goal without rewriting the utterance provenance", async () => {
-  const fixture = setupRequest({
-    stateFamily: "goal",
-    targetLabel: "整理并发布记忆系统",
-  });
-  const result = await processStateAnalysisRequest({
-    repository: fixture.repository,
-    agentId: "agent-test",
-    requestId: fixture.request.id,
-    generator: directGoalGenerator(fixture),
-  });
-  assert.equal(result.status, "proposal-pending");
-  assert.equal(result.request.status, "completed");
-  assert.equal(result.review.status, "ready");
-  assert.equal(result.proposal.state_family, "goal");
-  assert.equal(result.proposal.representation_layer, "reported");
-  assert.equal(result.proposal.review_state, "pending");
-  assert.equal(fixture.repository.getMemory(fixture.memory.id).evidence_mode, "imported");
-  fixture.database.close();
-});
-
-test("combines related goal evidence and skips the external relation call when no current state exists", async () => {
-  const fixture = setupRequest({
-    stateFamily: "goal",
-    targetLabel: "整理并发布记忆系统",
-  });
-  const calls = [];
-  const result = await processStateAnalysisRequest({
-    repository: fixture.repository,
-    agentId: "agent-test",
-    requestId: fixture.request.id,
-    generator: combinedGoalGenerator(fixture, calls),
-  });
-  assert.equal(result.status, "proposal-pending");
-  assert.equal(calls.length, 1);
-  assert.equal(result.evaluation.runs.targetIntent.model, "test-combined-goal");
-  assert.equal(result.evaluation.runs.currentRelation.model, "local-deterministic-rule");
-  assert.equal(result.evaluation.analyses.currentRelation[0].relation, "no_current_state");
-  const totalPromptTokens = Object.values(result.evaluation.runs)
-    .reduce((sum, run) => sum + Number(run.usage?.prompt_tokens || 0), 0);
-  assert.equal(totalPromptTokens, 100);
-  fixture.database.close();
-});
-
-test("processes a request-bound explicit condition through the family-specific review", async () => {
-  const fixture = setupRequest({
-    stateFamily: "condition",
-    targetLabel: "最近需要持续加班",
-  });
-  const result = await processStateAnalysisRequest({
-    repository: fixture.repository,
-    agentId: "agent-test",
-    requestId: fixture.request.id,
-    generator: directConditionGenerator(fixture),
-  });
-  assert.equal(result.status, "proposal-pending");
-  assert.equal(result.review.status, "ready");
-  assert.equal(result.proposal.state_family, "condition");
-  assert.equal(result.proposal.representation_layer, "reported");
-  assert.equal(fixture.repository.getMemory(fixture.memory.id).evidence_mode, "imported");
-  fixture.database.close();
-});
-
-test("leaves a request pending when its family still lacks required structured target fields", async () => {
-  const fixture = setupRequest({
-    stateFamily: "identity",
-    targetLabel: "当前职业",
-  });
-  let calls = 0;
-  const result = await processStateAnalysisRequest({
-    repository: fixture.repository,
-    agentId: "agent-test",
-    requestId: fixture.request.id,
-    generator: async () => {
-      calls += 1;
-      return { output: { analyses: [] } };
-    },
-  });
-  assert.equal(result.status, "unsupported");
-  assert.equal(result.request.status, "pending");
-  assert.equal(calls, 0);
-  fixture.database.close();
-});
-
-test("dispatches every label-complete reported family without inventing missing evidence", async () => {
-  for (const stateFamily of [
-    "goal",
-    "value",
-    "capability",
-    "self_concept",
-    "condition",
-    "habit",
-    "disposition",
-  ]) {
-    const fixture = setupRequest({
-      stateFamily,
-      targetLabel: `测试目标-${stateFamily}`,
-    });
-    let calls = 0;
-    const result = await processStateAnalysisRequest({
-      repository: fixture.repository,
-      agentId: "agent-test",
-      requestId: fixture.request.id,
-      generator: async ({ analyzerRole }) => {
-        calls += 1;
-        return {
-          output: { analyses: [] },
-          model: `test-${analyzerRole}`,
-          metadata: { provider: "test" },
-        };
-      },
-    });
-    assert.equal(result.status, "provisional-review", stateFamily);
-    assert.equal(result.request.status, "completed", stateFamily);
-    assert.equal(result.review.status, "skipped", stateFamily);
-    assert.ok(calls > 0, stateFamily);
-    assert.equal(fixture.repository.listReportedStateProposals("agent-test").length, 0);
-    fixture.database.close();
+    const state = root.repository.getMemory(stored.proposal.resultMemoryId);
+    assert.equal(state.canonical_key, previous.canonical_key);
+    assert.equal(stored.proposal.review_state, 'pending');
+    const sources = root.repository.listMemorySources(state.id).map(source => source.id);
+    assert.ok(sources.includes(next.source.id));
+    assert.ok(!sources.includes(root.source.id));
+    if (existing) assert.equal(state.id, existing);
   }
 });
 
-test("dispatches structured-target reported families without inventing missing evidence", async () => {
-  for (const [stateFamily, targetSpec] of Object.entries({
-    identity: {
-      identityField: "occupation",
-      fieldCardinality: "multi_item",
-    },
-    belief: {
-      objectRole: "world",
-      objectKey: "",
-      objectLabel: "鱼是否好吃",
-    },
-    relationship: {
-      counterpartRole: "agent",
-      counterpartKey: "agent-test",
-      counterpartLabel: "Agent",
-      direction: "holder_to_counterpart",
-    },
-    affective_association: {
-      triggerRole: "other",
-      triggerKey: "place:science-museum",
-      triggerLabel: "科技馆",
-    },
-  })) {
-    const fixture = setupRequest({
-      stateFamily,
-      targetLabel: `测试目标-${stateFamily}`,
-      targetSpec,
-    });
-    let calls = 0;
-    const result = await processStateAnalysisRequest({
-      repository: fixture.repository,
-      agentId: "agent-test",
-      requestId: fixture.request.id,
-      generator: async ({ analyzerRole }) => {
-        calls += 1;
-        return {
-          output: { analyses: [] },
-          model: `test-${analyzerRole}`,
-          metadata: { provider: "test" },
-        };
-      },
-    });
-    assert.equal(result.status, "provisional-review", stateFamily);
-    assert.equal(result.request.status, "completed", stateFamily);
-    assert.equal(result.review.status, "skipped", stateFamily);
-    assert.ok(calls > 0, stateFamily);
-    assert.equal(fixture.repository.listReportedStateProposals("agent-test").length, 0);
-    fixture.database.close();
-  }
+for (const [family, operation, phase, cue] of [
+  ['goal', 'complete', 'completed', { intent: 'commitment', phase: 'completed', change: 'complete' }],
+  ['goal', 'cancel', 'cancelled', { intent: 'commitment', phase: 'cancelled' }],
+  ['condition', 'end', 'ended', { change: 'end' }],
+]) test(`a past self-report can ${operation} an existing ${family} without creating a past-only state`, async t => {
+  const config = { stateFamily: family, targetLabel: family === 'goal' ? '交参赛照片' : '夜班安排' };
+  const root = setupRequest({ ...config, content: family === 'goal' ? '我答应交参赛照片。' : '我现在得上夜班。' });
+  t.after(() => root.database.close());
+  const initial = await judgeOne(root, () => ({ row: family === 'goal' ? { intent: 'commitment' } : {} }));
+  const next = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z',
+    content: { complete: '我昨天把参赛照片交完了。', cancel: '我昨天把交照片的安排取消了。', end: '我昨天结束了夜班。' }[operation] });
+  const closed = await judgeOne(next, task => matchCurrent(task, { ...cue, time: 'past', value: '' }));
+  assert.equal(closed.proposal?.action, operation);
+  assert.equal(closed.proposal.review_state, 'pending');
+  const current = root.repository.getMemory(initial.proposal.resultMemoryId);
+  assert.equal(current.state_phase, phase);
+  assert.equal(current.status, 'superseded');
+  const historical = add(root, { ...config, suffix: '3', sourceAt: '2026-07-12T14:00:00Z', content: '我几年前有过另一个安排。' });
+  const skipped = await judgeOne(historical, () => ({ row: { time: 'past', change: 'update' } }));
+  assert.equal(skipped.proposal, null);
+  assert.equal(skipped.review.reason, 'no-qualified-direct-state-evidence');
 });
 
-for (const [label, content] of [
-  ['flowers', 'Flowers always remind me of my wedding and bring me joy.'],
-  ['花朵', '看到花朵总让我想起婚礼，心里很开心。'],
-]) test(`world affective triggers retain object identity through reported-state acceptance: ${label}`, async t => {
-  const f = setupRequest({ stateFamily: 'affective_association', targetLabel: label, content,
-    targetSpec: { triggerRole: 'world', triggerKey: '', triggerLabel: label } });
-  t.after(() => f.database.close());
-  let calls = 0;
-  const generator = Object.assign(async request => {
-    calls++;
-    assertMemoryTaskRequest(request);
-    const common = { memoryId: f.memory.id, sourceIds: [f.source.id], confidence: 0.95, rationale: 'Direct self report.' };
-    const output = { results: {
-      triggerEmotion: { analyses: [{ ...common, targetMatch: 'exact', triggerType: 'object',
-        triggerLabel: label, emotionLabel: 'joy', valence: 'positive', intensity: 'medium' }] },
-      experiencerAttribution: { analyses: [{ ...common, experiencerMatch: 'yes', attribution: 'explicit_self_report' }] },
-      associationBasis: { analyses: [{ ...common, associationType: 'explicit_trigger_link', causality: 'explicit', recurrence: 'repeated_claim' }] },
-      timeRevision: { analyses: [{ ...common, stateTime: 'current', changeCue: 'none' }] },
-    } };
-    validateMemoryTaskOutput(request, output);
-    return { output, model: 'test-world-trigger' };
-  }, { supportsCombinedStateAnalysis: true });
-  const result = await processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test',
-    requestId: f.request.id, generator });
-  assert.equal(result.status, 'proposal-pending', JSON.stringify(result));
-  assert.equal(calls, 1);
-  assert.equal(result.proposal.draft.affectiveClaim.trigger.role, 'world');
-  assert.equal(result.proposal.draft.affectiveClaim.trigger.key, '');
-  const accepted = resolveReportedStateProposal(f.repository, { agentId: 'agent-test',
-    proposalId: result.proposal.id, action: 'accept' });
-  assert.equal(accepted.memory.metadata.reportedStateDraft.affectiveClaim.trigger.label, label);
-  assert.equal(accepted.memory.metadata.reportedStateDraft.affectiveClaim.activationBiasStatus, 'disabled');
-  const second = setupRequest({ database: f.database, repository: f.repository, suffix: 'world-music',
-    stateFamily: 'affective_association', targetLabel: 'music', content: 'Music makes me feel peaceful.',
-    targetSpec: { triggerRole: 'world', triggerKey: '', triggerLabel: 'music' } });
-  const embeddingProvider = Object.assign(async () => ({ model: 'test-world-embedding', vector: [1, 0] }),
-    { model: 'test-world-embedding', dimensions: 2 });
-  const context = await prepareStateMemoryCandidates({ repository: f.repository, request: second.request, embeddingProvider });
-  assert.equal(context.candidates.some(candidate => candidate.canonicalKey === result.proposal.canonical_key), false);
-  assert.throws(() => normalizeStateAnalysisTargetSpec('affective_association', {
-    triggerRole: 'world', triggerKey: 'person-id', triggerLabel: label,
-  }), /targetSpec/);
-  assert.throws(() => normalizeStateAnalysisTargetSpec('affective_association', {
-    triggerRole: 'user', triggerKey: '', triggerLabel: 'User',
-  }), /targetSpec/);
-});
+for (const [family, change, phase, incompatible] of [
+  ['identity', 'end', 'retired', ''], ['goal', 'complete', 'completed', 'cancel'], ['goal', 'cancel', 'cancelled', 'complete'],
+]) test(`past judgments preserve closed ${phase} states and reinforce only the same closure`, async t => {
+  const identity = family === 'identity';
+  const config = identity
+    ? { stateFamily: family, targetLabel: '职业', targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } }
+    : { stateFamily: family, targetLabel: '交参赛照片' };
+  const root = setupRequest({ ...config, content: identity ? '我现在做夜班客服。' : '我答应交参赛照片。' });
+  t.after(() => root.database.close());
+  const goal = identity ? {} : { intent: 'commitment' };
+  const initial = await judgeOne(root, () => ({ row: { ...goal, value: identity ? '夜班客服' : '交参赛照片' } }));
+  const memoryId = initial.proposal.resultMemoryId;
+  const endText = identity ? '我昨天已经辞去了夜班客服工作。'
+    : change === 'complete' ? '我昨天已经交完了照片。' : '我昨天取消了交照片的计划。';
+  const close = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z', content: endText });
+  await judgeOne(close, task => matchCurrent(task, { ...goal, time: 'past', change }));
+  const before = root.repository.getMemory(memoryId);
+  assert.equal(before.state_phase, phase);
+  assert.equal(before.status, 'superseded');
 
-test("processes only the explicitly bounded number of supported pending requests", async () => {
-  const first = setupRequest({
-    suffix: "1",
-    createdAt: "2026-07-11T02:01:00.000Z",
-  });
-  const second = setupRequest({
-    database: first.database,
-    repository: first.repository,
-    suffix: "2",
-    targetLabel: "科幻小说",
-    createdAt: "2026-07-11T02:02:00.000Z",
-  });
-  const fixtures = new Map([
-    [first.request.id, first],
-    [second.request.id, second],
-  ]);
-  const result = await processPendingStateAnalysisRequests({
-    repository: first.repository,
-    agentId: "agent-test",
-    maxRequests: 1,
-    generator: (input) => directPreferenceGenerator(fixtures.get(input.stateAnalysisRequestId))(input),
-  });
-  assert.equal(result.status, "completed");
-  assert.equal(result.selected, 1);
-  assert.equal(result.counts["proposal-pending"], 1);
-  assert.equal(first.repository.getStateAnalysisRequest("agent-test", first.request.id).status, "completed");
-  assert.equal(first.repository.getStateAnalysisRequest("agent-test", second.request.id).status, "pending");
-  first.database.close();
-});
+  const repeat = add(root, { ...config, suffix: '3', sourceAt: '2026-07-12T14:00:00Z', content: endText });
+  const reinforced = await judgeOne(repeat, task => matchCurrent(task, { ...goal, time: 'past', change }));
+  assert.equal(reinforced.automaticApplication?.resolution?.status, 'reinforced');
+  assert.equal(reinforced.proposal?.resultMemoryId, memoryId);
+  assert.ok(root.repository.listMemorySources(memoryId).some(source => source.id === repeat.source.id));
 
-test("retries a failed specialist three times, then routes it to review without blocking peers", async () => {
-  const first = setupRequest({
-    suffix: "1",
-    createdAt: "2026-07-11T02:01:00.000Z",
-  });
-  const second = setupRequest({
-    database: first.database,
-    repository: first.repository,
-    suffix: "2",
-    targetLabel: "科幻小说",
-    createdAt: "2026-07-11T02:02:00.000Z",
-  });
-  const fixtures = new Map([
-    [first.request.id, first],
-    [second.request.id, second],
-  ]);
-  const attemptIdentities = new Set();
-  const run = () => processPendingStateAnalysisRequests({
-      repository: first.repository,
-      agentId: "agent-test",
-      maxRequests: 10,
-      generator: (input) => {
-        attemptIdentities.add(`${input.stateAnalysisRequestId}:${input.stateAnalysisAttempt}`);
-        return directPreferenceGenerator(
-        fixtures.get(input.stateAnalysisRequestId),
-        { failRole: input.stateAnalysisRequestId === first.request.id ? "time-scope" : "" },
-      )(input);
-      },
-    });
-  const result = await run();
-  assert.equal(result.status, "completed");
-  assert.equal(result.selected, 2);
-  assert.equal(result.counts["provisional-review"], 1);
-  assert.equal(result.counts["proposal-pending"], 1);
-  assert.equal(result.automaticRetries, 2);
-  assert.deepEqual([...attemptIdentities].filter(id => id.startsWith(`${first.request.id}:`)),
-    [1, 2, 3].map(attempt => `${first.request.id}:${attempt}`));
-  assert.equal(first.repository.getStateAnalysisRequest("agent-test", second.request.id).status, "completed");
-  const failedRequest = first.repository.getStateAnalysisRequest("agent-test", first.request.id);
-  assert.equal(failedRequest.status, "completed");
-  assert.equal(failedRequest.metadata.attemptCount, 3);
-  assert.equal(failedRequest.metadata.failureHistory.length, 3);
-  assert.deepEqual(
-    failedRequest.metadata.failureHistory.map((failure) => failure.details.stage),
-    ["specialist-analysis", "specialist-analysis", "specialist-analysis"],
-  );
-  assert.equal(first.repository.listStateAnalysisRequests("agent-test", {
-    statuses: ["pending"],
-    representationLayer: "inferred",
-  }).length, 0);
-  first.database.close();
-});
-
-test("output token exhaustion is recorded once and sent to review without automatic retries", async () => {
-  const fixture = setupRequest();
-  let calls = 0;
-  const diagnostics = { maxOutputTokens: 65536, usage: { outputTokens: 65536, reasoningTokens: 64000 } };
-  const generator = async () => {
-    calls++;
-    throw Object.assign(new Error('Output protection reached'), { code: 'MAX_TOKENS', diagnostics,
-      usage: { prompt_tokens: 100, completion_tokens: 65536 }, model: 'fixture', requestId: 'truncated-state-request' });
+  const matchClosed = (task, data, row, overlap = 'exact') => {
+    const ref = task.candidateIds.find(id => data.candidates.some(candidate => candidate.id === id && candidate.current?.statePhase === phase));
+    assert.ok(ref);
+    return { matchRef: ref, row, links: [{ from: task.memoryIds[0], to: ref, relation: 'replaces', overlap }] };
   };
-  generator.supportsCombinedStateAnalysis = true;
-  const run = () => processPendingStateAnalysisRequests({ repository: fixture.repository,
-    agentId: 'agent-test', maxRequests: 10, generator });
-  const result = await run();
-  assert.equal(calls, 1);
-  assert.equal(result.automaticRetries, 0);
-  assert.equal(result.sentToReview, 1);
-  const request = fixture.repository.getStateAnalysisRequest('agent-test', fixture.request.id);
-  assert.equal(request.metadata.attemptCount, 1);
-  assert.equal(request.metadata.failureHistory[0].details.errorCode, 'MAX_TOKENS');
-  assert.deepEqual(request.metadata.failureHistory[0].details.providerDiagnostics, diagnostics);
-  assert.equal(fixture.repository.listPendingProvisionalMemories('agent-test')[0].content, fixture.source.content);
-  const runs = fixture.repository.listStateAnalysisRuns('agent-test', { limit: 100 });
-  assert.equal(runs.reduce((sum, row) => sum + Number(row.usage?.prompt_tokens || 0), 0), 100);
-  assert.equal(runs.reduce((sum, row) => sum + Number(row.usage?.completion_tokens || 0), 0), 65536);
-  assert.ok(runs.some(row => row.model === 'fixture' && row.request_id === 'truncated-state-request'));
-  await run();
-  assert.equal(calls, 1);
-  fixture.database.close();
+  if (incompatible) {
+    const contradictory = add(root, { ...config, suffix: '4', sourceAt: '2026-07-13T14:00:00Z',
+      content: incompatible === 'complete' ? '刚想起来，我前天其实交过照片。' : '我前天其实取消过交照片的安排。' });
+    const ignored = await judgeOne(contradictory, (task, data) => matchClosed(task, data, { ...goal, time: 'past', change: incompatible }));
+    assert.equal(ignored.request.status, 'completed', ignored.reason);
+    assert.equal(ignored.proposal, null);
+  }
+
+  const history = add(root, { ...config, suffix: '5', sourceAt: '2026-07-14T14:00:00Z',
+    content: identity ? '以前我做过夜班客服，那时候挺累。' : '之前准备参赛照片时，我改过交稿时间。' });
+  const ignored = await judgeOne(history, (task, data) => matchClosed(task, data, { ...goal, time: 'past', change: 'update' }, 'partial'));
+  assert.equal(ignored.request.status, 'completed', ignored.reason);
+  assert.equal(ignored.proposal, null);
+  assert.equal(root.repository.getCurrentCanonicalMemory({ agentId, subjectRole: 'user', subjectKey: 'user',
+    canonicalKey: before.canonical_key, stateFamily: family, representationLayer: 'reported' }), null);
+  const after = root.repository.getMemory(memoryId);
+  assert.deepEqual([after.status, after.state_phase, after.valid_to], [before.status, before.state_phase, before.valid_to]);
 });
 
-test("keeps base evidence and routes a required specialist failure to review after three attempts", async () => {
-  const fixture = setupRequest();
-  const run = () => processStateAnalysisRequest({
-      repository: fixture.repository,
-      agentId: "agent-test",
-      requestId: fixture.request.id,
-      generator: directPreferenceGenerator(fixture, { failRole: "time-scope" }),
-    });
-  const first = await run();
-  const second = await run();
-  const result = await run();
-  assert.equal(first.status, "retry-pending");
-  assert.equal(second.status, "retry-pending");
-  assert.equal(result.status, "provisional-review");
-  assert.equal(result.request.status, "completed");
-  assert.equal(result.attemptCount, 3);
-  assert.deepEqual(result.evaluation.failedRoles, ["timeScope"]);
-  assert.equal(fixture.repository.listReportedStateProposals("agent-test").length, 0);
-  const pending = fixture.repository.listPendingProvisionalMemories("agent-test");
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0].content, fixture.source.content);
-  const decision = fixture.repository.getIngestionDecisionByBatchCandidate(
-    "agent-test",
-    fixture.request.batch_id,
-    fixture.request.candidate_index,
-  );
-  assert.equal(decision.decision, "review");
-  assert.equal(decision.review_state, "pending");
-  assert.equal(decision.provisional_memory_id, pending[0].id);
-  fixture.database.close();
-});
-
-for (const evidenceMode of ["observed", "inferred"]) test(`analyzes ${evidenceMode} condition evidence without turning it into a self-report`, async t => {
-  const f = setupRequest({ stateFamily: "condition", evidenceMode, representationLayer: "inferred",
-    content: evidenceMode === "observed" ? "Her hands were visibly shaking." : "She may be feeling anxious." });
-  t.after(() => f.database.close());
-  f.database.prepare("UPDATE memory_nodes SET subject_role=?, subject_key=? WHERE id=?").run("agent", "agent-test", f.memory.id);
-  f.database.prepare("UPDATE memory_actor_roles SET actor_role=?, actor_key=? WHERE memory_id=? AND role='speaker'").run("agent", "agent-test", f.memory.id);
-  let calls = 0;
-  const result = await processStateAnalysisRequest({ repository: f.repository, agentId: "agent-test", requestId: f.request.id,
-    generator: async request => {
-      calls++;
-      const output = { analyses: [{ memoryId: f.memory.id, sourceIds: [f.source.id], confidence: 0.8, rationale: "Source-limited observation.",
-        targetMatch: "exact", matchedLabel: "Shaking hands", conditionPresence: "present", conditionKind: "health", effect: "none",
-        temporality: "current", evidenceBasis: evidenceMode === "observed" ? "direct_observation" : "inferred",
-        scopeLabel: "This conversation", revisionCue: "none" }] };
-      validateMemoryTaskOutput(request, output); return { output };
+test('a qualified earlier observation replaces an existing identity and keeps the model audit', async t => {
+  const config = { stateFamily: 'identity', targetLabel: '职业', targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } };
+  const root = setupRequest({ ...config, content: '我现在做夜班客服。' });
+  t.after(() => root.database.close());
+  const initial = await judgeOne(root, () => ({ row: { value: '夜班客服' } }));
+  const peer = add(root, { ...config, suffix: '8', sourceAt: '2026-07-13T14:00:00Z', content: '离职后我稍微休息一下。' });
+  const next = add(root, { ...config, suffix: '2', sourceAt: '2026-07-12T14:00:00Z', content: '我昨晚已经辞掉夜班客服了。',
+    additionalEvidence: [peer] });
+  const result = await processStateAnalysisRequest({ repository: root.repository, agentId, requestId: next.request.id,
+    generator: async call => {
+      const generated = stateJudgmentFixture(call, task => matchCurrent(task, { value: '已辞去夜班客服', time: 'past', change: 'update' }, 'partial'));
+      Object.assign(generated.output.results[0].observations[1], { time: 'current', change: 'none', value: '暂时休息' });
+      return generated;
     } });
-  assert.equal(result.status, "provisional-review", JSON.stringify(result));
-  assert.equal(result.request.status, "completed");
-  assert.equal(calls, 1);
-  const memory = f.repository.getMemory(result.provisional.id);
-  assert.equal(memory.evidence_mode, evidenceMode);
-  assert.equal(memory.representation_layer, evidenceMode === "inferred" ? "inferred" : "unspecified");
-  assert.ok(f.repository.listPendingProvisionalMemories("agent-test").some(item => item.id === memory.id));
-  assert.equal(memory.metadata.evidenceAnalysis.stateFormation, "not-established");
-  assert.equal(result.merged.observations.length, 1);
-  assert.equal(result.merged.observations[0].qualification, evidenceMode === "observed" ? "qualified" : "unresolved");
-  assert.equal(f.repository.listReportedStateProposals("agent-test").length, 0);
+  assert.equal(result.proposal?.action, 'supersede');
+  assert.equal(root.repository.getMemory(initial.proposal.resultMemoryId).status, 'superseded');
+  assert.equal(readReportedStateDraft(root.repository.getMemory(result.proposal.resultMemoryId)).identityClaim.valueText, '已辞去夜班客服');
+  const output = root.repository.getStateAnalysisRun(agentId, result.evaluation.runs.judgment.id).output;
+  assert.deepEqual(output.match, { resolution: 'matched', candidateId: initial.proposal.resultMemoryId });
+  assert.deepEqual(output.links, [{ from: next.memory.id, to: { candidateId: initial.proposal.resultMemoryId }, relation: 'replaces', overlap: 'partial' }]);
+  assert.deepEqual(output.observations.map(row => [row.modelBasis, row.modelVerdict]), [['self_report', 'assertion'], ['self_report', 'assertion']]);
 });
 
-for (const [stateFamily, kind, targetSpec] of [
-  ["goal", "plan", {}],
-  ["value", "belief_state", {}],
-  ["capability", "fact", {}],
-  ["self_concept", "belief_state", {}],
-  ["identity", "fact", { identityField: "occupation", fieldCardinality: "multi_item" }],
-  ["belief", "belief_state", { objectRole: "world", objectKey: "", objectLabel: "鱼是否好吃" }],
-  ["relationship", "relationship", { counterpartRole: "agent", counterpartKey: "agent-test",
-    counterpartLabel: "Suzu", direction: "holder_to_counterpart" }],
-  ["affective_association", "belief_state", { triggerRole: "other", triggerKey: "place:museum", triggerLabel: "博物馆" }],
-]) {
-  for (const untrusted of [false, true]) test(`${stateFamily} receives complete evidence and current state (untrusted time=${untrusted})`, async (t) => {
-    const content = "讨论中的背景。".repeat(1600) + "最后更正：我已经取消了，前面的打算不再有效。";
-    const previous = "旧状态的适用背景。".repeat(600) + "但仅适用于休假期间。";
-    const fixture = setupRequest({ stateFamily, targetSpec, content });
-    t.after(() => fixture.database.close());
-    fixture.repository.upsertMemory({
-      id: `current-${stateFamily}`, agentId: "agent-test", kind, layer: "semantic",
-      content: previous, subjectRole: "user", subjectKey: "user",
-      canonicalKey: fixture.request.canonical_key, stateFamily, statePhase: "active",
-      representationLayer: "reported", reality: "real", evidenceMode: "explicit",
-      temporalState: "current", knownAt: "2026-07-01T08:00:00.000Z",
-    });
-    if (untrusted) {
-      fixture.database.prepare("UPDATE source_records SET occurred_at=?, known_at=?, metadata_json=? WHERE id=?")
-        .run('2000-01-02T12:00:00Z', '2000-01-02T12:00:00Z', JSON.stringify({ sourceTimeKnown: false }), fixture.source.id);
-      fixture.database.prepare("UPDATE memory_nodes SET event_start=?, known_at=?, metadata_json=? WHERE id IN (?, ?)")
-        .run('2000-01-02T12:00:00Z', '2000-01-02T12:00:00Z', JSON.stringify({ sourceTimeKnown: false }), fixture.memory.id, `current-${stateFamily}`);
-    }
-    const snapshots = [];
-    await processStateAnalysisRequest({
-      repository: fixture.repository, agentId: "agent-test", requestId: fixture.request.id,
-      generator: async request => {
-        const snapshot = JSON.parse(request.input.slice(request.input.indexOf("{")));
-        snapshots.push(snapshot);
-        return { output: request.stateMatchAnalysisTask ? {
-          stateMatch: { resolution: 'matched', candidateId: 'current-' + stateFamily,
-            rationale: 'The fixture supplies this same state for the fixed target.' }, analysis: { analyses: [] },
-        } : { analyses: [] }, model: "test-complete-evidence" };
-      },
-    });
-    // Assert outside the generator: production catches provider failures.
-    assert.ok(snapshots.length > 1);
-    assert.ok(snapshots.slice(1).every(snapshot => snapshot.currentState?.id === "current-" + stateFamily));
-    for (const snapshot of snapshots) {
-      assert.equal(snapshot.memories[0].content, content);
-      assert.equal(snapshot.sourceRecords[0].content, content);
-      const current = snapshot.currentState || snapshot.stateCandidates.find(candidate => candidate.id === 'current-' + stateFamily);
-      assert.equal(current.content, previous);
-      if (untrusted) {
-        assert.doesNotMatch(JSON.stringify(snapshot), /2000-01-02/);
-        assert.equal(current.knownAt, null);
-        assert.equal(snapshot.sourceRecords[0].occurredAt, null);
-        assert.equal(snapshot.memories[0].contextBasis, 'unknown');
-      }
-    }
-  });
-}
-
-for (const content of ['我以前喜欢解谜游戏。', 'I used to like puzzle games.']) {
-  test('preserves the source of a historical statement when no current state is established: ' + content, async t => {
-    const f = setupRequest({ content });
-    t.after(() => f.database.close());
-    const base = directPreferenceGenerator(f);
-    const generator = async request => {
-      const result = await base(request);
-      if (request.analyzerRole === 'time-scope') result.output.analyses[0].stateTime = 'historical';
-      return result;
-    };
-    const result = await processStateAnalysisRequest({ repository: f.repository,
-      agentId: 'agent-test', requestId: f.request.id, generator });
-    assert.equal(result.status, 'provisional-review');
-    assert.equal(result.provisional.evidence_mode, 'explicit');
-    assert.equal(result.provisional.metadata.epistemicStatus, 'source_record');
-    assert.equal(result.provisional.representation_layer, 'unspecified');
-    const sources = f.repository.listMemorySources(result.provisional.id);
-    assert.deepEqual(sources.map(source => source.authority), ['subject_firsthand']);
-    assert.equal(f.repository.listReportedStateProposals('agent-test').length, 0);
-  });
-}
-
-for (const failRole of ['behavior-conditions', 'sharing-affect']) test(`direct expression stays usable when the unrelated ${failRole} role fails`, async t => {
-  const f = setupRequest();
-  t.after(() => f.database.close());
-  const result = await processStateAnalysisRequest({ repository: f.repository, agentId: 'agent-test',
-    requestId: f.request.id, generator: directPreferenceGenerator(f, { failRole }) });
-  assert.equal(result.status, 'proposal-pending');
-  assert.equal(result.evaluation.status, 'partial');
-  assert.equal(result.proposal.draft.preferenceClaim.polarity, 'positive');
+for (const family of ['identity', 'relationship']) test(`${family} applies an ongoing setting effective today and retains deferred plans as evidence`, async t => {
+  const targetSpec = family === 'identity' ? { identityField: 'alias', fieldCardinality: 'single' }
+    : { counterpartRole: 'agent', counterpartKey: agentId, counterpartLabel: '小满', direction: 'holder_to_counterpart', relationshipDimension: 'naming' };
+  const config = { stateFamily: family, targetSpec, targetLabel: '称呼' };
+  const root = setupRequest({ ...config, content: '从今天起叫我小舟。' });
+  t.after(() => root.database.close());
+  const row = { duration: 'ongoing', time: 'future', value: '小舟', ...(family === 'relationship' && { relationType: 'naming' }) };
+  const rule = await judgeOne(root, () => ({ row: { ...row, change: 'start' } }));
+  assert.equal(rule.proposal?.review_state, 'pending');
+  assert.equal(root.repository.getMemory(rule.proposal.resultMemoryId).temporal_state, 'current');
+  const later = add(root, { ...config, suffix: '2', sourceAt: '2026-07-12T14:00:00Z', content: '等搬家以后或许我会换个称呼。' });
+  const proposed = await judgeOne(later, () => ({ row: { ...row, change: 'none', value: '另换称呼' } }));
+  assert.equal(proposed.proposal, null);
+  assert.equal(proposed.review.reason, 'no-qualified-direct-state-evidence');
 });
 
-test('a newer preference with a rejected essential judgment stays pending and retries only that judgment', async t => {
-  const first = setupRequest({ targetLabel: 'puzzle games', content: 'I like puzzle games.' });
-  t.after(() => first.database.close());
-  const later = setupRequest({ database: first.database, repository: first.repository, suffix: '2',
-    targetLabel: 'puzzle games', content: 'I now dislike puzzle games.' });
-  const laterAt = '2026-07-11T12:00:00.000Z';
-  first.database.prepare('UPDATE memory_nodes SET event_start=?,known_at=? WHERE id=?')
-    .run(laterAt, laterAt, later.memory.id);
-  first.database.prepare('UPDATE source_records SET occurred_at=?,known_at=? WHERE id=?')
-    .run(laterAt, laterAt, later.source.id);
-  const fixtures = [first, later];
-  const request = first.repository.recordStateAnalysisRequest({ agentId: 'agent-test',
-    batchId: 'combined-preference-evidence', candidateIndex: 0, stateFamily: 'preference',
-    subjectRole: 'user', subjectKey: 'user', canonicalKey: 'puzzle-games', targetLabel: 'puzzle games',
-    representationLayer: 'reported', evidenceMode: 'explicit',
-    memoryIds: fixtures.map(fixture => fixture.memory.id), sourceIds: fixtures.map(fixture => fixture.source.id),
-    metadata: { subjectName: 'User' } });
-  const original = first.repository.getIngestionDecisionByBatchCandidate('agent-test', first.request.batch_id,
-    first.request.candidate_index);
-  first.repository.recordIngestionDecision({ agentId: 'agent-test', batchId: request.batch_id, candidateIndex: 0,
-    decision: 'store', resultStatus: 'analysis_pending', candidate: { ...original.candidate,
-      content: later.source.content, canonicalKey: request.canonical_key, sourceRefs: ['M0001', 'M0002'] },
-    sourceRefs: ['M0001', 'M0002'], sourceIds: fixtures.map(fixture => fixture.source.id) });
-  const calls = [];
-  let rejectLaterTime = true;
-  const generator = async input => {
-    const snapshot = JSON.parse(input.input);
-    calls.push({ role: input.analyzerRole, memoryIds: snapshot.memories.map(memory => memory.id) });
-    const analyses = [];
-    for (const memory of snapshot.memories) {
-      const fixture = fixtures.find(fixture => fixture.memory.id === memory.id);
-      const generated = await directPreferenceGenerator({ ...fixture, request })(input);
-      for (const analysis of generated.output.analyses) {
-        if (fixture === later && input.analyzerRole === 'explicit-expression') analysis.expressionType = 'dislikes';
-        if (fixture === later && input.analyzerRole === 'time-scope') {
-          analysis.revisionCue = 'changed';
-          if (rejectLaterTime) analysis.sourceIds = [first.source.id];
-        }
-        analyses.push(analysis);
-      }
-    }
-    if (input.analyzerRole === 'time-scope') rejectLaterTime = false;
-    const output = { analyses };
-    validateMemoryTaskOutput(input, output);
-    return { output, model: 'fixture' };
-  };
-  const options = { repository: first.repository, agentId: 'agent-test', requestId: request.id, generator };
-  const pending = await processStateAnalysisRequest(options);
-  assert.equal(pending.status, 'retry-pending');
-  assert.equal(first.repository.getStateAnalysisRequest('agent-test', request.id).status, 'pending');
-  assert.equal(first.repository.listReportedStateProposals('agent-test').length, 0);
-  assert.deepEqual(pending.evaluation.runs.timeScope.metadata.retryMemoryIds, [later.memory.id]);
-  const savedRunIds = Object.values(pending.evaluation.runs).map(run => run.id);
-
-  const completed = await processStateAnalysisRequest(options);
-  assert.equal(completed.status, 'proposal-pending', JSON.stringify(completed));
-  assert.equal(completed.proposal.draft.preferenceClaim.polarity, 'negative');
-  assert.equal(first.repository.getStateAnalysisRequest('agent-test', request.id).status, 'completed');
-  assert.deepEqual(calls.filter(call => call.role === 'time-scope').map(call => call.memoryIds),
-    [[first.memory.id, later.memory.id], [later.memory.id]]);
-  assert.deepEqual(calls.filter(call => call.role !== 'time-scope').map(call => call.role).sort(),
-    ['behavior-conditions', 'explicit-expression', 'object-grounding', 'sharing-affect']);
-  for (const runId of savedRunIds) assert.ok(first.repository.getStateAnalysisRun('agent-test', runId));
-  const observations = first.repository.listStateEvidenceObservations('agent-test', {
-    stateFamily: 'preference', canonicalKey: completed.request.canonical_key });
-  assert.deepEqual(observations.map(observation => observation.memory_id).sort(),
-    [first.memory.id, later.memory.id].sort());
-  assert.equal(completed.proposal.review_state, 'pending');
-  assert.equal(first.repository.getMemory(completed.proposal.resultMemoryId).status, 'active');
-});
-
-test('retries only a failed essential role and reuses the identical successful analyses', async t => {
-  const f = setupRequest();
-  t.after(() => f.database.close());
-  const calls = [];
-  const base = directPreferenceGenerator(f);
-  let failed = false;
-  const generator = async request => {
-    calls.push(request.analyzerRole);
-    if (!failed && request.analyzerRole === 'object-grounding') {
-      failed = true;
-      throw new Error('temporary-provider-failure');
-    }
-    return base(request);
-  };
-  const options = { repository: f.repository, agentId: 'agent-test', requestId: f.request.id, generator };
-  assert.equal((await processStateAnalysisRequest(options)).status, 'retry-pending');
-  const result = await processStateAnalysisRequest(options);
-  assert.equal(result.status, 'proposal-pending', JSON.stringify(result));
-  assert.deepEqual(calls.reduce((counts, role) => ({ ...counts, [role]: (counts[role] || 0) + 1 }), {}), {
-    'object-grounding': 2, 'explicit-expression': 1, 'behavior-conditions': 1, 'sharing-affect': 1, 'time-scope': 1,
-  });
-});
-
-test('does not reuse an analysis after its evidence text changes', async t => {
-  const f = setupRequest();
-  t.after(() => f.database.close());
-  const counts = {};
-  const base = directPreferenceGenerator(f);
-  let first = true;
-  const generator = async request => {
-    counts[request.analyzerRole] = (counts[request.analyzerRole] || 0) + 1;
-    if (request.analyzerRole === 'object-grounding' && first) {
-      first = false;
-      throw new Error('temporary-provider-failure');
-    }
-    const result = await base(request);
-    if (!f.memory.content.includes('喜欢')) {
-      if (request.analyzerRole === 'explicit-expression') result.output.analyses[0].expressionType = 'dislikes';
-    }
-    return result;
-  };
-  const options = { repository: f.repository, agentId: 'agent-test', requestId: f.request.id, generator };
-  assert.equal((await processStateAnalysisRequest(options)).status, 'retry-pending');
-  const content = 'I dislike puzzle games.';
-  f.database.prepare('UPDATE memory_nodes SET content=? WHERE id=?').run(content, f.memory.id);
-  f.database.prepare('UPDATE source_records SET content=? WHERE id=?').run(content, f.source.id);
-  f.memory.content = content;
-  const result = await processStateAnalysisRequest(options);
-  assert.equal(result.status, 'proposal-pending', JSON.stringify(result));
-  assert.equal(result.proposal.draft.preferenceClaim.polarity, 'negative');
-  assert.deepEqual(Object.values(counts), [2, 2, 2, 2, 2]);
-});
-
-for (const accept of [false, true]) test(`fictional reported states retain scope through materialization and later matching; accepted=${accept}`, async t => {
-  const f = setupRequest({ content: "I like stargazing in our story." });
-  t.after(() => f.database.close());
-  const scope = fixture => {
-    fixture.database.prepare("UPDATE memory_nodes SET world_id=?, world_frame=? WHERE id=?").run("story-a", "fictional", fixture.memory.id);
-    fixture.database.prepare("UPDATE source_records SET world_id=?, world_frame=? WHERE id=?").run("story-a", "fictional", fixture.source.id);
-    fixture.database.prepare("UPDATE memory_ingestion_decisions SET candidate_json=json_set(candidate_json, '$.reality', 'fictional') WHERE batch_id=?")
-      .run(fixture.request.batch_id);
-  };
-  scope(f);
-  const result = await processStateAnalysisRequest({ repository: f.repository, agentId: "agent-test", requestId: f.request.id, generator: directPreferenceGenerator(f) });
-  assert.equal(result.status, "proposal-pending", JSON.stringify(result));
-  let memory = f.repository.getMemory(result.proposal.resultMemoryId);
-  assert.equal(memory.reality, "fictional");
+for (const [person, relation, roleCode, dimension] of [
+  ['熊丽珍', '母亲', 'mother', 'role'], ['谈国华', '父亲', 'father', 'other'], ['熊丽珍', '母亲', 'mother', 'boundary'],
+]) test(`direct kinship corrects the initial relationship dimension ${dimension}`, async t => {
+  const root = setupRequest({ stateFamily: 'relationship', targetLabel: relation,
+    targetSpec: { counterpartRole: 'other', counterpartKey: person, counterpartLabel: person,
+      direction: 'holder_to_counterpart', relationshipDimension: dimension },
+    content: `我${relation === '母亲' ? '妈' : '爸'}${person}。` });
+  t.after(() => root.database.close());
+  const result = await judgeOne(root, () => ({ row: { value: relation, roleCode, relationType: 'role', direction: 'holder_to_counterpart' } }));
+  assert.equal(result.proposal?.review_state, 'pending');
+  const memory = root.repository.getMemory(result.proposal.resultMemoryId);
   assert.equal(memory.status, 'active');
-  if (accept) {
-    const confirmed = resolveReportedStateProposal(f.repository, { agentId: "agent-test", proposalId: result.proposal.id, action: "accept" });
-    assert.deepEqual(confirmed.memory, memory);
-  }
-  assert.equal(memory.reality, "fictional");
-  assert.equal(memory.world_id, "story-a");
-  assert.equal(memory.world_frame, "fictional");
-  const provider = Object.assign(async () => ({ model: "test", vector: [1, 0] }), { model: "test", dimensions: 2 });
-  await syncMemoryEmbeddings({ repository: f.repository, agentId: "agent-test", embeddingProvider: provider, memoryIds: [memory.id] });
-  f.repository.upsertMemory({ ...memory, id: "other-world", agentId: "agent-test", subjectRole: "user", subjectKey: "user",
-    stateFamily: "preference", representationLayer: "reported", canonicalKey: "other-world", reality: "fictional", worldId: "story-b", worldFrame: "fictional" });
-  const next = setupRequest({ database: f.database, repository: f.repository, suffix: "2", content: "Stargazing is still my favorite." });
-  scope(next);
-  const context = await prepareStateMemoryCandidates({ repository: f.repository, request: next.request, embeddingProvider: provider });
-  assert.ok(context.candidates.some(candidate => candidate.id === memory.id));
-  assert.equal(context.candidates.some(candidate => candidate.id === "other-world"), false);
+  assert.equal(memory.metadata.stateTarget.relationshipDimension, 'role');
+  assert.equal(memory.metadata.stateTarget.roleCode, roleCode);
+  assert.equal(readReportedStateDraft(memory).relationshipView.relationType, 'role');
+  assert.equal(readReportedStateDraft(memory).counterpart.label, person);
 });
 
-for (const override of [false, true]) test(`public state analysis uses the configured embedding provider; override=${override}`, async t => {
-  const f = setupRequest({ stateFamily: "goal", targetLabel: "整理书单" }); t.after(() => f.database.close());
-  let configuredCalls = 0, overrideCalls = 0;
-  const configured = Object.assign(async () => { configuredCalls++; return { model: "configured", vector: [1, 0] }; }, { model: "configured", dimensions: 2 });
-  const custom = Object.assign(async () => { overrideCalls++; return { model: "override", vector: [1, 0] }; }, { model: "override", dimensions: 2 });
-  const result = await MemoryService.prototype.analyzePendingState.call({ agentId: "agent-test", providers: { embedding: configured, generator: combinedGoalGenerator(f, []) },
-    paths: { usageLedgerPath: "" }, withRepository: callback => callback(f.repository) }, override ? { embeddingProvider: custom } : {});
-  assert.equal(result.counts["proposal-pending"], 1, JSON.stringify(result));
-  assert.equal(configuredCalls, override ? 0 : 1);
-  assert.equal(overrideCalls, override ? 1 : 0);
+const xiaolinRelationship = {
+  stateFamily: 'relationship', targetLabel: '小林的关系',
+  targetSpec: { counterpartRole: 'other', counterpartKey: 'xiaolin', counterpartLabel: '小林',
+    direction: 'holder_to_counterpart', relationshipDimension: 'other' },
+};
+
+test('publishing a kinship role requires the model to supply the role code', async t => {
+  const root = setupRequest({ ...xiaolinRelationship, content: '小林是我妈。' });
+  t.after(() => root.database.close());
+  const result = await judgeOne(root, () => ({ row: { value: '母亲', relationType: 'role' } }));
+  assert.equal(result.proposal, null);
+  assert.equal(result.review.reason, 'no-qualified-direct-state-evidence');
 });
 
+test('a final kinship judgment matches the same role and a coworker judgment leaves it alone', async t => {
+  const root = setupRequest({ ...xiaolinRelationship, content: '我妈小林。',
+    targetSpec: { ...xiaolinRelationship.targetSpec, relationshipDimension: 'role' } });
+  t.after(() => root.database.close());
+  const existing = await judgeOne(root, () => ({ row: { value: '母亲', relationType: 'role', roleCode: 'mother' } }));
+  assert.ok(existing.proposal?.resultMemoryId);
 
-test('all state analyzer requests satisfy strict provider object contracts', async () => {
-  const { readdir } = await import('node:fs/promises');
-  function assertStrictObjects(schema, location) {
-    if (!schema || typeof schema !== 'object') return;
-    if (schema.properties) {
-      assert.equal(schema.additionalProperties, false, location);
-      assert.deepEqual(new Set(schema.required), new Set(Object.keys(schema.properties)), location);
-    }
-    for (const [key, value] of Object.entries(schema)) {
-      if (value && typeof value === 'object') assertStrictObjects(value, location + '.' + key);
-    }
+  const relative = add(root, { ...xiaolinRelationship, suffix: '2', content: '小林是我的母亲。',
+    sourceAt: '2026-07-10T13:00:00.000Z' });
+  const compatible = await judgeOne(relative, task => matchCurrent(task,
+    { value: '母亲', relationType: 'role', roleCode: 'mother' }, 'exact', 'supports'));
+  assert.ok(compatible.evaluation, compatible.reason);
+  assert.equal(compatible.request.metadata.stateIdentityResolution.resolution, 'matched');
+  assert.equal(compatible.request.canonical_key, root.repository.getMemory(existing.proposal.resultMemoryId).canonical_key);
+
+  const coworker = add(root, { ...xiaolinRelationship, suffix: '3', content: '小林是我妈妈的同事。',
+    targetSpec: { ...xiaolinRelationship.targetSpec, relationshipDimension: 'role', roleCode: 'mother' },
+    sourceAt: '2026-07-10T14:00:00.000Z' });
+  const incompatible = await judgeOne(coworker, task => matchCurrent(task,
+    { value: '同事', relationType: 'other' }, 'exact', 'supports'));
+  assert.equal(incompatible.proposal, null);
+  assert.equal(incompatible.review.reason, 'relationship-state-dimension-mismatch');
+  assert.equal(root.repository.getMemory(existing.proposal.resultMemoryId).status, 'active');
+});
+
+for (const [dimension, content, value, expected] of [
+  ['role', '用户是我的母亲。', '母亲', true],
+  ['other', '用户是我的普通朋友。', '朋友', false],
+  ['other', '用户是我的同事。', '同事', false],
+  ['boundary', '用户是我的母亲。', '母亲', true],
+]) test(`a counterpart can open a reverse role from ${dimension} only with eligible kinship: ${content}`, async t => {
+  const root = setupRequest({ ...xiaolinRelationship, content,
+    targetSpec: { ...xiaolinRelationship.targetSpec, relationshipDimension: dimension },
+    sourceMetadata: { speakerIdentity: { actorRole: 'other', actorKey: 'xiaolin' } } });
+  t.after(() => root.database.close());
+  const user = root.repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'user', displayName: '用户' }).entity;
+  root.repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: 'xiaolin', displayName: '小林' });
+  const result = await judgeOne(root, () => ({ row: { value, relationType: 'role',
+    ...(value === '母亲' && { roleCode: 'mother' }), direction: 'counterpart_to_holder' } }));
+  assert.equal(result.proposal, null);
+  const reverse = result.evaluation.counterpartRequests;
+  assert.equal(reverse.length, Number(expected));
+  if (expected) {
+    assert.equal(reverse[0].subject_key, 'xiaolin');
+    assert.equal(reverse[0].targetSpec.counterpartKey, 'user');
+    assert.equal(reverse[0].targetSpec.relationshipDimension, 'role');
+    assert.equal(reverse[0].targetSpec.roleCode, 'mother');
+    assert.equal(reverse[0].targetSpec.counterpartEntityId, user.id);
+    assert.deepEqual(reverse[0].sourceIds, [root.source.id]);
   }
-  let requests = 0;
-  const generate = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture', structuredOutputMode: 'strict-tool', maximumTransportAttempts: 1 },
-    fetchImpl: async (_url, options) => {
-      const tool = JSON.parse(options.body).tools[0].function;
-      assertStrictObjects(tool.parameters, tool.name);
-      requests++;
-      return new Response(JSON.stringify({ choices: [{ finish_reason: 'tool_calls', message: {
-        tool_calls: [{ type: 'function', function: { name: tool.name, arguments: '{"analyses":[]}' } }],
-      } }] }), { status: 200 });
-    },
+});
+
+test('goal progress versions the latest wording and restores the original on withdrawal after confirmation', async t => {
+  const config = { stateFamily: 'goal', targetLabel: '讲完三件夜班见闻' };
+  const root = setupRequest({ ...config, content: '我答应三天内讲完三件夜班见闻，还没开始。' });
+  t.after(() => root.database.close());
+  const initial = await judgeOne(root, () => ({ row: { intent: 'commitment' } }));
+  const next = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z', content: '我先讲完了第一件，还剩两件。' });
+  const result = await judgeOne(next, task => matchCurrent(task, { value: '已讲完第一件，还剩两件。', change: 'progress', intent: 'commitment' }, 'exact', 'supports'));
+  assert.equal(result.proposal.action, 'progress_update');
+  const original = initial.proposal.resultMemoryId;
+  const progress = root.repository.getMemory(result.proposal.resultMemoryId);
+  assert.notEqual(progress.id, original);
+  assert.equal(progress.state_phase, 'in_progress');
+  assert.equal(progress.temporal_state, 'in_progress');
+  assert.equal(progress.content, '已讲完第一件，还剩两件。');
+  assert.equal(root.repository.getMemory(original).status, 'superseded');
+  assert.ok(root.repository.findEdge({ agentId, fromMemoryId: progress.id, toMemoryId: original, relation: 'supersedes' }));
+  resolveReportedStateProposal(root.repository, { agentId, proposalId: result.proposal.id, action: 'accept' });
+  assert.equal(root.repository.getMemory(progress.id).status, 'active');
+  resolveReportedStateProposal(root.repository, { agentId, proposalId: result.proposal.id, action: 'dismiss' });
+  assert.equal(root.repository.getMemory(progress.id).status, 'deleted');
+  assert.equal(root.repository.getMemory(original).status, 'active');
+  assert.match(root.repository.getMemory(original).content, /还没开始/u);
+});
+
+test('goal progress versions a change of person and restores the prior person on withdrawal', async t => {
+  const config = { stateFamily: 'goal', targetLabel: '交付样稿' };
+  const root = setupRequest({ ...config, content: '我答应交付样稿，先交给同事审核。' });
+  t.after(() => root.database.close());
+  const { repository } = root;
+  await judgeOne(root, () => ({ row: { intent: 'commitment' } }));
+
+  const versions = [];
+  for (const [index, name] of ['小林', '小陈'].entries()) {
+    const { entity } = repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: name, displayName: name });
+    const content = `我已经把样稿交给${name}审核。`;
+    const start = content.indexOf(name);
+    const next = add(root, { ...config, suffix: String(index + 2), sourceAt: `2026-07-1${index + 1}T14:00:00Z`,
+      content, personSpans: [{ start_utf16: start, end_utf16: start + name.length, entity_id: entity.id }] });
+    const result = await judgeOne(next, (task, input) => {
+      const evidence = input.memories.find(item => task.memoryIds.includes(item.id));
+      const ref = evidence.content.match(/⟦P\d+⟧/u)?.[0];
+      assert.ok(ref);
+      const matchRef = input.candidates.find(item => task.candidateIds.includes(item.id)
+        && item.current?.title === config.targetLabel && item.current?.representationLayer === 'reported')?.id;
+      assert.ok(matchRef);
+      return { matchRef, row: { value: `${ref}正在审核样稿。`, change: 'progress', intent: 'commitment' },
+        links: [{ from: evidence.id, to: matchRef, relation: 'supports', overlap: 'exact' }] };
+    });
+    assert.equal(result.proposal?.action, 'progress_update', result.reason);
+    const id = result.proposal.resultMemoryId;
+    assert.deepEqual(repository.listMemoryPersonSpans(id).content.map(span => span.entity_id), [entity.id]);
+    versions.push({ id, person: entity.id, proposalId: result.proposal.id });
+  }
+  const [first, second] = versions;
+  assert.equal(repository.getMemory(first.id).content, repository.getMemory(second.id).content);
+  assert.equal(repository.getMemory(first.id).status, 'superseded');
+  resolveReportedStateProposal(repository, { agentId, proposalId: second.proposalId, action: 'dismiss' });
+  assert.equal(repository.getMemory(second.id).status, 'deleted');
+  assert.equal(repository.getMemory(first.id).status, 'active');
+  assert.deepEqual(repository.listMemoryPersonSpans(first.id).content.map(span => span.entity_id), [first.person]);
+});
+
+test('identity values with the same stored wording keep their distinct person IDs', async t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const content = '我的紧急联系人有小林和小陈。';
+  const people = ['小林', '小陈'].map(name => ({ name, entity: repository.ensureActorEntity({
+    agentId, actorRole: 'other', actorKey: name, displayName: name,
+  }).entity }));
+  const personSpans = people.map(({ name, entity }) => {
+    const start = content.indexOf(name);
+    return { start_utf16: start, end_utf16: start + name.length, entity_id: entity.id };
   });
-  for (const file of await readdir(new URL('../src/', import.meta.url))) {
-    if (!file.endsWith('-contracts.mjs')) continue;
-    const module = await import(new URL('../src/' + file, import.meta.url));
-    for (const [name, definitions] of Object.entries(module)) {
-      if (!name.endsWith('_ANALYZERS')) continue;
-      for (const definition of Object.values(definitions)) {
-        await generate({ input: 'evidence', schema: definition.schema, schemaName: definition.schemaName });
-      }
+  const root = setupRequest({
+    database, repository, content, personSpans, stateFamily: 'identity', targetLabel: '紧急联系人',
+    targetSpec: { identityField: 'other', fieldCardinality: 'multi_item' },
+  });
+  const result = await judgeOne(root, (task, input) => {
+    const evidence = input.memories.find(item => task.memoryIds.includes(item.id));
+    const values = [...evidence.content.matchAll(/⟦P\d+⟧/gu)].map(([value]) => ({
+      value, scope: '', stance: 'affirm', sourceIds: [], change: 'add', priorValueRef: '',
+    }));
+    return { row: { value: '', values } };
+  });
+  assert.ok(result.proposal?.resultMemoryId, result.review?.reason);
+  const stored = repository.getMemory(result.proposal.resultMemoryId);
+  assert.equal(readReportedStateDraft(stored).identityClaim.values.length, 2);
+  assert.deepEqual(repository.listMemoryPersonSpans(stored.id).content.map(span => span.entity_id), people.map(({ entity }) => entity.id));
+});
+
+async function setupEventGoal(t, { relation = 'completes', content, crossSpace = false } = {}) {
+  const speakerIdentity = { actorRole: 'user', actorKey: 'user' };
+  const root = setupRequest({ stateFamily: 'goal', targetLabel: '送上三张样稿', content: '我答应分次送上三张样稿。',
+    sourceMetadata: { speakerIdentity } });
+  t.after(() => root.database.close());
+  const { repository } = root;
+  const initial = await judgeOne(root, () => ({ row: { intent: 'commitment' } }));
+  const goal = repository.getMemory(initial.proposal.resultMemoryId);
+  const event = (id, title, source, world = {}) => {
+    const memory = repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', title, content: source.content,
+      subjectRole: 'user', subjectKey: 'user', knownAt: source.known_at, ...world });
+    repository.linkSource(id, source.id, 'evidence');
+    return memory;
+  };
+  const promise = event('initial-event', '答应送上样稿', root.source, crossSpace ? { worldId: 'studio', worldFrame: 'physical' } : {});
+  const at = '2026-07-12T14:00:00Z';
+  const completionSource = repository.upsertSource({ agentId, sourceKind: 'transcript-message', externalId: 'outcome',
+    content: content ?? (relation === 'completes' ? '我昨天交齐了三张样稿。' : '我昨天取消了送样稿这件事。'),
+    occurredAt: at, knownAt: at, recordedAt: at, metadata: { speakerIdentity } });
+  const outcome = event('outcome-event', '样稿结果', completionSource, crossSpace ? { worldId: 'group-room', worldFrame: 'relational' } : {});
+  const bind = () => repository.bindEventContinuity({ agentId, memoryId: outcome.id, candidateId: promise.id,
+    resolution: 'matched', relation, evidenceSourceIds: [root.source.id, completionSource.id], contentHash: 'event-test', rationale: '后续兑现或取消同一承诺。' });
+  const followUps = () => repository.listStateAnalysisRequests(agentId, { stateFamily: 'goal' }).filter(request => request.metadata.eventGoalEvidence);
+  return { ...root, goal, promise, outcome, at, completionSource, speakerIdentity, bind, followUps };
+}
+
+for (const [relation, action, phase, crossSpace] of [
+  ['completes', 'complete', 'completed', false], ['cancels', 'cancel', 'cancelled', false], ['completes', 'complete', 'completed', true],
+]) {
+  test(`event continuity ${relation} queues one goal judgment and source withdrawal reopens the goal${crossSpace ? ' across real spaces' : ''}`, async t => {
+    const { repository, goal, promise, outcome, at, completionSource, speakerIdentity, bind, followUps } = await setupEventGoal(t, { relation, crossSpace });
+    if (crossSpace) {
+      assert.notEqual(promise.world_id, outcome.world_id);
+      assert.notEqual(promise.world_frame, outcome.world_frame);
     }
-  }
-  assert.ok(requests > 0);
+    const other = repository.upsertMemory({ id: 'unrelated-goal', agentId, kind: 'commitment', layer: 'prospective',
+      title: goal.title, content: '同名事项，来源独立。', subjectRole: 'user', subjectKey: 'user', canonicalKey: 'other-goal',
+      evidenceMode: 'explicit', representationLayer: 'reported', stateFamily: 'goal', statePhase: 'active' });
+    bind();
+    bind();
+    assert.equal(followUps().length, 1);
+    const [request] = followUps();
+    assert.deepEqual(request.memoryIds, [outcome.id]);
+    assert.deepEqual(request.sourceIds, [completionSource.id]);
+    assert.equal(request.canonical_key, goal.canonical_key);
+    assert.equal(repository.getMemory(goal.id).status, 'active');
+    const closed = await judgeOne({ request, repository }, task => {
+      assert.equal(task.eventRelation, relation);
+      return matchCurrent(task, { intent: 'commitment', phase, change: action, time: 'past' });
+    });
+    assert.equal(closed.proposal.action, action);
+    assert.equal(closed.proposal.review_state, 'pending');
+    assert.equal(repository.getMemory(goal.id).state_phase, phase);
+    assert.equal(repository.getMemory(other.id).status, 'active');
+    bind();
+    assert.equal(followUps().length, 1);
+    if (action === 'cancel') {
+      resolveReportedStateProposal(repository, { agentId, proposalId: closed.proposal.id, action: 'dismiss' });
+      assert.equal(repository.getMemory(goal.id).state_phase, 'active');
+    }
+    repository.setMemoryDeleted({ agentId, memoryId: promise.id, reason: '撤回旧事件' });
+    assert.equal(repository.getMemory(goal.id).state_phase, 'active');
+    assert.equal(repository.getMemory(goal.id).status, 'active');
+    assert.equal(repository.getMemory(outcome.id).status, 'active');
+    assert.equal(repository.getStateAnalysisRequest(agentId, request.id).status, 'completed');
+    repository.setMemoryDeleted({ agentId, memoryId: promise.id, deleted: false });
+    bind();
+    if (action === 'cancel') {
+      assert.equal(followUps().length, 1, 'The same source after restoration must respect a manual dismissal.');
+      return;
+    }
+    const pending = followUps().find(item => item.status === 'pending');
+    assert.ok(pending, 'Restored event evidence can be assessed again.');
+    repository.upsertSource({ agentId, sourceKind: 'transcript-message', externalId: 'outcome',
+      content: '刚才讲错了，我还没有交样稿。', occurredAt: at, knownAt: at, recordedAt: at, metadata: { speakerIdentity } });
+    assert.equal(repository.getStateAnalysisRequest(agentId, pending.id).status, 'cancelled');
+    assert.equal(repository.getMemory(goal.id).status, 'active');
+  });
+}
+
+test('an event-goal judgment without a closure persists its audit and leaves the queue', async t => {
+  const { repository, goal, outcome, bind, followUps } = await setupEventGoal(t, { content: '我昨天只交了两张样稿，还剩一张。' });
+  bind();
+  const [request] = followUps();
+  const result = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call =>
+    stateJudgmentFixture(call, task => matchCurrent(task, { intent: 'commitment', phase: 'in_progress', change: 'progress' }, 'exact', 'supports')) });
+  assert.equal(result.status, 'completed');
+  const [judgment] = result.results;
+  assert.equal(judgment.reason, 'state-transition-evidence-incomplete');
+  assert.equal(judgment.proposal, null);
+  assert.equal(judgment.attempts.length, 1);
+  const stored = repository.getStateAnalysisRequest(agentId, request.id);
+  assert.equal(stored.status, 'completed');
+  assert.equal(stored.metadata.outcome, 'no-proposal');
+  const run = repository.getStateAnalysisRun(agentId, judgment.evaluation.runs.judgment.id);
+  assert.equal(run.batch_id, stored.analysis_batch_id);
+  assert.equal(run.output.observations[0].change, 'progress');
+  assert.equal(repository.listStateEvidenceObservations(agentId, { memoryId: outcome.id }).length, 1);
+  assert.equal(repository.getMemory(goal.id).status, 'active');
+  assert.equal(repository.getMemory(outcome.id).status, 'active');
+  assert.equal(repository.listPendingProvisionalMemories(agentId).length, 0);
+  await assertNoPendingGoalWork(repository);
 });
 
-test('related analysis groups structured snapshots independently of prompt whitespace and keeps provider requests clean', async () => {
-  const definitions = { holder: { stateFamily: 'goal', role: 'holder' }, target: { stateFamily: 'goal', role: 'target' } };
-  const snapshot = { target: { stateFamily: 'goal' }, memories: [{ id: 'evidence-1', content: 'Prepare an exhibition.' }] };
-  const checked = [];
-  for (const separator of ['\n', '\n\n']) {
-    const calls = [];
-    const assertClean = request => {
-      assert.equal(Object.hasOwn(request, 'analysisSnapshot'), false);
-      assert.equal(Object.hasOwn(request, 'renderAnalysisInput'), false);
-      assert.equal(typeof request.input, 'string');
-      checked.push(request.schemaName);
-    };
-    const generator = Object.assign(async request => {
-      assertClean(request); calls.push(request);
-      return { output: request.combinedAnalyzerKeys
-        ? { results: Object.fromEntries(request.combinedAnalyzerKeys.map(key => [key, { analyses: [] }])) }
-        : { analyses: [] } };
-    }, { supportsCombinedStateAnalysis: true, assertRequestBudget: assertClean });
-    const batch = createRelatedAnalyzerBatch({ definitions, generator, request: { id: 'format-check' } });
-    const request = value => ({ analysisSnapshot: value, renderAnalysisInput: data => 'Snapshot:'+separator+JSON.stringify(data),
-      systemPrompt: 'Inspect the supplied evidence.', schema: { type: 'object' }, schemaName: 'format-check' });
-    await Promise.all([batch.holder(request(snapshot)), batch.target(request(structuredClone(snapshot)))]);
-    assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0].combinedAnalyzerKeys, ['holder', 'target']);
-    const changed = { ...snapshot, memories: [{ id: 'evidence-2', content: 'Finish the exhibition.' }] };
-    await Promise.all([batch.holder(request(snapshot)), batch.target(request(changed))]);
-    assert.equal(calls.length, 3, 'Distinct source material remains separate.');
-  }
-  assert.ok(checked.length > 0);
+async function assertNoPendingGoalWork(repository) {
+  const next = await processPendingStateAnalysisRequests({ repository, agentId,
+    generator: async () => assert.fail('Settled event-goal work must not reach the model again.') });
+  assert.equal(next.selected, 0);
+}
+
+for (const reason of ['event-goal-no-longer-open', 'event-continuity-evidence-changed']) {
+  test(`an event-goal request cancels on ${reason} before contacting the model`, async t => {
+    const fixture = await setupEventGoal(t);
+    const { repository, goal, promise, bind, followUps } = fixture;
+    bind();
+    const [request] = followUps();
+    if (reason === 'event-goal-no-longer-open') {
+      const ordinary = add(fixture, { stateFamily: 'goal', targetLabel: goal.title, suffix: '2',
+        sourceAt: '2026-07-12T15:00:00Z', content: '我已经交完样稿了。' });
+      const result = await judgeOne(ordinary, task => matchCurrent(task, { time: 'past', intent: 'commitment', change: 'complete' }));
+      assert.equal(result.proposal?.action, 'complete');
+    } else {
+      const additional = repository.upsertSource({ agentId, sourceKind: 'transcript-message', externalId: 'earlier-confirmation',
+        content: '我当时说的是三张样稿。', occurredAt: '2026-07-10T12:10:00Z' });
+      repository.linkSource(promise.id, additional.id, 'evidence');
+    }
+    assert.equal(repository.getStateAnalysisRequest(agentId, request.id).status, 'pending');
+    let calls = 0;
+    const result = await processPendingStateAnalysisRequests({ repository, agentId,
+      generator: async () => { calls++; throw new Error('Preflight must cancel before contacting the model.'); } });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.results[0].reason, reason);
+    assert.equal(result.results[0].attempts.length, 1);
+    assert.equal(repository.getStateAnalysisRequest(agentId, request.id).status, 'cancelled');
+    assert.equal(calls, 0);
+    assert.equal(repository.listPendingProvisionalMemories(agentId).length, 0);
+    await assertNoPendingGoalWork(repository);
+  });
+}
+
+for (const budget of [false, true]) test(`an event-goal request settles when ${budget ? 'its evidence exceeds the budget' : 'model retries are exhausted'}`, async t => {
+  const { repository, goal, bind, followUps } = await setupEventGoal(t);
+  bind();
+  const [request] = followUps();
+  let calls = 0;
+  const result = await processPendingStateAnalysisRequests({ repository, agentId,
+    ...(budget && { snapshotOptions: { maxMemoryContentChars: 8 } }),
+    generator: async () => { calls++; throw new Error('fixture provider failed'); } });
+  const [failure] = result.results;
+  const stored = repository.getStateAnalysisRequest(agentId, request.id);
+  assert.equal(stored.status, 'failed');
+  assert.equal(result.status, 'partial-failure');
+  assert.equal(calls, budget ? 0 : 3);
+  assert.equal(failure.attempts.length, budget ? 1 : 3);
+  assert.equal(failure.proposal, null);
+  assert.ok(stored.error_message);
+  assert.equal(repository.getMemory(goal.id).status, 'active');
+  assert.equal(repository.listPendingProvisionalMemories(agentId).length, 0);
+  await assertNoPendingGoalWork(repository);
 });
 
+test('an identity alias replacement addresses one committed value and keeps the other one', async t=>{
+  const config={stateFamily:'identity',targetSpec:{identityField:'alias',fieldCardinality:'multi_item'},batchId:'alias'};
+  const root=setupRequest({...config,content:'家里叫我甲，画室里都叫我乙。'});
+  t.after(()=>root.database.close());
+  add(root,{...config,suffix:'2',sourceAt:'2026-07-11T03:20:00Z',content:'画室现在叫我丙，乙已经不用了。'});
+  const value=(value,scope,change='add',priorValueRef='')=>({value,scope,stance:'affirm',sourceIds:[],change,priorValueRef});
+  const result=await processPendingStateAnalysisRequests({agentId,repository:root.repository,generator:async call=>
+    stateJudgmentFixture(call,(task,_data,index)=>index===0
+      ? {row:{value:'',values:[value('甲','家里'),value('乙','画室')]}}
+      : {matchRef:'t1',row:{value:'',change:'update',values:[value('丙','画室','replace','t1.v2')]},
+        links:[{from:task.memoryIds[0],to:'t1',relation:'replaces',overlap:'partial'}]})});
+  assert.deepEqual(result.results.map(row=>row.review.action),['create','supersede']);
+  const updated=root.repository.getMemory(result.results[1].proposal.resultMemoryId);
+  assert.deepEqual(readReportedStateDraft(updated).identityClaim.values.map(item=>item.valueText),['甲','丙']);
+  resolveReportedStateProposal(root.repository,{agentId,proposalId:result.results[1].proposal.id,action:'dismiss'});
+  const original=root.repository.getMemory(result.results[0].proposal.resultMemoryId);
+  assert.equal(original.status,'active');
+  assert.deepEqual(readReportedStateDraft(original).identityClaim.values.map(item=>item.valueText),['甲','乙']);
+});
 
-test('state matching uses a fixed entity ID across aliases and separates same-name objects', async t => {
-  const targetSpec = { triggerRole: 'world', triggerKey: '', triggerLabel: '巴黎', triggerEntityId: 'city-france', triggerKind: 'place' };
-  const f = setupRequest({ stateFamily: 'affective_association', targetSpec, targetLabel: '想到巴黎会安心', content: '想到巴黎这座城市，我就安心。' });
+test('a single affirmed identity value can create and extend a multi-item state before explicit removal', async t => {
+  const config = { stateFamily: 'identity', targetSpec: { identityField: 'alias', fieldCardinality: 'multi_item' },
+    batchId: 'single-alias', targetLabel: '称呼' };
+  const root = setupRequest({ ...config, content: '家里一直叫我小舟。' });
+  t.after(() => root.database.close());
+  add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T03:00:00Z', content: '船队里也可以叫我船长。' });
+  add(root, { ...config, suffix: '3', sourceAt: '2026-07-11T04:00:00Z', content: '船队不再用船长这个称呼。' });
+  const result = await processPendingStateAnalysisRequests({ agentId, repository: root.repository, generator: async call =>
+    stateJudgmentFixture(call, (task, _data, index) => {
+      if (!index) return { row: { value: '小舟', scope: '家里', values: [] } };
+      const matchRef = 't'+index;
+      return { matchRef, row: index === 1
+        ? { value: '船长', scope: '船队', values: [] }
+        : { value: '', change: 'update', values: [{ value: '', scope: '', stance: 'deny',
+          sourceIds: [], change: 'remove', priorValueRef: 't2.v1' }] },
+      links: [{ from: task.memoryIds[0], to: matchRef, relation: index === 1 ? 'adds_value' : 'replaces', overlap: 'partial' }] };
+    }) });
+  assert.deepEqual(result.results.map(row => row.review?.action), ['create', 'supersede', 'supersede']);
+  const values = result.results.map(row => {
+    const proposal = root.repository.getReportedStateProposal(agentId, row.proposal.id);
+    assert.equal(proposal.review_state, 'pending');
+    return readReportedStateDraft(root.repository.getMemory(row.proposal.resultMemoryId)).identityClaim.values;
+  });
+  const home = { valueText: '小舟', valueScope: '家里' };
+  assert.deepEqual(values, [[home], [home, { valueText: '船长', valueScope: '船队' }], [home]]);
+  assert.equal(root.repository.getMemory(result.results[2].proposal.resultMemoryId).status, 'active');
+});
+
+test('an explicit identity list with invalid evidence cannot fall back to the scalar value', async t => {
+  const f = setupRequest({ stateFamily: 'identity', targetSpec: { identityField: 'alias', fieldCardinality: 'multi_item' },
+    targetLabel: '称呼', content: '家里一直叫我小舟。' });
   t.after(() => f.database.close());
-  for (const [id, entityId, label] of [['same-city', 'city-france', 'Paris'], ['another-city', 'city-texas', '巴黎']]) {
-    f.repository.upsertMemory({ id, agentId: 'agent-test', kind: 'belief_state', layer: 'semantic',
-      content: `${label} brings calm.`, title: label, subjectRole: 'user', subjectKey: 'user', stateFamily: 'affective_association',
-      representationLayer: 'reported', evidenceMode: 'explicit', reality: 'real', canonicalKey: id,
-      metadata: { stateTarget: { ...targetSpec, triggerEntityId: entityId, triggerLabel: label } } });
+  const result = await analyze(f, async call => stateJudgmentFixture(call, () => ({
+    row: { value: '小舟', values: [{ value: '小舟', scope: '家里', stance: 'affirm',
+      sourceIds: ['s999'], change: 'add', priorValueRef: '' }] },
+  })));
+  assert.equal(result.review.reason, 'identity-value-reference-unresolved');
+  assert.equal(result.proposal, null);
+});
+
+test('budget-split tasks see the version committed by their preceding physical call', async t=>{
+  const root=setupRequest({stateFamily:'goal',batchId:'forced',targetLabel:'交初稿'});
+  t.after(()=>root.database.close());
+  add(root,{stateFamily:'goal',batchId:'forced',targetLabel:'取消初稿',suffix:'2',sourceAt:'2026-07-11T02:05:00Z'});
+  const sizes=[];
+  const generator=Object.assign(async call=>{
+    sizes.push(call.stateAnalysisTasks.length);
+    return stateJudgmentFixture(call,task=>{
+      if(sizes.length===1)return {};
+      assert.ok(task.candidateIds[0]);
+      const matchRef=task.candidateIds[0];
+      return {matchRef,row:{change:'cancel',phase:'cancelled',stance:'deny'},
+        links:[{from:task.memoryIds[0],to:matchRef,relation:'replaces',overlap:'exact'}]};
+    });
+  },{measureInputTokens:call=>call.stateAnalysisTasks.length===1?3000:20_000});
+  const result=await processPendingStateAnalysisRequests({agentId,repository:root.repository,generator});
+  assert.deepEqual(sizes,[1,1]);
+  assert.deepEqual(result.results.map(item=>item.review?.action),['create','cancel']);
+});
+
+test('an unchanged completed model checkpoint survives a write failure without purchasing the judgment again', async t=>{
+  const f=setupRequest({stateFamily:'goal'});
+  t.after(()=>f.database.close());
+  const record=f.repository.recordReportedStateProposal.bind(f.repository);
+  let fail=true;
+  f.repository.recordReportedStateProposal=details=>{
+    if(fail){fail=false;throw new Error('proposal commit failed');}
+    return record(details);
+  };
+  let calls=0;
+  const generator=async call=>{calls++;return stateJudgmentFixture(call);};
+  const first=await analyze(f,generator);
+  assert.equal(first.status,'retry-pending');
+  const repaired=await analyze(f,generator);
+  assert.equal(repaired.proposal?.review_state,'pending');
+  assert.equal(calls,1);
+  assert.equal(f.repository.listReportedStateProposals(agentId).length,1);
+});
+
+test('known absolute deadlines survive archival time uncertainty', async t=>{
+  const f=setupRequest({stateFamily:'goal',content:'最晚 2026 年 7 月 15 日交初稿。'});
+  t.after(()=>f.database.close());
+  f.database.prepare('UPDATE source_records SET metadata_json=? WHERE id=?').run(JSON.stringify({sourceTimeKnown:false}),f.source.id);
+  const result=await analyze(f,async call=>stateJudgmentFixture(call,(task,data)=>{
+    assert.equal(taskEvidence(task,data)[0].occurredAt,null);
+    return {row:{deadline:[{sourceId:task.sourceIds[0],relation:'on-or-before',date:'2026-07-15',boundary:'none'}]}};
+  }));
+  const stored=f.repository.getMemory(result.proposal.resultMemoryId);
+  assert.equal(readReportedStateDraft(stored).goalClaim.deadlineDate,'2026-07-15');
+});
+
+test('a narrowing link with identical scope retains evidence and leaves the preceding version active', async t=>{
+  const f=setupRequest({stateFamily:'condition',targetLabel:'腰酸'});
+  t.after(()=>f.database.close());
+  const original=await analyze(f,async call=>stateJudgmentFixture(call));
+  const next=add(f,{suffix:'2',stateFamily:'condition',content:'今天腰没怎么酸。',targetLabel:'腰酸',
+    sourceAt:'2026-07-11T00:00:00Z'});
+  const result=await analyze(next,async call=>stateJudgmentFixture(call,task=>{
+    const matchRef=task.candidateIds[0];
+    return {matchRef,row:{time:'temporary',change:'progress'},
+      links:[{from:task.memoryIds[0],to:matchRef,relation:'narrows',overlap:'exact'}]};
+  }));
+  assert.equal(result.proposal,null);
+  assert.equal(result.merged.observations[0].qualification,'qualified');
+  assert.equal(f.repository.getMemory(original.proposal.resultMemoryId).status,'active');
+});
+
+test('a source-authorized speaker uses the same evidence contract in judgment and application', async t => {
+  for (const family of ['preference', 'belief']) {
+    const f = setupRequest({ stateFamily: family, targetSpec: roleTargets[family], hasSpeakerRole: false,
+      sourceMetadata: { speakerIdentity: { actorRole: 'user', actorKey: 'user' } } });
+    t.after(() => f.database.close());
+    const result = await analyze(f, async call => stateJudgmentFixture(call));
+    assert.equal(result.proposal?.review_state, 'pending');
+    assert.equal(f.repository.getMemory(result.proposal.resultMemoryId)?.status, 'active');
   }
-  const context = await prepareStateMemoryCandidates({ repository: f.repository, request: f.request });
-  assert.ok(context.candidates.some(item => item.id === 'same-city'), 'The same ID remains eligible under a different label.');
-  assert.ok(!context.candidates.some(item => item.id === 'another-city'), 'A different ID remains separate despite an identical label.');
+});
+
+test('an observed or inferred intake can update a directly reported occupation', async t => {
+  const config = { stateFamily: 'identity', targetLabel: '职业', targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } };
+  const first = setupRequest({ ...config, content: '我现在做制图员。' });
+  t.after(() => first.database.close());
+  const initial = await judgeOne(first, () => ({ row: { value: '制图员' } }));
+  let previous = initial.proposal.resultMemoryId;
+  for (const [index, evidenceMode, occupation] of [[2, 'observed', '测绘工程师'], [3, 'inferred', '技术负责人']]) {
+    const item = add(first, { ...config, suffix: String(index), representationLayer: 'inferred', evidenceMode,
+      sourceAt: `2026-07-1${index}T14:00:00Z`, content: `我已经换岗，现在是${occupation}。` });
+    const result = await judgeOne(item, (task, data) => {
+      assert.equal(task.evidenceMode, evidenceMode);
+      const candidate = data.candidates.find(row => task.candidateIds.includes(row.id) && row.current?.content.includes(index === 2 ? '制图员' : '测绘工程师'));
+      assert.ok(candidate, 'The committed state is available for comparison.');
+      return { matchRef: candidate.id, row: { value: occupation, change: 'update' },
+        links: [{ from: task.memoryIds[0], to: candidate.id, relation: 'replaces', overlap: 'exact' }] };
+    });
+    assert.equal(result.proposal?.action, 'supersede', result.reason);
+    assert.equal(result.proposal.review_state, 'pending');
+    assert.equal(first.repository.getMemory(previous).status, 'superseded');
+    const active = first.repository.getMemory(result.proposal.resultMemoryId);
+    assert.deepEqual([active.status, active.representation_layer], ['active', 'reported']);
+    assert.equal(readReportedStateDraft(active).identityClaim.valueText, occupation);
+    previous = active.id;
+  }
+
+  const uncertain = add(first, { ...config, suffix: '4', representationLayer: 'inferred', evidenceMode: 'observed',
+    sourceAt: '2026-07-14T14:00:00Z', content: '我这几天替同事主持早会。' });
+  const result = await judgeOne(uncertain, () => ({ row: { verdict: 'evidence', basis: 'observation', value: '主持早会' } }));
+  assert.equal(result.status, 'provisional-review');
+  assert.equal(result.proposal, null);
+  assert.equal(first.repository.getMemory(previous).status, 'active');
+});
+
+test('a behavioral signal retains a preference observation without promoting it as an explicit preference', async t => {
+  const f = setupRequest({ targetLabel: '老式鸡蛋糕', content: '刚刷到老式鸡蛋糕，忽然想吃，明天有空试做。' });
+  t.after(() => f.database.close());
+  const result = await analyze(f, async call => stateJudgmentFixture(call, task => ({
+    row: { verdict: 'evidence', basis: 'observation', signal: 'active_sharing' },
+    formation: [{ level: 'selection_tendency', supportIds: task.memoryIds, oppositionIds: [], reason: '想试一次' }],
+  })));
+  assert.equal(result.proposal, null);
+  assert.equal(result.preferenceProposal, undefined);
+  assert.equal(result.merged.observations[0].signal, 'active_sharing');
+  assert.equal(result.merged.observations[0].qualification, 'qualified');
+  assert.equal(result.merged.observations[0].scope.currentRepresentationLayer, 'inferred');
+});
+
+test('a directly stated preference is reported from either intake and keeps the formation receipt', async t => {
+  for (const layer of ['reported', 'inferred']) {
+    const f = setupRequest({ representationLayer: layer, evidenceMode: layer === 'reported' ? 'explicit' : 'observed',
+      targetLabel: '清茶', content: '我煮茶总选清茶，最喜欢这个味道。' });
+    t.after(() => f.database.close());
+    const result = await analyze(f, async call => stateJudgmentFixture(call, task => ({
+      row: { signal: 'repeated_behavior' },
+      formation: [{ level: 'no_conclusion', supportIds: task.memoryIds, oppositionIds: [], reason: '一次自述' }],
+    })));
+    assert.equal(result.proposal?.action, 'create', result.reason);
+    assert.equal(f.repository.getMemory(result.proposal.resultMemoryId).representation_layer, 'reported');
+    const [run] = f.repository.listStateAnalysisRuns(agentId, { analysisRequestId: f.request.id });
+    assert.deepEqual(run.output.formation.supportIds, [f.memory.id]);
+    assert.equal(result.merged.observations[0].signal, 'explicit_preference');
+  }
+});
+
+test('dismissing inferred preference evidence blocks replay only inside its world', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const request = { agent_id: 'agent-test', subject_role: 'user', subject_key: 'user',
+    canonical_key: 'user:preference:tea', target_label: 'tea' };
+  const { agent_id: agentId, subject_role: subjectRole, subject_key: subjectKey, canonical_key: canonicalKey } = request;
+  const worlds = [
+    { reality: 'fictional', worldId: 'chat', worldFrame: 'dream' },
+    { reality: 'real', worldId: 'chat', worldFrame: 'relational' },
+  ];
+  const choices = ['At the market I chose tea, and I dreamed I chose tea there too.',
+    'I picked tea in a café today, then ordered tea in my dream.'];
+  const sources = choices.map((content, i) => repository.upsertSource({ agentId, sourceKind: 'conversation',
+    externalId: `choice-${i}`, occurredAt: `2026-07-1${i}T12:00:00.000Z`, speaker: 'User', content }));
+  const supported = worlds.map(world => sources.map((source, i) => {
+    const memory = repository.upsertMemory({ agentId, kind: 'event', layer: 'episodic', subjectRole, subjectKey, ...world,
+      content: world.worldFrame === 'dream' ? 'The speaker chose tea in a dream.' : 'The speaker chose tea in waking life.',
+      knownAt: source.occurred_at, evidenceMode: 'observed' });
+    repository.linkSource(memory.id, source.id, 'evidence', { authority: 'subject_firsthand', sourceTrust: 1, evidenceStrength: 1 });
+    repository.recordStateEvidenceObservation({ agentId, stateFamily: 'preference', subjectRole, subjectKey, canonicalKey,
+      memoryId: memory.id, evidenceGroupId: source.id, contextId: `choice-context-${i}`, signal: 'active_choice',
+      claimedDirection: 'support', effectiveDirection: 'support', qualification: 'qualified', confidence: 0.9,
+      origin: 'deterministic', scope: { currentRepresentationLayer: 'inferred' }, payloadSchemaVersion: 'test-behavior-v1',
+      sourceIds: [source.id] });
+    return memory.id;
+  }));
+  const form = i => applyPreferenceJudgment(repository, request, { formation: {
+    level: 'selection_tendency', supportIds: supported[i], oppositionIds: [], reason: 'Two separate choices.',
+  } }, worlds[i]);
+  const dream = form(0).proposal;
+  assert.equal(repository.getMemory(dream.resultMemoryId).world_frame, 'dream');
+  resolvePreferenceStateProposal(repository, { agentId, proposalId: dream.id, action: 'dismiss', resolvedBy: 'human:test' });
+  assert.equal(repository.getMemory(dream.resultMemoryId).status, 'deleted');
+  assert.equal(form(0).proposal, null);
+  const real = form(1).proposal;
+  assert.ok(real);
+  assert.deepEqual(real.evidence.flatMap(row => row.sourceIds).sort(), dream.evidence.flatMap(row => row.sourceIds).sort());
+  const result = repository.getMemory(real.resultMemoryId);
+  assert.deepEqual([result.reality, result.status], ['real', 'active']);
+});
+
+test('an explicit broader belief replaces its matching version and preserves the former scope in history', async t => {
+  const f = setupRequest({ stateFamily: 'belief', targetSpec: roleTargets.belief, targetLabel: '出门留备份',
+    content: '我觉得出远门时应该留备份。' });
+  t.after(() => f.database.close());
+  const original = await analyze(f, async call => stateJudgmentFixture(call, () => ({ row: { scope: '出远门' } })));
+  const next = add(f, { suffix: '2', stateFamily: 'belief', targetSpec: roleTargets.belief, targetLabel: '出门留备份',
+    content: '我改主意了，以后短途出门也要留备份。', sourceAt: '2026-07-11T00:00:00Z' });
+  const result = await analyze(next, async call => stateJudgmentFixture(call, task => {
+    const matchRef = task.candidateIds[0];
+    return { matchRef, row: { change: 'widen', scope: '短途及远行' },
+      links: [{ from: task.memoryIds[0], to: matchRef, relation: 'broadens', overlap: 'partial' }] };
+  }));
+  assert.equal(result.proposal?.action, 'supersede');
+  assert.equal(result.proposal.review_state, 'pending');
+  assert.equal(f.repository.getMemory(result.proposal.resultMemoryId).status, 'active');
+  assert.equal(f.repository.getMemory(original.proposal.resultMemoryId).status, 'superseded');
+});
+
+test('an opposite preference in a narrower context leaves the preference root active after withdrawal', async t => {
+  const f = setupRequest({ targetLabel: '咖啡', content: '我喜欢喝咖啡。' });
+  t.after(() => f.database.close());
+  const original = await analyze(f, async call => stateJudgmentFixture(call));
+  const next = add(f, { suffix: '2', targetLabel: '咖啡', content: '只有睡前我不爱喝咖啡，会睡不着。',
+    sourceAt: '2026-07-11T00:00:00Z' });
+  const result = await analyze(next, async call => stateJudgmentFixture(call, task => {
+    const matchRef = task.candidateIds[0];
+    return { matchRef, row: { stance: 'deny', change: 'narrow', scope: '睡前', scopeKind: 'context_only' },
+      links: [{ from: task.memoryIds[0], to: matchRef, relation: 'narrows', overlap: 'partial' }] };
+  }));
+  assert.equal(result.proposal?.action, 'add_scoped_exception');
+  const exception = f.repository.getMemory(result.proposal.resultMemoryId);
+  assert.equal(exception.status, 'active');
+  resolveReportedStateProposal(f.repository, { agentId, proposalId: result.proposal.id, action: 'dismiss' });
+  assert.equal(f.repository.getMemory(exception.id).status, 'deleted');
+  assert.equal(f.repository.getMemory(original.proposal.resultMemoryId).status, 'active');
+});
+
+test('a narrower disposition exception preserves the broad disposition', async t => {
+  const targetLabel = '主动招呼新同事';
+  const f = setupRequest({ stateFamily: 'disposition', targetLabel, content: '不论在哪个团队，我都会主动招呼新同事。' });
+  t.after(() => f.database.close());
+  const original = await judgeOne(f, () => ({ row: {} }));
+  const root = original.proposal.resultMemoryId;
+  const next = add(f, { stateFamily: 'disposition', suffix: '2', targetLabel,
+    content: '只有在值夜班的时候，我一般不会主动招呼新同事。', sourceAt: '2026-07-11T00:00:00Z' });
+  const result = await judgeOne(next, task => matchCurrent(task, {
+    stance: 'deny', change: 'narrow', scope: '值夜班', pattern: 'repeated_single_context',
+  }, 'partial', 'narrows'));
+  assert.equal(result.proposal?.action, 'add_scoped_exception', result.reason);
+  const exception = f.repository.getMemory(result.proposal.resultMemoryId);
+  assert.equal(result.proposal.review_state, 'pending');
+  assert.equal(exception.status, 'active');
+  assert.equal(f.repository.getMemory(root).status, 'active');
+  resolveReportedStateProposal(f.repository, { agentId, proposalId: result.proposal.id, action: 'dismiss' });
+  assert.equal(f.repository.getMemory(exception.id).status, 'deleted');
+  assert.equal(f.repository.getMemory(root).status, 'active');
+});
+
+test('two preference subcategory exceptions keep independent keys under the same root', async t => {
+  const content = '我喜欢喝咖啡。';
+  const f = setupRequest({ targetLabel: '咖啡', content });
+  t.after(() => f.database.close());
+  const original = await judgeOne(f, () => ({ row: {} }));
+  const root = f.repository.getMemory(original.proposal.resultMemoryId);
+  const exceptions = [];
+  for (const [index, scope] of ['冰美式', '冷萃'].entries()) {
+    const next = add(f, { suffix: String(index + 2), targetLabel: '咖啡',
+      content: '咖啡里我不喜欢喝' + scope + '。', sourceAt: '2026-07-1' + (index + 1) + 'T00:00:00Z' });
+    const result = await analyze(next, async call => stateJudgmentFixture(call, (task, data) => {
+      const matchRef = data.candidates.find(item => item.current?.content === root.content)?.id;
+      assert.ok(task.candidateIds.includes(matchRef));
+      return { matchRef, row: { stance: 'deny', change: 'narrow', scope, scopeKind: 'subcategory' },
+        links: [{ from: task.memoryIds[0], to: matchRef, relation: 'narrows', overlap: 'partial' }] };
+    }));
+    assert.equal(result.proposal?.action, 'add_scoped_exception');
+    const exception = f.repository.getMemory(result.proposal.resultMemoryId);
+    assert.equal(readReportedStateDraft(exception).preferenceClaim.scope.label, scope);
+    exceptions.push({ exception, proposal: result.proposal });
+  }
+  assert.notEqual(exceptions[0].exception.state_scope_key, exceptions[1].exception.state_scope_key);
+  assert.ok(exceptions.every(({ exception }) => f.repository.getMemory(exception.id).status === 'active'));
+  resolveReportedStateProposal(f.repository, { agentId, proposalId: exceptions[0].proposal.id, action: 'dismiss' });
+  assert.equal(f.repository.getMemory(exceptions[0].exception.id).status, 'deleted');
+  assert.equal(f.repository.getMemory(exceptions[1].exception.id).status, 'active');
+  assert.equal(f.repository.getMemory(root.id).status, 'active');
 });

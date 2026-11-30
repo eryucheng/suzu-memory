@@ -154,7 +154,7 @@ test("builds one complete family-isolated snapshot with every qualification visi
   assert.equal(result.snapshot.groups.evidence.find((group) => group.id === "event:shared").observationIds.length, 2);
   assert.deepEqual(result.snapshot.groups.observationsWithoutContext, ["observation-unresolved"]);
   assert.equal(result.snapshot.observations.find((item) => item.id === support.observation.id).sources[0].content, "原始证据 support");
-  assert.equal(result.snapshot.inputPolicy.evidenceGroupsAreNotVotes, true);
+  assert.equal(result.snapshot.synthesisEligibility, 'family-policy-required');
   assert.equal(Number(fixture.database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count), before);
   fixture.database.close();
 });

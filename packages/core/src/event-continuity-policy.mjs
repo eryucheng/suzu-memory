@@ -1,9 +1,18 @@
+import { joinPersonText, normalizePersonText, createPersonTextAccessor } from './person-text.mjs';
 import { createHash } from 'node:crypto';
+import { executionEventSourceView } from './event-source-execution.mjs';
+import { evidenceSourceSpeakerIdentity, reportedStateEvidenceAvailable } from './memory-input.mjs';
+import { memoryWorldScope, memoryWorldsCompatible } from './ontology.mjs';
+import { reconcileReportedStateEvidence } from './reported-state-evidence.mjs';
+import { ROOT_STATE_SCOPE_KEY } from './state-scope.mjs';
+import { withEmbeddingInputMutation } from './embedding-invalidation.mjs';
+import { MEMORY_DISPUTE_PROVENANCE, refreshMemoryDisputes } from './memory-disputes.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const modelProvenance = 'event-continuity-v1';
 const humanProvenance = 'event-continuity-human-v1';
 const provenance = [modelProvenance, humanProvenance];
+const terminalRelations = new Set(['completes', 'cancels']);
 
 export function restoreEventContinuityEdges(repository) {
   const affected = repository.database.prepare(`
@@ -41,7 +50,7 @@ export function restoreEventContinuityEdges(repository) {
     LIMIT 1
   `);
   for (const row of affected) {
-    const { evidenceSourceIds, rationale, contentHash } = JSON.parse(row.decision);
+    const { evidenceSourceIds, rationale, personSpans, contentHash } = JSON.parse(row.decision);
     if (!Array.isArray(evidenceSourceIds) || !evidenceSourceIds.length) continue;
     const evidence = new Set(evidenceSourceIds);
     const links = readSources.all(row.id, row.target_id, row.agent_id).filter(source => evidence.has(source.id));
@@ -52,7 +61,7 @@ export function restoreEventContinuityEdges(repository) {
     repository.upsertEdge({
       agentId: row.agent_id, fromMemoryId: row.id, toMemoryId: row.target_id, relation: 'same_thread',
       direction: 'directed', weight: 1, confidence: 1, provenance: reviewed ? humanProvenance : modelProvenance,
-      metadata: { evidenceSourceIds, rationale },
+      metadata: { evidenceSourceIds, rationale, ...(personSpans && { personSpans }) },
     });
   }
 }
@@ -64,9 +73,189 @@ export function eventContinuityFingerprint(repository, agentId, memoryId) {
   return hash([
     ...['id', 'kind', 'layer', 'status', 'title', 'content', 'subject_role', 'subject_key', 'reality', 'world_id',
       'world_frame', 'event_date', 'event_start', 'event_end', 'known_at', 'temporal_state'].map(key => memory[key]),
+    ...(memory.metadata?.eventTimeRange ? [memory.metadata.eventTimeRange] : []),
     detail.roles.map(role => [role.role, role.actor_role, role.actor_key]).sort(),
     detail.sources.map(source => [source.id, source.content, source.occurred_at, source.lifecycle]).sort(),
   ]);
+}
+
+const goalEvidenceHash = (repository, agentId, memoryId, targetMemoryId) => hash([
+  eventContinuityFingerprint(repository, agentId, memoryId), eventContinuityFingerprint(repository, agentId, targetMemoryId),
+]);
+
+export function eventGoalEvidenceIsCurrent(repository, agentId, evidence, erasedSources) {
+  const { memoryId, targetMemoryId, relation, revision, sourceIds, evidenceHash } = evidence;
+  if (!terminalRelations.has(relation) || sourceIds.some(id => erasedSources?.has(id))) return false;
+  const memory = repository.getMemory(memoryId);
+  const decision = memory?.metadata.eventContinuity;
+  const edge = decision?.targetMemoryId === targetMemoryId && decision.relation === relation
+    && repository.findEdge({ agentId, fromMemoryId: memoryId, toMemoryId: targetMemoryId, relation });
+  return memory?.agent_id === agentId && memory.status === 'active' && edge && provenance.includes(edge.provenance)
+    && Number(memory.metadata.eventContinuityRevision || 0) === revision
+    && sourceIds.every(id => edge.metadata.evidenceSourceIds?.includes(id))
+    && goalEvidenceHash(repository, agentId, memoryId, targetMemoryId) === evidenceHash;
+}
+
+export function queueEventGoalEvaluations(repository, agentId, memory, target, relation, evidenceSourceIds) {
+  if (!target || !terminalRelations.has(relation) || memory.status !== 'active' || memory.reality !== 'real'
+    || !['user', 'agent', 'other'].includes(memory.subject_role) || !memory.subject_key
+    || memory.subject_role !== target.subject_role || memory.subject_key !== target.subject_key
+    || !memoryWorldsCompatible(memory, target, { allowRealSpaces: true })) return;
+  const view = executionEventSourceView(repository, agentId);
+  if (view && (!view.allows(memory) || !view.allows(target))) return;
+  const proof = new Set(evidenceSourceIds);
+  const sources = id => repository.listMemorySources(id).filter(source => source.relation === 'evidence'
+    && source.lifecycle === 'active' && proof.has(source.id) && (!view || view.sourceIds.has(source.id)));
+  const targetSources = sources(target.id);
+  const completionSources = sources(memory.id).filter(source => {
+    const author = evidenceSourceSpeakerIdentity(source);
+    return author?.actorRole === memory.subject_role && author.actorKey === memory.subject_key;
+  });
+  if (!targetSources.length || !completionSources.length) return;
+  // Earlier versions can still hold the evidence that identifies the open goal.
+  const rows = repository.database.prepare(`SELECT DISTINCT node.id, node.canonical_key FROM memory_sources link
+    JOIN memory_nodes node ON node.id=link.memory_id
+    WHERE node.agent_id=? AND node.subject_role=? AND node.subject_key=? AND node.reality='real'
+      AND memory_worlds_compatible(node.reality, node.world_id, node.world_frame, ?, ?, ?)
+      AND node.state_family='goal' AND node.representation_layer='reported' AND node.state_scope_key=?
+      AND node.layer<>'provisional' AND (node.status IN ('active','superseded') OR (node.status='disputed'
+        AND node.valid_to IS NULL AND json_extract(node.metadata_json, '$.memoryDisputeBase')=1))
+      AND ${reportedStateEvidenceAvailable('link')}
+      AND link.source_id IN (SELECT value FROM json_each(?))`).all(agentId, memory.subject_role, memory.subject_key,
+    memory.reality, memory.world_id, memory.world_frame, ROOT_STATE_SCOPE_KEY, JSON.stringify(targetSources.map(source => source.id)));
+  const goalKeys = new Set(rows.filter(row => !view || view.memoryIds.has(row.id)).map(row => row.canonical_key).filter(Boolean));
+  if (!goalKeys.size) return;
+  const evidence = { memoryId: memory.id, targetMemoryId: target.id, relation,
+    revision: Number(memory.metadata.eventContinuityRevision || 0),
+    sourceIds: [...new Set([...targetSources, ...completionSources].map(source => source.id))].sort(),
+    evidenceHash: goalEvidenceHash(repository, agentId, memory.id, target.id) };
+  const withdrawn = repository.database.prepare(`SELECT 1 FROM memory_state_analysis_requests request
+    JOIN memory_reported_state_proposals proposal ON proposal.agent_id=request.agent_id
+      AND proposal.id=json_extract(request.metadata_json,'$.proposalId')
+    WHERE request.agent_id=? AND request.canonical_key=? AND proposal.review_state='dismissed'
+      AND json_extract(request.metadata_json,'$.eventGoalEvidence.evidenceHash')=? LIMIT 1`);
+  const existing = repository.database.prepare(`SELECT 1 FROM memory_state_analysis_requests
+    WHERE agent_id=? AND batch_id=? AND candidate_index=0`);
+  const knownAt = completionSources.map(source => source.known_at).filter(Boolean).sort().at(-1);
+  for (const canonicalKey of goalKeys) {
+    const batchId = 'event-goal-' + hash([canonicalKey, evidence]).slice(0,24);
+    if (existing.get(agentId, batchId) || withdrawn.get(agentId, canonicalKey, evidence.evidenceHash)) continue;
+    let current;
+    try {
+      current = repository.getCurrentCanonicalMemory({ ...memoryWorldScope(memory), agentId,
+        subjectRole: memory.subject_role, subjectKey: memory.subject_key, canonicalKey,
+        representationLayer: 'reported', stateFamily: 'goal', includeDisputed: true });
+    } catch (error) {
+      if (error.code !== 'EVENT_SOURCE_TASK_DEFERRED') throw error;
+      continue;
+    }
+    if (!current || !memoryWorldsCompatible(memory, current, { allowRealSpaces: true }) || view && !view.allows(current)
+      || Date.parse(knownAt) < Date.parse(current.valid_from)) continue;
+    repository.recordStateAnalysisRequest({ agentId, batchId, candidateIndex: 0,
+      stateFamily: 'goal', subjectRole: current.subject_role, subjectKey: current.subject_key, canonicalKey,
+      targetLabel: current.title || current.content, evidenceMode: 'explicit', representationLayer: 'reported',
+      memoryIds: [memory.id], sourceIds: completionSources.map(source => source.id), metadata: { eventGoalEvidence: evidence } });
+  }
+}
+
+export function revalidateEventGoalEvaluations(repository, agentId, memoryIds) {
+  const requests = repository.database.prepare(`SELECT id, status, metadata_json FROM memory_state_analysis_requests
+    WHERE agent_id=? AND state_family='goal' AND status IN ('pending','completed')
+      AND json_extract(metadata_json,'$.eventGoalEvidence.memoryId') IN (SELECT value FROM json_each(?))`)
+    .all(agentId, JSON.stringify(memoryIds));
+  const applied = new Set();
+  for (const row of requests) {
+    const { eventGoalEvidence, proposalId } = JSON.parse(row.metadata_json);
+    if (eventGoalEvidenceIsCurrent(repository, agentId, eventGoalEvidence)) continue;
+    if (row.status === 'pending') repository.resolveStateAnalysisRequest({ agentId, requestId: row.id, status: 'cancelled',
+      errorMessage: 'event-continuity-evidence-changed' });
+    else if (proposalId) applied.add(eventGoalEvidence.memoryId);
+  }
+  if (applied.size) reconcileReportedStateEvidence(repository, { agentId, memoryIds: [...applied] });
+}
+
+const quoteMarks = [['「', '」'], ['“', '”'], ['"', '"']];
+const quotePattern = /「([^」]+)」|“([^”]+)”|"([^"\n]+)"/gu;
+const punctuation = { '，': ',', '。': '.', '！': '!', '？': '?', '；': ';', '：': ':' };
+const wordCharacter = /[\p{Script=Latin}\p{N}_]/u;
+const normalizePunctuation = text => text.replace(/[，。！？；：]/gu, mark => punctuation[mark]);
+const stripQuoteEnd = text => text.trim().replace(/[,.;:!?]+$/u, '').trimEnd();
+
+function quoteRange(text, quote) {
+  if (typeof text !== 'string') return null;
+  const body = normalizePunctuation(text);
+  const normalized = normalizePunctuation(quote);
+  const find = (term, from) => {
+    for (let start = body.indexOf(term, from); start >= 0; start = body.indexOf(term, start + 1)) {
+      const end = start + term.length;
+      if (wordCharacter.test(term[0]) && wordCharacter.test(body[start - 1] || '')) continue;
+      if (wordCharacter.test(term.at(-1)) && wordCharacter.test(body[end] || '')) continue;
+      return { start, end };
+    }
+    return null;
+  };
+  const exact = stripQuoteEnd(normalized);
+  if (!exact) return null;
+  const literal = find(exact, 0);
+  if (literal) return literal;
+  const terms = normalized.split(/…+|\.{3,}/u).map(stripQuoteEnd).filter(Boolean);
+  if (!terms.length) return null;
+  for (let first = find(terms[0], 0); first; first = find(terms[0], first.start + 1)) {
+    let current = first;
+    for (const term of terms.slice(1)) {
+      const next = find(term, current.end);
+      if (!next || /[.!?;\r\n]/u.test(body.slice(current.end, next.start))) {
+        current = null;
+        break;
+      }
+      current = next;
+    }
+    if (current) return { start: first.start, end: current.end };
+  }
+  return null;
+}
+
+function bindQuote(quote, node, sources, model) {
+  if ((node.evidence_mode ?? node.evidenceMode) === 'manual') {
+    const wire = model?.wireView(node.id, 'content');
+    const text = wire?.text ?? node.content;
+    const range = quoteRange(text, quote);
+    if (!range) return null;
+    try { return wire ? wire.slice(range.start, range.end) : normalizePersonText(text.slice(range.start, range.end)); }
+    catch (error) { if (error instanceof RangeError) return null; throw error; }
+  }
+  for (const source of sources) {
+    const range = quoteRange(source.content, quote);
+    if (range) return normalizePersonText(source.content.slice(range.start, range.end));
+  }
+  return null;
+}
+
+/** Resolve the two quotations into the stored evidence's coordinates. */
+export function bindEventContradictionRationale(rationale, memory, target, memorySources, targetSources, model, codec) {
+  const value = normalizePersonText(rationale ?? '');
+  const { text } = value;
+  const quotations = [...text.matchAll(quotePattern)];
+  if (quotations.length !== 2) return null;
+  const phrases = quotations.map(match => match[1] ?? match[2] ?? match[3]);
+  if (stripQuoteEnd(normalizePunctuation(phrases[0])) === stripQuoteEnd(normalizePunctuation(phrases[1]))) return null;
+  const evidence = [[memory, memorySources], [target, targetSources]];
+  const excerpts = phrases.map((phrase, i) => bindQuote(phrase, ...evidence[i], model));
+  if (excerpts.some(excerpt => !excerpt) || normalizePunctuation(excerpts[0].text) === normalizePunctuation(excerpts[1].text)) return null;
+  const marks = excerpts.map(excerpt => quoteMarks.find(([, end]) => !excerpt.text.includes(end)));
+  if (marks.some(pair => !pair)) return null;
+  const [first, second] = quotations;
+  if (!codec && value.personSpans.length) return value;
+  const accessor = createPersonTextAccessor(value);
+  const literal = (start, end) => codec ? codec.decodeText(text.slice(start, end)) : accessor.slice(start, end);
+  const wrapped = excerpts.map((excerpt, index) => joinPersonText([marks[index][0], excerpt, marks[index][1]]));
+  const bound = joinPersonText([literal(0, first.index), wrapped[0], literal(first.index + first[0].length, second.index),
+    wrapped[1], literal(second.index + second[0].length, text.length)]);
+  return codec || bound.personSpans.length ? bound : bound.text;
+}
+
+export function eventContradictionIsGrounded(...args) {
+  return Boolean(bindEventContradictionRationale(...args));
 }
 
 // Use the existing durable maintenance store; the analysis is complete and its
@@ -136,12 +325,17 @@ export function invalidateEventContinuity(repository, { agentId, memoryId, sourc
       .all(agentId, memoryId);
     for (const review of reviews) affected.add(JSON.parse(review.payload_json).memoryId);
     if (!affected.size) return [];
+    const disputes = repository.database.prepare(`SELECT id, from_memory_id, to_memory_id FROM memory_edges
+      WHERE agent_id = ? AND relation = 'contradicts' AND provenance = ?
+        AND from_memory_id IN (SELECT value FROM json_each(?))`)
+      .all(agentId, MEMORY_DISPUTE_PROVENANCE, JSON.stringify([...affected]));
+    const unboundSides = new Set(disputes.map(edge => edge.from_memory_id));
     const group = memory.metadata?.eventIdentityKey
       ? repository.database.prepare(`SELECT id FROM memory_nodes WHERE agent_id = ?
           AND json_extract(metadata_json, '$.eventIdentityKey') = ? ORDER BY rowid`).all(agentId, memory.metadata.eventIdentityKey).map(row => row.id)
       : [memoryId];
     repository.database.prepare(`DELETE FROM memory_edges WHERE agent_id = ?
-      AND id IN (SELECT value FROM json_each(?))`).run(agentId, JSON.stringify(edges.map(edge => edge.id)));
+      AND id IN (SELECT value FROM json_each(?))`).run(agentId, JSON.stringify([...edges, ...disputes].map(edge => edge.id)));
     const remaining = repository.database.prepare(`SELECT from_memory_id, to_memory_id FROM memory_edges WHERE agent_id = ?
       AND provenance IN (?, ?) AND relation = 'same_thread'`).all(agentId, ...provenance);
     const unvisited = new Set(group);
@@ -157,8 +351,9 @@ export function invalidateEventContinuity(repository, { agentId, memoryId, sourc
         const node = repository.getMemory(id);
         const metadata = { ...node.metadata, eventIdentityKey: key };
         const timestamp = new Date(Math.max(Date.now(), Date.parse(node.updated_at) + 1)).toISOString();
-        repository.database.prepare('UPDATE memory_nodes SET canonical_key = ?, metadata_json = ?, updated_at = ? WHERE agent_id = ? AND id = ?')
-          .run(key, JSON.stringify(metadata), timestamp, agentId, id);
+        withEmbeddingInputMutation(repository, [id], () => repository.database.prepare(
+          'UPDATE memory_nodes SET canonical_key = ?, metadata_json = ?, updated_at = ? WHERE agent_id = ? AND id = ?')
+          .run(key, JSON.stringify(metadata), timestamp, agentId, id));
         repository.syncSearch(id);
       }
     }
@@ -169,10 +364,16 @@ export function invalidateEventContinuity(repository, { agentId, memoryId, sourc
       if (!node || node.agent_id !== agentId) continue;
       const metadata = { ...node.metadata, eventContinuityRevision: Number(node.metadata?.eventContinuityRevision || 0) + 1 };
       delete metadata.eventContinuity;
+      if (unboundSides.has(id)) delete metadata.memoryDisputeSide;
       const timestamp = new Date(Math.max(Date.now(), Date.parse(node.updated_at) + 1)).toISOString();
       repository.database.prepare('UPDATE memory_nodes SET metadata_json = ?, updated_at = ? WHERE agent_id = ? AND id = ?')
         .run(JSON.stringify(metadata), timestamp, agentId, id);
+      if (unboundSides.has(id) && node.status !== 'deleted' && !node.metadata.manuallyEdited) {
+        repository.updateMemoryStatus(id, 'active', { refreshDisputes: false });
+      }
     }
+    if (disputes.length) refreshMemoryDisputes(repository, agentId, [...affected, ...disputes.map(edge => edge.to_memory_id)]);
+    revalidateEventGoalEvaluations(repository, agentId, [...affected]);
     repository.database.prepare(`UPDATE memory_maintenance_tasks SET review_state = 'dismissed', reviewed_by = 'system:memory-invalidation',
       review_note = ?, reviewed_at = ?, updated_at = ?
       WHERE agent_id = ? AND task_type = 'event-continuity-review' AND review_state = 'pending'

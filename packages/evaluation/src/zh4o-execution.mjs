@@ -2,6 +2,12 @@ function text(value) {
   return String(value ?? '').trim();
 }
 
+export async function flushBenchmarkOrganization(adapter, memory, archivePass, options) {
+  if (archivePass.progress?.pending?.inputEvents !== 0
+    || !memory.maintenanceStatus({ limit: 1 }).structureQueue.pendingMemoryCount) return null;
+  return adapter.onIdle({ ...options, processInputEvents: false, flushStructure: true });
+}
+
 export function questionFailure(error) {
   const message = text(error?.message) || 'Unknown question failure.';
   const code = text(error?.code || error?.cause?.code);
@@ -37,7 +43,7 @@ export function memoryPreparationDiagnostics({ passes = [], inputEvents = [], in
       if (failure.infrastructure) infrastructureFailures.set(JSON.stringify(failure), failure);
     }
     for (const key of ['error', 'failures', 'maintenance', 'semantic', 'embedding', 'tasks', 'results', 'result', 'input', 'batches',
-      'semanticTasks', 'stateAnalysis', 'automaticStateAcceptance', 'pendingStateMaterialization', 'eventContinuity',
+      'semanticTasks', 'stateAnalysis', 'automaticStateAcceptance', 'pendingStateMaterialization',
       'consolidation', 'structures', 'retrievalContexts', 'reports', 'failed']) visit(value[key]);
   };
   visit(passes);

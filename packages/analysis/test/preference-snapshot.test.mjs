@@ -63,7 +63,7 @@ test("includes every in-scope source instead of dropping sources after eight", (
   const build = fixture(t, { sourceCount: 9 });
   const snapshot = build();
   assert.equal(snapshot.sourceRecords.length, 9);
-  assert.equal(snapshot.memories[0].sourcesTruncated, false);
+  assert.ok(!Object.hasOwn(snapshot.memories[0], 'sourcesTruncated'));
   assert.throws(() => build({ maxSourcesPerMemory: 8 }), /complete 8-source budget/);
   const allowedSourceIds = snapshot.sourceRecords.slice(0, 2).map(source => source.id);
   assert.equal(build({ allowedSourceIds, maxSourcesPerMemory: 2 }).sourceRecords.length, 2);

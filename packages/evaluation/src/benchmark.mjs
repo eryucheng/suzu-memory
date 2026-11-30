@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { countInputEventTokens, countModelTokens, modelTimestampLabel } from '@suzu-memory/core';
 import { loadMemoryConfig, normalizeMemoryConfig, createMemoryServiceFromConfig, createProvidersFromMemoryConfig,
   validateMemoryProviderConfig } from '@suzu-memory/config';
 import { createChatHostMemoryAdapter } from '@suzu-memory/host-adapter';
 import { createMemorySearchSession } from '@suzu-memory/service';
 import { answerWithMemoryTools } from './memory-tool-answer.mjs';
-import { questionFailure, memoryPreparationDiagnostics, finalInputBatches, runQuestionOperation } from './zh4o-execution.mjs';
+import { questionFailure, memoryPreparationDiagnostics, finalInputBatches, runQuestionOperation,
+  flushBenchmarkOrganization } from './zh4o-execution.mjs';
 import { MEMORY_BENCHMARK_VERSION, normalizeMemoryBenchmarkDataset, benchmarkInteger, gradeExactBenchmarkAnswer } from './benchmark-contract.mjs';
 import { createBenchmarkCompletion } from './benchmark-completion.mjs';
 import { readMemoryBenchmarkPreparation } from './benchmark-progress.mjs';
@@ -26,20 +28,22 @@ const OPTIONAL_SEARCH_INSTRUCTION = 'Use suzu_memory_search when older conversat
 const DEFAULT_ANSWER_INSTRUCTION = 'Answer the question using the available conversation evidence. Give a concise answer. '
   + 'For inference questions, draw reasonable conclusions supported by that evidence. If evidence is insufficient, say what is unknown.';
 const keyFor = (sampleId, questionId, mode) => digest([sampleId, questionId, mode]);
-const plainMessage = (name, message) => ({ role: 'user', content: `[${message.occurredAt}] ${name}: ${message.text}` });
-function historyMessages(sample, cutoff, recentTurns) {
+const plainMessage = (name, message, timeZone) => ({ role: 'user',
+  content: `[${modelTimestampLabel(message.occurredAt, timeZone, { seconds: true })}] ${name}: ${message.text}` });
+function historyMessages(sample, cutoff, recentTurns, timeZone) {
   const turns = sample.turns.slice(0, cutoff);
   return turns.slice(Math.max(0, turns.length - recentTurns)).flatMap(turn => [
-    ...(turn.userMessage ? [plainMessage(sample.identity.primaryUserName, turn.userMessage)] : []),
-    ...(turn.assistantMessage ? [plainMessage(sample.identity.companionName, turn.assistantMessage)] : []),
+    ...(turn.userMessage ? [plainMessage(sample.identity.primaryUserName, turn.userMessage, timeZone)] : []),
+    ...(turn.assistantMessage ? [plainMessage(sample.identity.companionName, turn.assistantMessage, timeZone)] : []),
   ]);
 }
-export function buildMemoryBenchmarkMessages({ sample, question, mode, recentTurns = 0, requireSearch = true, answerInstruction = '' }) {
+export function buildMemoryBenchmarkMessages({ sample, question, mode, recentTurns = 0, requireSearch = true,
+  answerInstruction = '', timeZone }) {
   const instructions = [mode === 'memory' ? (requireSearch ? BENCHMARK_SEARCH_INSTRUCTION : OPTIONAL_SEARCH_INSTRUCTION) : '',
-    answerInstruction || DEFAULT_ANSWER_INSTRUCTION, `Current time: ${question.now}.`].filter(Boolean).join('\n\n');
+    answerInstruction || DEFAULT_ANSWER_INSTRUCTION].filter(Boolean).join('\n\n');
   return [{ role: 'system', content: instructions },
-    ...historyMessages(sample, question.cutoff, mode === 'full-history' ? question.cutoff : mode === 'memory' ? recentTurns : 0),
-    { role: 'user', content: question.question }];
+    ...historyMessages(sample, question.cutoff, mode === 'full-history' ? question.cutoff : mode === 'memory' ? recentTurns : 0, timeZone),
+    { role: 'user', content: `Current time: ${modelTimestampLabel(question.now, timeZone, { seconds: true })}.\n\n${question.question}` }];
 }
 
 /**
@@ -242,6 +246,8 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
         current.preparation = { ...pass.progress, observedAt: new Date().toISOString() };
         publish({ type: 'preparation' });
       }
+      const fatal = diagnostic.infrastructureFailures.find(error => error.fatal);
+      if (fatal) throw Object.assign(new Error(fatal.message), { status: fatal.status, code: fatal.code });
     };
     const workKey = `prepare:${sample.id}`;
     const phase = (name, detail = {}) => { active.set(workKey, { sampleId: sample.id, phase: name, ...detail }); publish({ type: 'phase' }); };
@@ -271,16 +277,20 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
         if (state.cursor && !fs.existsSync(memory.paths.databasePath)) throw new Error('Persisted benchmark database is missing.');
         memory.initialize();
         if (state.preparedCutoff !== cutoff) {
+          const { maximumCoreCharacters, maximumCoreTokens, maximumCoreMessages } = memory.defaults.ingestion;
+          const useCharacters = maximumCoreTokens == null;
+          const sizeOf = useCharacters ? events => events.reduce((sum, event) => sum + event.content.text.length, 0) : countInputEventTokens;
+          const messageSize = useCharacters ? text => text.length : countModelTokens;
           let pending = inputRows(memory, ['pending']);
-          let characters = pending.reduce((sum, event) => sum + event.content.text.length, 0), count = pending.length;
-          const threshold = () => characters >= memory.defaults.ingestion.maximumCoreCharacters || count >= memory.defaults.ingestion.maximumCoreMessages;
+          let size = sizeOf(pending), count = pending.length;
+          const threshold = () => size >= (maximumCoreTokens ?? maximumCoreCharacters) || count >= maximumCoreMessages;
           let crossed = threshold();
           for (let index = state.cursor; index < cutoff; index++) {
             signal.throwIfAborted();
             const turn = sample.turns[index];
             await host.afterReply(turn);
             count += Number(Boolean(turn.userMessage)) + Number(Boolean(turn.assistantMessage));
-            characters += (turn.userMessage?.text.length || 0) + (turn.assistantMessage?.text.length || 0);
+            size += messageSize(turn.userMessage?.text || '') + messageSize(turn.assistantMessage?.text || '');
             state.cursor = index + 1;
             state.preparedCutoff = null;
             writeJson(statePath, redact(state));
@@ -291,18 +301,24 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
               recordPass(await context.run({ sampleId: sample.id, phase: 'maintenance' },
                 () => host.onIdle({ now: turn.recordedAt, signal })));
               pending = inputRows(memory, ['pending']);
-              count = pending.length; characters = pending.reduce((sum, event) => sum + event.content.text.length, 0);
+              count = pending.length; size = sizeOf(pending);
             }
             crossed = threshold();
           }
           let last = '', stagnant = 0;
           for (let pass = 0; pass < maximumMaintenancePasses; pass++) {
             signal.throwIfAborted(); phase('maintenance', { turn: state.cursor, cutoff });
-            const result = await context.run({ sampleId: sample.id, phase: 'maintenance' }, () => host.onSessionEnd({ now, signal }));
-            recordPass(result);
-            const current = JSON.stringify(result.progress);
+            const results = await context.run({ sampleId: sample.id, phase: 'maintenance' }, async () => {
+              const options = { now, signal };
+              const archived = await host.onSessionEnd(options);
+              const organized = await flushBenchmarkOrganization(host, memory, archived, options);
+              return organized ? [archived, organized] : [archived];
+            });
+            results.forEach(recordPass);
+            const progress = results.at(-1).progress;
+            const current = JSON.stringify(progress);
             stagnant = current === last ? stagnant + 1 : 0; last = current;
-            if (result.progress?.total === 0 || stagnant >= 3) break;
+            if (progress?.total === 0 || stagnant >= 3) break;
           }
           const events = inputRows(memory);
           const expectedEvents = sample.turns.slice(0, cutoff).reduce((sum, turn) => sum + Number(Boolean(turn.userMessage)) + Number(Boolean(turn.assistantMessage)), 0);
@@ -370,12 +386,11 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
           active.set(rowKey, { sampleId: sample.id, questionId: question.id, mode, phase: response ? 'grading' : 'answer' });
           publish({ type: 'phase' });
           const searchSession = mode === 'memory' && !response ? createMemorySearchSession({ memory: {
-            defaults: reader.defaults,
+            defaults: reader.defaults, agentId: reader.agentId,
+            withRepository: reader.withRepository?.bind(reader),
             search: (query, options) => context.run({ sampleId: sample.id, questionId: question.id, mode, phase: 'query-embedding' },
               () => runQuestionOperation(async () => {
                 const result = await reader.search(query, options);
-                row.retrievals.push({ query, status: result.status, vector: result.vector,
-                  records: result.records, outputBudget: result.outputBudget });
                 if (result.vector?.status === 'error' || result.vector?.warning) throw new Error(result.vector.warning || 'Vector search failed.');
                 return result;
               }, { signal })) }, maximumSearches, searchOptions: { now: question.now, world: sample.world,
@@ -385,9 +400,11 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
           try {
             if (!response) {
               const messages = buildMemoryBenchmarkMessages({ sample, question, mode, recentTurns, requireSearch,
-                answerInstruction: dataset.answerInstruction });
+                answerInstruction: dataset.answerInstruction, timeZone: (reader?.defaults || config.defaults).retrieval.timeZone });
               const result = await context.run({ sampleId: sample.id, questionId: question.id, mode, phase: 'answer' }, async () => {
-                if (searchSession) return answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch });
+                if (searchSession) return answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch,
+                  onSearch: (query, page) => row.retrievals.push({ query, status: page.status, vector: page.result?.vector,
+                    records: page.records, outputBudget: page.result?.outputBudget }) });
                 const completion = await complete(messages, { signal });
                 if (completion.message?.tool_calls?.length || !completion.message?.content?.trim()) throw new Error('Control answer must be plain text.');
                 return { answer: completion.message.content.trim(), messages: [...messages, completion.message], steps: [completion] };

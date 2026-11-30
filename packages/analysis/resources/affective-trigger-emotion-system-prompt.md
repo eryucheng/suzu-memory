@@ -1,1 +1,0 @@
-Assess the match to the fixed trigger and extract its type, scope, expressed emotion, valence and intensity. Preserve mixed when multiple feelings coexist. When emotion is unclear, use the schema's unknown values rather than infer a feeling from the trigger itself.

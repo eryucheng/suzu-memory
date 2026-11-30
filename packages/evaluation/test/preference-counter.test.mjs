@@ -9,8 +9,6 @@ import {
 
 import {
   evaluatePreferenceCounterEvidence,
-  evaluatePreferenceEvidenceSpecialists,
-  mergePreferenceSpecialistEvidence,
 } from "../src/index.mjs";
 
 const policy = Object.freeze({
@@ -113,70 +111,25 @@ function setup({
   return { database, repository, current, evidence, source, canonicalKey, objectLabel };
 }
 
-function common(fixture) {
-  return {
-    memoryId: fixture.evidence.id,
-    sourceIds: [fixture.source.id],
-    confidence: 0.94,
-    rationale: "主体直接表达",
-  };
-}
-
-function analyzers(fixture, {
-  targetMatch = "exact",
-  matchedLabel = fixture.objectLabel,
-  expressionType = "dislikes",
-  directness = "explicit_self_statement",
-  behavior = null,
-  stateTime = "current",
-  scopeKind = "category",
-  scopeLabel = fixture.objectLabel,
-  contextLabel = "",
-  revisionCue = "none",
-} = {}) {
-  return {
-    objectGrounding: async () => ({
-      output: { analyses: [{ ...common(fixture), targetMatch, matchedLabel }] },
-      model: "object-test",
-    }),
-    explicitExpression: async () => ({
-      output: { analyses: expressionType ? [{
-        ...common(fixture), expressionType, directness,
-      }] : [] },
-      model: "explicit-test",
-    }),
-    behaviorConditions: async () => ({
-      output: { analyses: behavior ? [{ ...common(fixture), ...behavior }] : [] },
-      model: "behavior-test",
-    }),
-    sharingAffect: async () => ({ output: { analyses: [] }, model: "sharing-test" }),
-    timeScope: async () => ({
-      output: { analyses: [{
-        ...common(fixture),
-        stateTime,
-        occurrencePattern: "single",
-        scopeKind,
-        scopeLabel,
-        contextLabel,
-        revisionCue,
-      }] },
-      model: "time-test",
-    }),
-  };
-}
-
-async function mergeCounter(fixture, analyzerOverrides = {}) {
-  const evaluation = await evaluatePreferenceEvidenceSpecialists({
-    repository: fixture.repository,
-    agentId: "agent-test",
-    subjectRole: "user",
-    subjectKey: "user",
-    canonicalKey: fixture.canonicalKey,
-    objectLabel: fixture.objectLabel,
-    memoryIds: [fixture.evidence.id],
-    analyzers: analyzers(fixture, analyzerOverrides),
+async function mergeCounter(fixture, options = {}) {
+  const {
+    targetMatch = 'exact', matchedLabel = fixture.objectLabel, expressionType = 'dislikes',
+    directness = 'explicit_self_statement', behavior, stateTime = 'current', scopeKind = 'category',
+    scopeLabel = fixture.objectLabel, contextLabel = '', revisionCue = 'none',
+  } = options;
+  const oppositional = expressionType==='dislikes' || behavior?.behaviorType==='avoidance';
+  const qualification = oppositional?'unresolved':'excluded';
+  const observation = fixture.repository.recordStateEvidenceObservation({
+    agentId:'agent-test',stateFamily:'preference',subjectRole:'user',subjectKey:'user',canonicalKey:fixture.canonicalKey,
+    memoryId:fixture.evidence.id,sourceIds:[fixture.source.id],evidenceGroupId:'counter-evidence',
+    signal:expressionType==='dislikes'?'explicit_rejection':'counter_behavior',qualification,
+    claimedDirection:oppositional?'opposition':'neutral',effectiveDirection:'neutral',confidence:0.94,
+    origin:'imported',payloadSchemaVersion:'historical-counter-evidence',
+    excludedReason:stateTime==='historical'?'explicit-expression-is-historical':qualification==='unresolved'?'counter-match-required':'historic-or-context-limited',
+    payload:{objectGrounding:{targetMatch,matchedLabel},explicitExpression:{expressionType,directness},behaviorConditions:behavior,
+      timeScope:{stateTime,scopeKind,scopeLabel,contextLabel,revisionCue}},
   });
-  return mergePreferenceSpecialistEvidence(fixture.repository, { evaluation, policy });
+  return {observations:[observation]};
 }
 
 for (const failure of ['provider', 'persistence']) test(`counter matching records each receipt before ${failure} failure and recovery`, async t => {

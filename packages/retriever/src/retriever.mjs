@@ -1,23 +1,48 @@
+import path from 'node:path';
 import { createRetrievalQueryPlan } from './query-plan.mjs';
 import { selectRetrievalContext } from './context-selection.mjs';
 import { fuseCandidateLanes } from './candidate-selection.mjs';
 export { fuseCandidateLanes } from './candidate-selection.mjs';
-import { formatPrimary, closedStateLabel, renderRecallOutput } from './context-renderer.mjs';
+import { formatRecallCandidate, closedStateLabel, renderRecallOutput, createRecallPersonProjection } from './context-renderer.mjs';
 import { createStateReadView, isProvisionalMemory as isProvisionalNode, reportedStateEvidenceAvailable,
-  unavailableStructureSummaryIds } from '@suzu-memory/core';
+  unavailableStructureSummaryIds, REAL_WORLD_COMPATIBLE_FRAMES, memoryWorldsCompatible,
+  readRetrievalCacheStamp,
+  ENTITY_KINDS, listPersonFacts, listObservedPersonNames, createPersonFactView, personEntity, boundActorEntity,
+  searchPersonLexical, memoryPersonText } from '@suzu-memory/core';
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 import { createEventSourceView, DEFAULT_MEMORY_TIME_ZONE, withEventSourceExecution, MemoryRepository, openMemoryDatabase } from "@suzu-memory/core";
 
-import { boundedOccurrences, lexicalScore, planVectorQuery, prepareLexicalQuery, recallCorePhrases } from "./query.mjs";
-import { buildOrdinarySeedCandidates, createSeedLexicalScorer, lexicalRoute, seedRoutingAudit } from "./seed-routes.mjs";
+import { normalizedBoundedOccurrences, normalizeOccurrenceTerm, planVectorQuery, prepareLexicalQuery, recallCorePhrases, personQueryNames, queryRoleMentions } from "./query.mjs";
+import { buildOrdinarySeedCandidates, createSeedLexicalScorer, seedRoutingAudit } from "./seed-routes.mjs";
 import { collectBm25SeedScores } from "./bm25-route.mjs";
-import { memoryCalendarDate, rankTemporalCandidates, temporalOverviewCandidates } from './temporal-ranking.mjs';
+import { memoryWithinCalendarWindow, rankTemporalCandidates, temporalOverviewCandidates } from './temporal-ranking.mjs';
 import { prefilterCandidateIds } from './candidate-prefilter.mjs';
-import { createNodeReader } from './node-reader.mjs';
+import { createNodeReader, createRecallEligibility } from './node-reader.mjs';
 import { appliedPlasticityAudit, memoryAccessibilityAdjustment, normalizeAppliedPlasticityOptions } from "./plasticity-ranking.mjs";
 import { affectiveBiasAudit, buildAffectiveCandidateAdjustments, normalizeAffectiveBiasOptions } from "./affective-ranking.mjs";
 import { buildNaturalDecayAdjustments, naturalDecayAudit, normalizeNaturalDecayOptions } from "./natural-decay.mjs";
 import { buildRecallReactivationAdjustments, normalizeRecallReactivationOptions, recallReactivationAudit } from "./recall-reactivation.mjs";
+
+const sourceAuthoritySchemas = new Map();
+const entitySearchIndexes = new Map();
+const MAX_RETRIEVAL_CACHE_ENTRIES = 16;
+
+function cachedRetrievalRead(entries, key, version, readVersion, read) {
+  if (key == null || version == null) return read();
+  const cached = entries.get(key);
+  if (cached?.version === version) {
+    entries.delete(key);
+    entries.set(key, cached);
+    return cached.value;
+  }
+  const value = read();
+  if (readVersion() === version) {
+    entries.delete(key);
+    if (entries.size >= MAX_RETRIEVAL_CACHE_ENTRIES) entries.delete(entries.keys().next().value);
+    entries.set(key, { version, value });
+  }
+  return value;
+}
 
 export const DEFAULT_RETRIEVAL_OPTIONS = Object.freeze({
   timeZone: DEFAULT_MEMORY_TIME_ZONE,
@@ -60,17 +85,9 @@ function normalizeWorldScope(world = {}, allowCrossWorld = false) {
   return {
     id,
     frame,
-    reality: clean(value.reality) || ((id || frame) && ['', 'physical', 'relational', 'unknown'].includes(frame) ? 'real' : ''),
+    reality: clean(value.reality) || ((id || frame) && (!frame || REAL_WORLD_COMPATIBLE_FRAMES.includes(frame)) ? 'real' : ''),
     allowCrossWorld: Boolean(allowCrossWorld || value.allowCrossWorld),
   };
-}
-
-function nodeMatchesWorldScope(node, scope) {
-  if (scope?.allowCrossWorld) return true;
-  if (scope?.reality && clean(node?.reality) !== scope.reality) return false;
-  if (scope?.id && clean(node?.world_id) !== scope.id) return false;
-  if (scope?.frame && clean(node?.world_frame) !== scope.frame) return false;
-  return true;
 }
 
 function parseJson(value, fallback = {}) {
@@ -175,27 +192,28 @@ function loadAccessibilityAdjustments(repository, agentId, plasticityPolicy) {
   ]).filter(([, adjustment]) => Boolean(adjustment)));
 }
 
-function loadSourceAuthorities(database, agentId, memoryIds) {
+function hasSourceAuthoritySchema(database) {
+  const tables = database.prepare(`SELECT COUNT(*) AS count FROM sqlite_schema
+    WHERE type = 'table' AND name IN ('memory_nodes', 'memory_sources')`).get();
+  return tables.count === 2 && database.prepare('PRAGMA table_info(memory_sources)').all().some(column => column.name === 'authority');
+}
+
+function loadSourceAuthorities(database, schemaKey, agentId, memoryIds, allowsSource) {
   const result = new Map();
   const ids = [...new Set(memoryIds.map(clean).filter(Boolean))];
   if (!ids.length) return result;
-  const requiredTables = ["memory_nodes", "memory_sources"];
-  const tables = new Set(database.prepare(`
-    SELECT name FROM sqlite_master
-    WHERE type = 'table' AND name IN ('memory_nodes', 'memory_sources')
-  `).all().map((row) => row.name));
-  if (!requiredTables.every((name) => tables.has(name))) return result;
-  const columns = new Set(database.prepare("PRAGMA table_info(memory_sources)")
-    .all().map((row) => row.name));
-  if (!columns.has("authority")) return result;
+  const readSchemaVersion = () => database.prepare('PRAGMA schema_version').get().schema_version;
+  if (!cachedRetrievalRead(sourceAuthoritySchemas, schemaKey, readSchemaVersion(), readSchemaVersion,
+    () => hasSourceAuthoritySchema(database))) return result;
   const placeholders = ids.map(() => "?").join(", ");
   for (const row of database.prepare(`
-    SELECT link.memory_id, link.authority
+    SELECT link.memory_id, link.source_id, link.authority
     FROM memory_sources AS link
     JOIN memory_nodes AS memory ON memory.id = link.memory_id
     WHERE memory.agent_id = ? AND link.memory_id IN (${placeholders}) AND ${reportedStateEvidenceAvailable('link')}
     ORDER BY link.memory_id ASC, link.source_id ASC
   `).all(agentId, ...ids)) {
+    if (allowsSource && !allowsSource(row.memory_id, row.source_id)) continue;
     if (!result.has(row.memory_id)) result.set(row.memory_id, []);
     const authority = clean(row.authority);
     if (authority && !result.get(row.memory_id).includes(authority)) {
@@ -203,120 +221,6 @@ function loadSourceAuthorities(database, agentId, memoryIds) {
     }
   }
   return result;
-}
-
-function temporalCandidates({
-  nodes,
-  temporal,
-  query,
-  options,
-  entityScores = new Map(),
-  naturalDecayAdjustments = new Map(),
-  recallReactivationAdjustments = new Map(),
-  preparedQuery = prepareLexicalQuery(query),
-}) {
-  const topic = recallCorePhrases(query).join(" ");
-  const candidates = nodes.filter((node) => (
-    !['utterance', 'topic', 'reflection'].includes(node.kind)
-    && (topic || ['event', 'episode'].includes(node.kind))
-    && memoryCalendarDate(node, options.timeZone) >= temporal.startDate
-    && memoryCalendarDate(node, options.timeZone) <= temporal.endDate
-  ));
-  return candidates.map((node) => {
-    const lexical = topic
-      ? lexicalScore(preparedQuery, `${node.title || ""}\n${node.content}`)
-      : { score: 0, overlap: 0, exactPhrase: false, queryTerms: [], matchedTerms: [] };
-    const entityScore = Number(entityScores.get(node.id) || 0);
-    const contentMatched = Boolean(
-      topic
-      && (
-        lexical.exactPhrase
-        || (
-          lexical.score >= Number(options.strongLexicalScore)
-          && lexical.overlap >= 2
-        )
-      ),
-    );
-    const specificity = Object.freeze({
-      time: true,
-      entity: entityScore > 0,
-      content: contentMatched,
-    });
-    const bypassNaturalDecay = Object.values(specificity).every(Boolean);
-    const storedNaturalDecay = naturalDecayAdjustments.get(node.id) || null;
-    const naturalDecay = storedNaturalDecay && bypassNaturalDecay
-      ? Object.freeze({
-          ...storedNaturalDecay,
-          bypassed: true,
-          bypassReason: "high-specificity-match",
-          specificity,
-          scoreAdjustment: 0,
-        })
-      : storedNaturalDecay;
-    const recallReactivation = recallReactivationAdjustments.get(node.id) || null;
-    const lexicalMatch = lexicalRoute(lexical, options);
-    const lexicalContribution = Number(lexicalMatch?.contribution || 0);
-    const baseScore = topic ? lexicalContribution : 1;
-    const score = Math.max(
-      0,
-      baseScore
-        + Number(naturalDecay?.scoreAdjustment || 0)
-        + Number(recallReactivation?.scoreAdjustment || 0),
-    );
-    const routeMatches = [{
-      route: "temporal",
-      strength: "exact",
-      independentlyAdmissible: !topic,
-      rawScore: 1,
-      normalizedScore: 1,
-      contribution: topic ? 0 : 1,
-    }];
-    if (topic) {
-      routeMatches.push({
-        route: "lexical",
-        strength: lexical.exactPhrase ? "exact" : contentMatched ? "strong" : "supporting",
-        independentlyAdmissible: false,
-        rawScore: lexical.score,
-        normalizedScore: Number(lexicalMatch?.normalizedScore || 0),
-        contribution: lexicalContribution,
-      });
-    }
-    if (entityScore > 0) {
-      routeMatches.push({
-        route: "entity",
-        strength: "exact",
-        independentlyAdmissible: false,
-        rawScore: entityScore,
-        normalizedScore: entityScore,
-        contribution: 0,
-      });
-    }
-    return {
-      node,
-      lexical,
-      similarity: Number.NEGATIVE_INFINITY,
-      entityScore,
-      score,
-      baseScore,
-      recallReactivation,
-      naturalDecay,
-      specificity,
-      admission: topic ? "temporal-topic" : "independent",
-      routeMatches,
-      routeContributions: {
-        temporal: topic ? 0 : 1,
-        ...(topic ? { lexical: lexicalContribution } : {}),
-        ...(entityScore > 0 ? { entity: 0 } : {}),
-        "recall-reactivation": Number(recallReactivation?.scoreAdjustment || 0),
-        "natural-decay": Number(naturalDecay?.scoreAdjustment || 0),
-      },
-    };
-  }).filter((item) => !topic || item.lexical.overlap > 0 || item.lexical.exactPhrase)
-    .sort((left, right) => (
-      right.score - left.score
-      || memoryCalendarDate(left.node, options.timeZone).localeCompare(memoryCalendarDate(right.node, options.timeZone))
-      || right.node.importance - left.node.importance
-    ));
 }
 
 function matchedRouteStatus(candidates, convergenceCandidates, route) {
@@ -333,67 +237,210 @@ function isPersonEntity(entity) {
   return entity.kind === 'person' || entity.kind === 'agent';
 }
 
-function entitySeedScores(repository, agentId, query, { eligibleMemoryIds = null } = {}) {
-  const normalizedQuery = query.normalize("NFKC").toLocaleLowerCase("zh-CN");
-  const scores = new Map();
-  const rankingScores = new Map();
-  const matches = [];
-  const named = [];
-  for (const entity of repository.listEntities(agentId)) {
-    const labels = [entity.canonical_name, ...entity.aliases]
-      .map((label) => String(label || "").normalize("NFKC").trim())
-      .filter(Boolean)
-      .sort((left, right) => right.length - left.length);
-    const mentions = labels.flatMap(label => {
-      const normalizedLabel = label.toLocaleLowerCase("zh-CN");
-      if (normalizedLabel.length < 2) return [];
-      const latin = /^[\p{Script=Latin}\p{N}\s'_’.-]+$/u.test(normalizedLabel);
-      const starts = latin ? boundedOccurrences(normalizedQuery, normalizedLabel) : [];
-      if (!latin) {
-        for (let index = normalizedQuery.indexOf(normalizedLabel); index >= 0; index = normalizedQuery.indexOf(normalizedLabel, index + 1)) starts.push(index);
+function entitySearchLabels(names) {
+  return names.flatMap(({ label, nameEvidence }) => {
+    label = String(label || '').normalize('NFKC').trim();
+    const normalized = label.toLocaleLowerCase('zh-CN');
+    if (normalized.length < 2) return [];
+    const latin = /^[\p{Script=Latin}\p{N}\s'_’.-]+$/u.test(normalized);
+    return [{ label, length: normalized.length, latin, text: latin ? normalizeOccurrenceTerm(normalized) : normalized, nameEvidence }];
+  }).sort((left, right) => right.length - left.length);
+}
+
+function prepareEntitySearchIndex(repository, agentId) {
+  const kinds = ENTITY_KINDS.filter(kind => !['person', 'agent'].includes(kind));
+  return repository.listEntities(agentId, { kinds }).map(entity => ({
+    entity, labels: entitySearchLabels([entity.canonical_name, ...entity.aliases].map(label => ({ label }))),
+  }));
+}
+
+function entityLabelStarts(query, { text, latin }) {
+  if (latin) return normalizedBoundedOccurrences(query.replace(/’/gu, "'"), text);
+  const starts = [];
+  for (let at = query.indexOf(text); at >= 0; at = query.indexOf(text, at + 1)) starts.push(at);
+  return starts;
+}
+
+function personQueryMentions(repository, agentId, query, perspective, view, explicitIds) {
+  const names = personQueryNames(query);
+  const nameFacts = listPersonFacts(repository, agentId, { ...view, names });
+  const hosts = ['user', 'agent'].flatMap(actorRole => repository.listActorEntityBindings(agentId, { actorRole }));
+  const entities = new Map(), namesById = new Map();
+  const entity = id => {
+    if (!entities.has(id)) entities.set(id, personEntity(repository, agentId, id, view.world));
+    return entities.get(id);
+  };
+  const addName = (id, label, nameEvidence) => {
+    if (!label || !entity(id)) return;
+    const names = namesById.get(id) || [];
+    names.push({ label, nameEvidence });
+    namesById.set(id, names);
+  };
+  for (const fact of nameFacts) addName(fact.holder_entity_id, fact.name_text, repository.getMemory(fact.source_memory_id));
+  for (const host of hosts) addName(host.entity_id, host.display_name);
+  const namedEntities = repository.findEntitiesByNames({ agentId, names });
+  for (const { entityId, label, memory } of listObservedPersonNames(repository, agentId, namedEntities, { ...view, names })) {
+    addName(entityId, label, memory);
+  }
+  const labelsById = new Map([...namesById].map(([id, labels]) => [id, entitySearchLabels(labels)]));
+
+  const mentions = new Map(), holderSpans = [];
+  const actor = owner => boundActorEntity(repository, agentId, perspective[owner + 'Role'], perspective[owner + 'Key'], view.world)?.id;
+  const speaker = actor('speaker'), addressee = actor('addressee');
+  const personIds = new Set([...namesById.keys(), ...explicitIds, ...[speaker, addressee].filter(Boolean)]);
+  const persons = createPersonFactView(repository, agentId, personIds, view).people;
+  const groupOf = id => persons.get(id)?.memberIds || [id];
+  const add = (id, mention) => {
+    if (!entity(id)) return;
+    const list = mentions.get(id) || [];
+    list.push({ ...mention, entityId: id });
+    mentions.set(id, list);
+  };
+  const roleCache = new Map();
+  const rolesFor = (id, code) => {
+    if (!id) return [];
+    const key = id + ':' + code;
+    if (!roleCache.has(key)) roleCache.set(key, groupOf(id).flatMap(holderEntityId => listPersonFacts(repository, agentId,
+      { ...view, world: entity(holderEntityId)?.metadata?.world || view.world || {}, holderEntityId, roleCode: code })));
+    return roleCache.get(key);
+  };
+  for (const mention of queryRoleMentions(query)) {
+    let holder, nameStart;
+    if (mention.owner === 'speaker') holder = speaker;
+    if (mention.owner === 'addressee') holder = addressee;
+    if (mention.owner === 'bare') {
+      const codes = ['爸妈', '父母'].includes(mention.lexicalLabel) ? ['father', 'mother'] : [mention.role];
+      const fromSpeaker = codes.some(code => rolesFor(speaker, code).length);
+      const fromAddressee = perspective.speakerRole === 'agent' && codes.some(code => rolesFor(addressee, code).length);
+      if (fromSpeaker !== fromAddressee) holder = fromSpeaker ? speaker : addressee;
+    }
+    if (mention.owner === 'named') {
+      const matches = [...labelsById].flatMap(([id, labels]) => labels.filter(label =>
+        entityLabelStarts(mention.before, label).includes(mention.before.length - label.length))
+        .map(({ length }) => ({ id, length }))).sort((left, right) => right.length - left.length);
+      const longest = matches.filter(match => match.length === matches[0]?.length);
+      const distinct = new Set(longest.map(({ id }) => persons.get(id)?.representative || id));
+      if (distinct.size === 1) {
+        holder = longest[0].id;
+        const possessive = query.slice(0, mention.ownerEnd).match(/(?:的|['’]s)\s*$/u)?.[0] || '';
+        nameStart = mention.ownerEnd - possessive.length - longest[0].length;
       }
-      return starts.map(start => ({ label, start, end: start + normalizedLabel.length, entityId: entity.id }));
-    });
+    }
+    const facts = rolesFor(holder, mention.role);
+    if (facts.length && nameStart !== undefined) holderSpans.push({ start: nameStart, end: mention.ownerEnd });
+    for (const fact of facts) {
+      const relationship = repository.getMemory(fact.source_memory_id);
+      const ref = fact.counterpart_entity_id;
+      const scoped = createPersonFactView(repository, agentId, [ref], { ...view, world: relationship }).people;
+      for (const id of scoped.get(ref)?.memberIds || [ref]) {
+        if (scoped.has(id)) persons.set(id, scoped.get(id));
+        add(id, { ...mention, relationship, referentId: scoped.get(ref)?.representative || ref });
+      }
+    }
+  }
+  for (const [id, labels] of labelsById) for (const label of labels) {
+    for (const start of entityLabelStarts(query, label)) if (!holderSpans.some(span => start >= span.start && start + label.length <= span.end)) {
+      for (const member of groupOf(id)) add(member, { label: label.label, start, end: start + label.length,
+        nameEvidence: label.nameEvidence, referentId: persons.get(id)?.representative || id });
+    }
+  }
+  for (const id of explicitIds) {
+    const person = persons.get(id);
+    for (const member of groupOf(id)) add(member, { label: person?.name || person?.role || '人物',
+      start: -1, end: -1, referentId: person?.representative || id, selected: true });
+  }
+  return { holderSpans, mentions, person: id => persons.get(id),
+    rows: [...mentions.keys()].map(id => ({ entity: entity(id), labels: [] })) };
+}
+
+function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds, nodeById, queryPerspective, view, personEntityIds }) {
+  const normalizedQuery = query.normalize("NFKC").toLocaleLowerCase("zh-CN");
+  const scores = new Map(), rankingScores = new Map(), topicalRankingScores = new Map();
+  const topicalIds = new Set(), sparsePersonMemoryIds = new Set();
+  const matches = [], named = [];
+  const { mentions: people, holderSpans, rows, person } = personQueryMentions(
+    repository, agentId, normalizedQuery, queryPerspective, view, personEntityIds);
+  const roleLabels = [...new Set([...people.values()].flatMap(mentions => mentions.map(mention => mention.lexicalLabel).filter(Boolean)))];
+  const lexicalQuery = holderSpans.reduce((text, { start, end }) =>
+    text.slice(0, start) + ' '.repeat(end - start) + text.slice(end), normalizedQuery);
+  for (const { entity, labels } of [...index, ...rows]) {
+    const mentions = [...labels.flatMap(label => entityLabelStarts(normalizedQuery, label)
+      .map(start => ({ label: label.label, start, end: start + label.length, entityId: entity.id }))),
+    ...(people.get(entity.id) || [])];
     if (mentions.length) named.push({ entity, mentions });
   }
   const references = repository.listEntityMemoryReferences({ agentId, entityIds: named.map(item => item.entity.id),
-    statuses: ['active'], eligibleMemoryIds });
+    statuses: ['active', 'superseded', 'disputed', 'archived'] }).filter(ref => eligibleMemoryIds.has(ref.memoryId));
   const byEntity = new Map();
   for (const reference of references) {
     const links = byEntity.get(reference.entityId) || { direct: [], actor: [] };
     links[reference.source].push(reference.memoryId); byEntity.set(reference.entityId, links);
   }
+  for (const { entity, mentions } of named) for (const mention of mentions) {
+    const fact = mention.relationship || mention.nameEvidence;
+    if (!fact || !eligibleMemoryIds.has(fact.id)) continue;
+    const relevant = byEntity.get(entity.id) || { direct: [], actor: [] };
+    relevant.direct.push(fact.id);
+    byEntity.set(entity.id, relevant);
+  }
   const eligible = named.filter(item => byEntity.has(item.entity.id));
-  const concreteMentions = eligible.filter(item => item.entity.kind !== 'concept').flatMap(item => item.mentions);
+  const mentions = eligible.filter(item => item.entity.kind !== 'concept').flatMap(item => item.mentions);
   // A longer declared name owns its mention; a short prefix is not another
   // resolved object. Shared or overlapping mentions retain all candidates.
-  const maximalMentions = concreteMentions.filter(mention => !concreteMentions.some(other =>
+  const maximalMentions = mentions.filter(mention => !mentions.some(other =>
     other.start <= mention.start && other.end >= mention.end && other.end - other.start > mention.end - mention.start));
-  const unambiguous = maximalMentions.filter(mention => !maximalMentions.some(other => other.entityId !== mention.entityId
+  const resolved = maximalMentions.filter(mention => !maximalMentions.some(other => (other.referentId || other.entityId) !== (mention.referentId || mention.entityId)
     && other.start < mention.end && mention.start < other.end));
   const confidence = label => Math.min(1, 0.75 + label.length / Math.max(20, normalizedQuery.length) * 0.25);
-  const resolved = new Map();
-  for (const mention of unambiguous) resolved.set(mention.entityId, Math.max(resolved.get(mention.entityId) || 0, confidence(mention.label)));
+  const resolvedByEntity = Map.groupBy(resolved, mention => mention.entityId);
+  const entityLabels = new Set();
   for (const { entity, mentions } of eligible) {
-    const matchedLabel = mentions[0].label, score = confidence(matchedLabel);
-    const { direct: directMemoryIds, actor: actorMemoryIds } = byEntity.get(entity.id);
+    const resolvedMentions = resolvedByEntity.get(entity.id) || [];
+    const explicit = mentions.find(mention => mention.selected || !isPersonEntity(entity) && !mention.relationship && !mention.nameEvidence);
+    const visibleNames = resolvedMentions.length ? resolvedMentions : mentions.filter(mention => !mention.relationship);
+    const match = explicit || visibleNames[0];
+    if (!match) continue;
+    const matchedLabel = match.label, score = confidence(matchedLabel);
+    const inWorld = (mention, id) => {
+      const scope = mention.relationship || mention.nameEvidence;
+      const world = scope || (isPersonEntity(entity) && (entity.metadata?.world || {}));
+      return !world || memoryWorldsCompatible(world, nodeById.get(id), { allowRealSpaces: true });
+    };
+    const allowed = id => explicit && inWorld(explicit, id) || visibleNames.some(mention => inWorld(mention, id));
+    const links = byEntity.get(entity.id);
+    const directMemoryIds = links.direct.filter(allowed), actorMemoryIds = links.actor.filter(allowed);
     const memoryIds = [...new Set([...directMemoryIds, ...actorMemoryIds])];
     if (!memoryIds.length) continue;
+    const host = ['用户', '助手'].includes(person(entity.id)?.role);
+    const selectivity = isPersonEntity(entity)
+      ? 1 - Math.log1p(memoryIds.length) / Math.log1p(eligibleMemoryIds.size + 1)
+      : 1 / Math.sqrt(1 + Math.log2(1 + memoryIds.length));
+    // An explicit concept label can guide the text search without having its
+    // own entity route or contributing another score.
+    const lexicalMentions = entity.kind === 'concept' ? mentions : resolvedMentions;
+    if (!isPersonEntity(entity)) for (const mention of lexicalMentions) entityLabels.add(mention.label.toLocaleLowerCase('zh-CN'));
     for (const memoryId of memoryIds) {
-      scores.set(memoryId, Math.max(scores.get(memoryId) || 0, score));
-      if (resolved.has(entity.id)) rankingScores.set(memoryId, Math.max(rankingScores.get(memoryId) || 0, resolved.get(entity.id)));
+      const ranking = Math.max(0, ...resolvedMentions.filter(mention => inWorld(mention, memoryId))
+        .map(mention => confidence(mention.label)));
+      if (entity.kind !== 'concept') scores.set(memoryId, Math.max(scores.get(memoryId) || 0, score));
+      if (ranking) {
+        rankingScores.set(memoryId, Math.max(rankingScores.get(memoryId) || 0, ranking * selectivity));
+        if (!host) topicalRankingScores.set(memoryId, Math.max(topicalRankingScores.get(memoryId) || 0, ranking * selectivity));
+        if (!isPersonEntity(entity)) topicalIds.add(memoryId);
+        else if (!host && memoryIds.length <= 12) sparsePersonMemoryIds.add(memoryId);
+      }
     }
     matches.push({
       entityId: entity.id,
       kind: entity.kind,
-      canonicalName: entity.canonical_name,
+      canonicalName: isPersonEntity(entity) ? person(entity.id)?.name || matchedLabel : entity.canonical_name,
       matchedLabel,
       memoryIds,
       directMemoryIds,
       actorMemoryIds,
     });
   }
-  return { scores, rankingScores, matches };
+  return { scores, rankingScores, topicalRankingScores, matches, topicalIds, sparsePersonMemoryIds, roleLabels, lexicalQuery, entityLabels: [...entityLabels] };
 }
 
 function vectorScores(input) {
@@ -408,6 +455,7 @@ async function vectorScoresInExecution({
   usageLedgerPath,
   now,
   eligibleMemoryIds = null,
+  scopedEmbeddingIds = null,
   embeddingCache = true,
   embeddingCacheMaxBytes,
   signal = null,
@@ -417,7 +465,7 @@ async function vectorScoresInExecution({
   if (typeof embeddingProvider !== "function") {
     return plans.map(() => ({ status: "disabled", scores: new Map(), usageRecorded: false }));
   }
-  const pending = plans.filter(plan => plan.text);
+  const pending = [...new Map(plans.filter(plan => plan.text).map(plan => [plan.text, plan])).values()];
   const received = new Map();
   async function request(group, batched) {
     let response, failure, usageRecorded = false, warning = '';
@@ -445,7 +493,7 @@ async function vectorScoresInExecution({
       } catch (error) { warning = `费用流水写入失败：${error.message}`; }
     }
     for (const [index, plan] of group.entries()) {
-      received.set(plan, { response, failure, usageRecorded, warning,
+      received.set(plan.text, { response, failure, usageRecorded, warning,
         vector: failure ? null : batched ? response.vectors[index] : response.vector });
     }
   }
@@ -455,18 +503,22 @@ async function vectorScoresInExecution({
   const loaded = new Map();
   return plans.map(plan => {
     if (!plan.text) return { status: 'not-run', scores: new Map(), usageRecorded: false };
-    const { response, failure, vector, usageRecorded, warning } = received.get(plan);
+    const { response, failure, vector, usageRecorded, warning } = received.get(plan.text);
     const metadata = { queryText: plan.text, querySource: plan.source, usageRecorded };
     if (failure) return { ...metadata, status: 'error', scores: new Map(),
       warning: [`Embedding 不可用，已退回文本检索：${failure.message}`, warning].filter(Boolean).join('；') };
-    if (!loaded.has(response.model)) {
-      const embeddings = repository.listEmbeddings(agentId, response.model, {
-        includeArchived: true, cache: embeddingCache, cacheMaxBytes: embeddingCacheMaxBytes,
-      }).filter(embedding => !eligibleMemoryIds || eligibleMemoryIds.has(embedding.memory_id));
-      loaded.set(response.model, { embeddings,
+    const key = JSON.stringify([response.model, vector.length]);
+    if (!loaded.has(key)) {
+      const rows = repository.listEmbeddings(agentId, response.model, {
+        includeArchived: true, excludeStateAnalysisDrafts: true, cache: embeddingCache, copy: false, cacheMaxBytes: embeddingCacheMaxBytes,
+        memoryIds: scopedEmbeddingIds, dimensions: vector.length,
+      });
+      const allowed = eligibleMemoryIds ? new Set(eligibleMemoryIds.ids(rows.map(row => row.memory_id))) : null;
+      const embeddings = allowed ? rows.filter(row => allowed.has(row.memory_id)) : rows;
+      loaded.set(key, { embeddings,
         vectors: new Map(embeddings.map(embedding => [embedding.memory_id, embedding.vector])) });
     }
-    const { embeddings, vectors } = loaded.get(response.model);
+    const { embeddings, vectors } = loaded.get(key);
     return { ...metadata, status: embeddings.length ? 'ready' : 'missing-index',
       scores: new Map(embeddings.map(embedding => [embedding.memory_id, dot(vector, embedding.vector)])),
       vectors, model: response.model, indexedMemories: embeddings.length, dimensions: vector.length, warning };
@@ -474,9 +526,9 @@ async function vectorScoresInExecution({
 }
 
 export async function retrieveMemories({
-  databasePath, agentId, query, anchorMemoryIds = [], now = new Date(), embeddingProvider = null,
+  databasePath = ':memory:', agentId, query, time, anchorMemoryIds = [], now = new Date(), embeddingProvider = null,
   usageLedgerPath = '', queryPerspective = {}, world = {}, allowCrossWorld = false,
-  sourceScope = null, signal = null, options: overrides = {},
+  sourceScope = null, signal = null, personEntityIds = [], options: overrides = {},
 } = {}) {
   signal?.throwIfAborted();
   const normalizedAgentId = clean(agentId), normalizedQuery = clean(query);
@@ -490,11 +542,12 @@ export async function retrieveMemories({
   const recallPolicy = normalizeRecallReactivationOptions(options.recallReactivation);
   const decayPolicy = normalizeNaturalDecayOptions(options.naturalDecay);
   const affectivePolicy = normalizeAffectiveBiasOptions(options.affectiveBias);
-  const { retrievalQuery, temporal, calendarQuery } = createRetrievalQueryPlan({
-    query: normalizedQuery, now: executionTime, timeZone: options.timeZone });
+  const { retrievalQuery, temporal, calendarQuery, calendarOverview } = createRetrievalQueryPlan({
+    query: normalizedQuery, time, now: executionTime, timeZone: options.timeZone });
   const requestedAnchors = [...new Set((Array.isArray(anchorMemoryIds) ? anchorMemoryIds : [])
     .map(clean).filter(Boolean))].slice(0, 3);
-  const database = openMemoryDatabase(databasePath, { readOnly: true });
+  const resolvedDatabasePath = databasePath === ':memory:' ? databasePath : path.resolve(databasePath);
+  const database = openMemoryDatabase(resolvedDatabasePath, { readOnly: true });
   let sourceView = null, transaction = false;
   try {
     if (sourceScope) { database.exec('BEGIN'); transaction = true; }
@@ -506,70 +559,101 @@ export async function retrieveMemories({
       };
       if (key === 'expand') return (agent, ids, settings) => target.expand(agent, ids,
         { ...settings, allowedMemoryIds: sourceView.memoryIds });
-      if (key === 'listEmbeddings') return (...args) => target[key](...args).filter(row => {
-        const ids = parseJson(row.source_memory_ids_json, []);
-        return ids.includes(row.memory_id) && ids.every(id => sourceView.memoryIds.has(id));
-      });
+      if (key === 'listEmbeddings') return (agent, model, settings) => target.listEmbeddings(agent, model, { ...settings, sourceView });
       const value = target[key]; return typeof value === 'function' ? value.bind(target) : value;
     } }) : base;
     const accessibility = loadAccessibilityAdjustments(repository, normalizedAgentId, plasticityPolicy);
     const recallStates = recallPolicy.enabled ? repository.listMemoryRecallReactivationStates(normalizedAgentId,
       { policyVersions: [recallPolicy.configurationVersion] }) : [];
     const reactivation = buildRecallReactivationAdjustments(recallStates, executionTime, recallPolicy);
-    const affective = buildAffectiveCandidateAdjustments({ repository, agentId: normalizedAgentId, policy: affectivePolicy });
     const reader = createNodeReader(database, normalizedAgentId, options);
-    if (reader.stats.deferred && !transaction) { database.exec('BEGIN'); transaction = true; }
+    if (!transaction) { database.exec('BEGIN'); transaction = true; }
     const unavailableSummaries = unavailableStructureSummaryIds(repository, normalizedAgentId);
-    const nodes = [...reader.load(['active']), ...reader.load(['superseded', 'disputed']),
-      ...loadPendingProvisionalNodes(repository, normalizedAgentId)]
-      .filter(node => !unavailableSummaries.has(node.id) && (!sourceView || sourceView.allows(node))
-        && nodeMatchesWorldScope(node, worldScope));
-    const eligibleMemoryIds = new Set(nodes.map(node => node.id)), nodeById = new Map(nodes.map(node => [node.id, node]));
-    const decay = buildNaturalDecayAdjustments(nodes.filter(node => !isProvisionalNode(node)), executionTime, decayPolicy);
-    const routes = [{ name: 'original', query: retrievalQuery, nodes, eligibleMemoryIds }];
-    const calendarNodes = calendarQuery ? nodes.filter(node => {
-      const date = memoryCalendarDate(node, options.timeZone);
-      return date && date >= calendarQuery.startDate && date <= calendarQuery.endDate;
-    }) : [];
-    if (calendarNodes.length) routes.push({ name: 'calendar-topic', query: calendarQuery.text, nodes: calendarNodes,
-      eligibleMemoryIds: new Set(calendarNodes.map(node => node.id)) });
+    const provisional = loadPendingProvisionalNodes(repository, normalizedAgentId);
+    const eligible = createRecallEligibility(database, normalizedAgentId, { reader, provisional,
+      unavailable: unavailableSummaries, sourceView, world: worldScope, cutoffDate: temporal.cutoffDate,
+      anchors: requestedAnchors, timeZone: options.timeZone });
+    const { nodeById, disputes } = eligible;
+    const personWorld = !worldScope.allowCrossWorld && worldScope.reality
+      ? { reality: worldScope.reality, ...(worldScope.id && { worldId: worldScope.id }),
+        ...(worldScope.frame && { worldFrame: worldScope.frame }) } : undefined;
+    const personAt = temporal.cutoffDate ? executionTime.getTime() : undefined;
+    const personView = { world: personWorld, sourceView, at: personAt };
+    let personIds = null;
+    if (personEntityIds.length) {
+      const { people, facts } = createPersonFactView(repository, normalizedAgentId, personEntityIds, personView);
+      const selected = new Set(personEntityIds.flatMap(id => people.get(id)?.memberIds || []));
+      personIds = new Set(repository.listEntityMemoryReferences({ agentId: normalizedAgentId, entityIds: [...selected],
+        statuses: ['active', 'superseded', 'disputed', 'archived'] }).map(ref => ref.memoryId));
+      for (const fact of facts) personIds.add(fact.source_memory_id);
+    }
+    const eligibleMemoryIds = eligible.selection({ ids: personIds });
+    const affective = buildAffectiveCandidateAdjustments({ repository, agentId: normalizedAgentId, policy: affectivePolicy, eligibleMemoryIds });
+    const routes = [{ name: 'original', query: retrievalQuery, eligibleMemoryIds }];
+    const calendar = calendarQuery && eligible.selection({ ids: personIds, window: calendarQuery });
+    if (calendar?.size) routes.push({ name: 'calendar-topic', query: calendarQuery.text, eligibleMemoryIds: calendar });
     const vectors = await vectorScores({ repository, agentId: normalizedAgentId, queries: routes.map(route => route.query),
       embeddingProvider, usageLedgerPath, now: executionTime, eligibleMemoryIds,
+      scopedEmbeddingIds: sourceView && eligibleMemoryIds.size <= 256 ? eligibleMemoryIds.ids() : null,
       embeddingCache: options.embeddingCache !== false, embeddingCacheMaxBytes: options.embeddingCacheMaxBytes, signal });
     signal?.throwIfAborted();
+    const readEntityStamp = () => readRetrievalCacheStamp(database, 'retrieval-entity-revision');
+    const entityStamp = readEntityStamp();
+    const databaseKey = entityStamp?.identity ? [resolvedDatabasePath, entityStamp.identity] : null;
+    const entityIndex = cachedRetrievalRead(entitySearchIndexes, databaseKey && JSON.stringify([...databaseKey, normalizedAgentId]),
+      entityStamp?.revision, () => readEntityStamp()?.revision, () => prepareEntitySearchIndex(repository, normalizedAgentId));
     // Both queries use identical admission rules. The date branch changes
     // only its query and eligible records; scores are fused after admission.
     const searched = routes.map((route, index) => {
-      const entities = entitySeedScores(repository, normalizedAgentId, route.query,
-        { eligibleMemoryIds: route.eligibleMemoryIds });
+      const entities = entitySeedScores(repository, normalizedAgentId, route.query, entityIndex,
+        { eligibleMemoryIds: route.eligibleMemoryIds, nodeById, queryPerspective, view: personView, personEntityIds });
       const personNames = [...(queryPerspective.speakerNames || []), ...(queryPerspective.addresseeNames || []),
         ...entities.matches.filter(isPersonEntity).map(match => match.matchedLabel)];
-      const preparedQuery = prepareLexicalQuery(route.query, { personNames });
-      const topicalIds = new Set(entities.matches.filter(match => !isPersonEntity(match) && match.kind !== 'concept')
-        .flatMap(match => [...match.directMemoryIds, ...match.actorMemoryIds]));
+      const preparedQuery = prepareLexicalQuery(entities.lexicalQuery, { personNames, roleNames: entities.roleLabels });
       const personOnlyIds = new Set(entities.matches.filter(isPersonEntity)
-        .flatMap(match => [...match.directMemoryIds, ...match.actorMemoryIds]).filter(id => !topicalIds.has(id)));
-      const bm25 = collectBm25SeedScores({ repository, agentId: normalizedAgentId, query: route.query, preparedQuery,
+        .flatMap(match => [...match.directMemoryIds, ...match.actorMemoryIds]).filter(id => !entities.topicalIds.has(id)));
+      const bm25 = collectBm25SeedScores({ repository, agentId: normalizedAgentId, query: entities.lexicalQuery, preparedQuery,
+        entityLabels: entities.entityLabels,
         maximumQueries: options.maximumBm25Queries, maximumResultsPerQuery: options.maximumBm25ResultsPerQuery,
         eligibleMemoryIds: route.eligibleMemoryIds, worldId: worldScope.allowCrossWorld ? '' : worldScope.id,
         worldFrame: worldScope.allowCrossWorld ? '' : worldScope.frame });
+      for (const match of entities.matches.filter(isPersonEntity)) {
+        const admitted = new Set(match.memoryIds);
+        for (const row of searchPersonLexical(repository, normalizedAgentId, match.matchedLabel, personView)) {
+          if (admitted.has(row.memoryId)) entities.rankingScores.set(row.memoryId,
+            Math.max(entities.rankingScores.get(row.memoryId) || 0, .05));
+        }
+      }
       const vector = vectors[index];
+      const scopedVectors = route.eligibleMemoryIds === eligibleMemoryIds ? vector.scores
+        : new Map(route.eligibleMemoryIds.ids([...vector.scores.keys()]).map(id => [id, vector.scores.get(id)]));
       const coarse = prefilterCandidateIds(database, normalizedAgentId, preparedQuery,
-        { bm25Scores: bm25.scores, vectorScores: vector.scores, entityScores: entities.scores }, options, route.nodes.length);
-      const candidateNodes = coarse ? route.nodes.filter(node => isProvisionalNode(node) || coarse.has(node.id)
-        || requestedAnchors.includes(node.id)) : route.nodes;
+        { bm25Scores: bm25.scores, vectorScores: scopedVectors, entityScores: entities.scores },
+        { ...options, sqlPrefilterThreshold: options.sqlPrefilterThreshold ?? 0 }, route.eligibleMemoryIds.size, route.eligibleMemoryIds);
+      const ids = coarse ? [...coarse, ...provisional.map(node => node.id), ...requestedAnchors] : undefined;
+      const candidateNodes = eligible.load(route.eligibleMemoryIds, ids);
       reader.hydrate(candidateNodes);
+      const decay = buildNaturalDecayAdjustments(candidateNodes.filter(node => !isProvisionalNode(node)), executionTime, decayPolicy);
       const conceptLabels = repository.listMemoryConceptLabels({ agentId: normalizedAgentId,
         memoryIds: candidateNodes.map(node => node.id) });
       const scoreLexical = createSeedLexicalScorer(preparedQuery, { includeQuestions: true, conceptLabels });
-      const specific = temporal.matched && temporal.precision === 'exact' && decayPolicy.enabled
-        ? new Map(temporalCandidates({ nodes: candidateNodes, temporal, query: temporal.remainingQuery, preparedQuery,
-          options, entityScores: entities.scores }).filter(candidate => Object.values(candidate.specificity).every(Boolean))
-          .map(candidate => [candidate.node.id, candidate.specificity])) : new Map();
+      const specific = new Map();
+      if (temporal.matched && temporal.precision === 'exact' && decayPolicy.enabled
+        && recallCorePhrases(temporal.remainingQuery).length) {
+        for (const node of candidateNodes) {
+          if (['utterance', 'topic', 'reflection'].includes(node.kind) || !entities.scores.has(node.id)
+            || !memoryWithinCalendarWindow(node, temporal, options.timeZone)) continue;
+          const lexical = scoreLexical(node);
+          if (lexical.exactPhrase || lexical.score >= Number(options.strongLexicalScore) && lexical.overlap >= 2) {
+            specific.set(node.id, { time: true, entity: true, content: true });
+          }
+        }
+      }
       const candidates = applyProvisionalCandidatePolicy(buildOrdinarySeedCandidates({
         nodes: candidateNodes, query: route.query, preparedQuery, scoreLexical,
-        bm25Scores: bm25.scores, vectorScores: vector.scores, entityScores: entities.scores, entityRankingScores: entities.rankingScores,
-        subjectOnlyEntityMemoryIds: personOnlyIds, options, includeWeakLexical: true,
+        bm25Scores: bm25.scores, vectorScores: scopedVectors, entityScores: entities.scores,
+        entityRankingScores: preparedQuery.topicTerms.length && !preparedQuery.subjectOnly ? entities.topicalRankingScores : entities.rankingScores,
+        subjectOnlyEntityMemoryIds: personOnlyIds, sparsePersonMemoryIds: entities.sparsePersonMemoryIds, options, includeWeakLexical: true,
         accessibilityAdjustments: accessibility, recallReactivationAdjustments: reactivation,
         naturalDecayAdjustments: decay, naturalDecayBypassMemoryIds: new Set(specific.keys()),
         naturalDecaySpecificityByMemory: specific, affectiveAdjustments: affective.adjustments,
@@ -584,19 +668,19 @@ export async function retrieveMemories({
       usageRecorded: vectors.some(result => result.usageRecorded),
       warning: [...new Set(vectors.map(result => result.warning).filter(Boolean))].join('；') };
     const queryRoutes = searched.map(route => ({ name: route.name, query: route.query,
-      eligibleMemories: route.nodes.length, candidateCount: route.candidates.length,
+      eligibleMemories: route.eligibleMemoryIds.size, candidateCount: route.candidates.length,
       vector: { ...route.vector, scores: undefined, vectors: undefined },
       bm25: { status: route.bm25.status, audit: route.bm25.audit },
       ...(route.name === 'calendar-topic' ? { window: { startDate: calendarQuery.startDate, endDate: calendarQuery.endDate } } : {}) }));
     let convergenceCandidates = searched.flatMap(route => route.candidates);
-    // Calendar lookup is an additional route, including when a date has no text topic.
-    // It never replaces lexical/vector matches or imposes an inferred date filter.
-    const dateCandidates = temporal.matched && !recallCorePhrases(temporal.remainingQuery).length ? temporalOverviewCandidates(nodes, temporal,
+    // Topicless calendar browsing can seed records without lexical or vector matches.
+    const overview = calendarOverview && eligible.selection({ ids: personIds, window: temporal.toleranceWindow });
+    const dateCandidates = overview ? temporalOverviewCandidates(eligible.load(overview), temporal,
       options).slice(0, options.maximumCandidates).map(candidate => ({
         ...candidate, score: 0, temporalRanking: undefined,
       })) : [];
     reader.hydrate(dateCandidates.map(candidate => candidate.node));
-    const anchors = requestedAnchors.map(id => nodeById.get(id)).filter(Boolean).map(node => ({
+    const anchors = requestedAnchors.filter(id => eligibleMemoryIds.has(id)).map(id => nodeById.get(id)).map(node => ({
       node, score: 1, admission: 'independent', continuationAnchor: true,
       provisional: provisionalCandidateReview(node, 1),
       lexical: { score: 0, overlap: 0, exactPhrase: false, matchedTerms: [], queryTerms: [] },
@@ -604,32 +688,69 @@ export async function retrieveMemories({
         rawScore: 1, normalizedScore: 1, contribution: 1 }], routeContributions: { continuation: 1 },
     }));
     const ranked = values => rankTemporalCandidates(values, temporal, options);
-    convergenceCandidates = ranked(fuseCandidateLanes([...convergenceCandidates, ...dateCandidates], anchors,
-      Number.MAX_SAFE_INTEGER)).slice(0, Math.max(options.maximumCandidates, options.maximumConvergenceCandidates));
+    const excluded = new Set(Array.isArray(options.excludedMemoryIds) ? options.excludedMemoryIds : []);
+    const included = candidate => !excluded.has(candidate.node.id);
+    const freshAnchors = anchors.filter(included);
+    const allCandidates = ranked(fuseCandidateLanes([...convergenceCandidates, ...dateCandidates], anchors, Number.MAX_SAFE_INTEGER));
+    const convergenceLimit = Math.max(options.maximumCandidates, options.maximumConvergenceCandidates);
+    convergenceCandidates = allCandidates.filter(included).slice(0, convergenceLimit);
     const candidates = convergenceCandidates.filter(candidate => candidate.admission !== 'convergence-only')
       .slice(0, options.maximumCandidates);
-    const primaryCandidate = anchors[0] || candidates[0];
+    const primaryCandidate = freshAnchors[0] || candidates[0];
+    const traversalCandidates = [...new Map([...anchors, ...allCandidates.slice(0, convergenceLimit)]
+      .map(candidate => [candidate.node.id, candidate])).values()];
+    const contextMemoryIds = calendarOverview && temporal.source === 'tool-arguments'
+      ? new Set([...dateCandidates, ...anchors].map(candidate => candidate.node.id)) : eligibleMemoryIds;
+    const preferredMemoryId = temporal.ordering === 'latest'
+      ? primaryCandidate?.node.id : undefined;
     const stateView = createStateReadView({ repository, agentId: normalizedAgentId,
-      provisionalNodes: nodes.filter(isProvisionalNode), eligibleMemoryIds });
-    const chain = primaryCandidate ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
-      primaryCandidate, candidates, convergenceCandidates, eligibleMemoryIds, plasticityPolicy,
-      preparedQuery, scoreLexical, embeddingVectors: vector.vectors, stateView, options })
+      provisionalNodes: provisional, eligibleMemoryIds: contextMemoryIds, sourceView });
+    const stateDisplay = {
+      closureLabel: node => closedStateLabel(stateView.closurePhase(node)),
+      historicalStatusVisible: node => {
+        if (!sourceView || !node.metadata?.reportedStateTransitionId || stateView.closurePhase(node)) return true;
+        const current = stateView.current(node, { includeClosed: true });
+        return Boolean(current && current.id !== node.id);
+      },
+    };
+    const graphMemoryIds = { has(id) {
+      if (!contextMemoryIds.has(id)) return false;
+      const node = nodeById.get(id);
+      return !isProvisionalNode(node) || node.metadata?.epistemicStatus === 'reported_state';
+    } };
+    const chain = traversalCandidates.some(candidate => candidate.admission !== 'convergence-only')
+      ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
+      primaryCandidate, candidates, convergenceCandidates, traversalCandidates, graphMemoryIds,
+      eligibleMemoryIds: contextMemoryIds, plasticityPolicy,
+      preparedQuery, scoreLexical, embeddingVectors: vector.vectors, stateView, preferredMemoryId, disputes, nodeById,
+      eligibleSourceIds: sourceView?.sourceIds, allowsSource: sourceView?.allowsSource,
+      cutoffDate: temporal.cutoffDate, options: { ...options, ...stateDisplay } })
       : { nodes: [], paths: [], activation: null, selection: null, seeds: { enabled: false, candidates: [], connections: [] } };
     signal?.throwIfAborted();
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
-    const authorities = loadSourceAuthorities(database, normalizedAgentId, [
+    const authorities = loadSourceAuthorities(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
       ...chain.nodes.map(node => node.id), ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
-    ]);
+    ], sourceView?.allowsSource);
     const actorNames = new Map([
       [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
       [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
     ].filter(([key, name]) => key && name));
-    const output = renderRecallOutput(chain, { ...options, showRecallDate: true, actorNames,
-      sourceAuthoritiesByMemoryId: authorities, closureLabel: node => closedStateLabel(stateView.closurePhase(node)) });
+    const speakerEntityId = boundActorEntity(repository, normalizedAgentId, queryPerspective.speakerRole, queryPerspective.speakerKey)?.id;
+    const projectPage = createRecallPersonProjection(repository, normalizedAgentId, { sourceView, at: personAt, speakerEntityId });
+    const visibleField = (node, field) => {
+      if (!node[field]) return node[field];
+      return projectPage([{ record: { world: node }, value: memoryPersonText(repository, node, field) }]).texts[0];
+    };
+    const personOptions = { personText: (node, field) => memoryPersonText(repository, node, field),
+      speakerEntity: node => boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id,
+      projectPage };
+    const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, showRecallDate: true, actorNames,
+      sourceAuthoritiesByMemoryId: authorities });
     const displayedIds = output.records.map(record => record.memoryId), displayed = new Set(displayedIds);
     const selectedNodes = chain.nodes.filter(node => displayed.has(node.id));
     const relations = (chain.relations || []).filter(relation => displayed.has(relation.toMemoryId));
-    const explanationMemoryIds = [...new Set(relations.map(relation => relation.fromMemoryId))];
+    const explanationMemoryIds = [...new Set(relations.map(relation => relation.fromMemoryId))]
+      .filter(id => !isProvisionalNode(nodeById.get(id)));
     const primary = selectedNodes[0];
     const status = primary ? 'ready' : 'no-match';
     const plannedRoutes = ['lexical', 'bm25', 'entity', ...(temporal.matched ? ['temporal'] : []),
@@ -670,10 +791,11 @@ export async function retrieveMemories({
         affectiveBias: affectiveBiasAudit(affectivePolicy, { ...affective,
           adjustedCandidateCount: candidates.filter(candidate => candidate.affectiveBias).length }),
       } });
-    return { status, query: normalizedQuery, temporal, searchedMemories: nodes.length, retrievalMode,
+    return { status, query: normalizedQuery, temporal, searchedMemories: eligibleMemoryIds.size, retrievalMode,
       candidates: returnedCandidates.map(candidate => ({ memoryId: candidate.node.id,
-        matchedMemoryId: candidate.node.id, kind: candidate.node.kind, title: candidate.node.title,
-        content: candidate.node.content, score: candidate.score, lexicalScore: candidate.lexical?.score || 0,
+        matchedMemoryId: candidate.node.id, kind: candidate.node.kind,
+        title: visibleField(candidate.node, 'title'), content: visibleField(candidate.node, 'content'),
+        score: candidate.score, lexicalScore: candidate.lexical?.score || 0,
         lexicalOverlap: candidate.lexical?.overlap || 0, exactPhrase: Boolean(candidate.lexical?.exactPhrase),
         vectorSimilarity: Number.isFinite(candidate.similarity) ? candidate.similarity : null,
         bm25Score: Number(candidate.bm25?.normalizedScore || 0), entityScore: candidate.entityScore || 0,
@@ -687,22 +809,24 @@ export async function retrieveMemories({
         recallReactivation: candidate.recallReactivation || null,
         naturalDecay: candidate.naturalDecay ? { ...candidate.naturalDecay, bypassed: Boolean(candidate.naturalDecay.bypassed) } : null,
         affectiveBias: candidate.affectiveBias || null, provisional: Boolean(candidate.provisional),
-        ...(options.includeCandidateContext ? { recallContext: `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n` + formatPrimary(candidate.node, [],
-          { ...options, sourceAuthoritiesByMemoryId: authorities, maximumContextChars: 1000 }),
+        ...(options.includeCandidateContext ? { recallContext: `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n` + formatRecallCandidate(candidate.node,
+          { ...options, ...personOptions, sourceAuthoritiesByMemoryId: authorities, maximumContextChars: 1000 }),
           ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id]) } : {}) } : {}),
       })),
-      records: output.records.map(record => ({ ...record,
+      records: output.records.map(({ document, ...record }) => Object.defineProperty({ ...record,
         ...(sourceView ? { eventSources: sourceView.sourcesFor([record.memoryId,
-          ...relations.filter(relation => relation.toMemoryId === record.memoryId).map(relation => relation.fromMemoryId)]) } : {}) })),
+          ...relations.filter(relation => relation.toMemoryId === record.memoryId).map(relation => relation.fromMemoryId)]) } : {}) },
+        'document', { value: document })),
       fragments: primary ? [{ memoryId: primary.id, memoryIds: displayedIds, memoryType: primary.kind,
         provisional: isProvisionalNode(primary), provisionalReviewDecisionId: primary.provisional_decision_id || '', text: output.text,
         evidenceIds: selectedNodes.filter(node => node.kind === 'utterance').map(node => node.id),
         ...(sourceView ? { eventSources: sourceView.sourcesFor([...displayedIds, ...explanationMemoryIds]) } : {}) }] : [],
-      context: output.context, guidance: options.guidance, outputBudget: output.outputBudget, matchedEntities: entities.matches,
+      context: output.context, personAt, speakerEntityId, guidance: options.guidance,
+      outputBudget: output.outputBudget, matchedEntities: entities.matches,
       disclosureLevel: !primary ? 'none' : primary.kind === 'utterance' ? 'evidence'
         : selectedNodes.length > 1 ? 'related-memories' : 'conclusion', vector: { ...vector, scores: undefined, vectors: undefined },
       bm25: { status: bm25.status, audit: bm25.audit }, trace, seedRouting, queryRoutes,
-      graph: { seedId: primaryCandidate?.node.id || '', nodeIds: displayedIds,
+      graph: { seedId: chain.seeds.candidates[0]?.node.id || primaryCandidate?.node.id || '', nodeIds: displayedIds,
         relations,
         edgeIds: [...new Set(paths.flatMap(path => path.edges.map(edge => edge.edgeId)))],
         selectedMemoryIds: displayedIds, paths, activationField: chain.activation, contextSelection: chain.selection,

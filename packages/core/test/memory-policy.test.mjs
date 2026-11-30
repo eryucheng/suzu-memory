@@ -249,12 +249,28 @@ test("keeps uncertain identity in review instead of forcing an owner", () => {
   assert.equal(result.status, "review");
   assert.deepEqual(
     result.reasons.sort(),
-    ["unknown-reality", "unknown-subject", "unknown-temporal-state"].sort(),
+    ["unknown-reality", "unknown-subject"].sort(),
   );
   assert.equal(
     Number(database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count),
     0,
   );
+  database.close();
+});
+
+test("archives an independently supported event while its temporal state remains unknown", () => {
+  const { database, repository } = setup();
+  const report = explicitFact({ kind: "event", content: "李楠转述隔壁铺子可能会搬家，暂未见通知。",
+    canonicalKey: "possible-store-move", temporalState: "unknown" });
+  const result = applyMemoryCandidate(repository, report);
+  assert.equal(result.status, "created");
+  assert.equal(result.memory.temporal_state, "unknown");
+  assert.equal(result.memory.event_start, null);
+  assert.equal(result.memory.content, report.content);
+
+  const correction = applyMemoryCandidate(repository, { ...report, content: "更正了搬家的说法。", revisionAction: "correct" });
+  assert.deepEqual(correction.reasons, ["unknown-temporal-state"]);
+  assert.equal(repository.getMemory(result.memory.id).status, "active");
   database.close();
 });
 
@@ -352,7 +368,7 @@ test("rejects malformed and reversed temporal fields instead of erasing them", (
   database.close();
 });
 
-test("keeps contradictory holder and in-progress end time in review", () => {
+test("keeps a contradictory holder in review and stores an agreement with a stated deadline", () => {
   const { database, repository } = setup();
   const holderConflict = applyMemoryCandidate(repository, {
     agentId: "agent-test",
@@ -376,19 +392,20 @@ test("keeps contradictory holder and in-progress end time in review", () => {
 
   const inProgressWithEnd = applyMemoryCandidate(repository, {
     agentId: "agent-test",
-    kind: "open_loop",
-    content: "用户仍在等待检查结果。",
+    kind: "event",
+    content: "约定从七月二十日到八月二十八日，晚上十点后不主动发送长语音。",
     subjectRole: "user",
     subjectKey: "user",
-    canonicalKey: "user:open-loop:medical-result",
+    canonicalKey: "quiet-hours-agreement",
     reality: "real",
     evidenceMode: "manual",
     temporalState: "in_progress",
-    eventStart: "2026-07-01T08:00:00.000Z",
-    eventEnd: "2026-07-01T09:00:00.000Z",
+    eventStart: "2026-07-19T16:00:00.000Z",
+    eventEnd: "2026-08-28T15:59:59.000Z",
   });
-  assert.equal(inProgressWithEnd.status, "review");
-  assert.deepEqual(inProgressWithEnd.reasons, ["in-progress-memory-has-event-end"]);
+  assert.equal(inProgressWithEnd.status, "created");
+  assert.equal(inProgressWithEnd.memory.temporal_state, "in_progress");
+  assert.equal(inProgressWithEnd.memory.event_end, "2026-08-28T15:59:59.000Z");
   database.close();
 });
 

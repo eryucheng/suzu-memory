@@ -3,11 +3,12 @@ import test from 'node:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MemoryRepository, openMemoryDatabase, rebuildAssociationGraph, resolveEventContinuityReview, withEventSourceExecution } from '@suzu-memory/core';
-import { prepareEventContinuity, applyEventContinuity } from '@suzu-memory/analysis';
+import { MemoryRepository, openMemoryDatabase, rebuildAssociationGraph, resolveEventContinuityReview, withEventSourceExecution,
+  eventContradictionIsGrounded } from '@suzu-memory/core';
+import { rankEventContinuityCandidates, selectEventContinuityCandidates, prepareEventContinuity, applyEventContinuity } from '@suzu-memory/analysis';
 import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
-import { MemoryService, assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
-import { runEventContinuityMaintenance, runImmediateMemoryMaintenance, runEmbeddingMaintenance } from '../src/index.mjs';
+import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
+import { runImmediateMemoryMaintenance, runEmbeddingMaintenance } from '../src/index.mjs';
 
 function fixture(t) {
   const database = openMemoryDatabase(':memory:');
@@ -20,7 +21,7 @@ function fixture(t) {
   }, { model: 'event-test', dimensions: 3 });
   let decide = ({ memory, candidates }) => ({ memoryId: memory.id, resolution: 'matched',
     candidateId: candidates[0].id, relation: 'completes',
-    memorySourceIds: [memory.sources[0].id], candidateSourceIds: [candidates[0].sources[0].id], rationale: '原文明确完成此前约定的同一件事情。' });
+    rationale: '原文明确完成此前约定的同一件事情。' });
   const generator = async request => {
     calls.push(request);
     assertMemoryTaskRequest(request);
@@ -32,9 +33,9 @@ function fixture(t) {
     return { output, model: 'test' };
   };
   function seed(id, { agentId = 'owner', worldId = 'room-a', reality = 'real', worldFrame = 'physical', queue = true,
-    eventDate = null, content = `${id}：我和小明整理同一份书单。` } = {}) {
+    eventDate = null, title = '整理书单', content = `${id}：我和小明整理同一份书单。` } = {}) {
     const memory = repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic',
-      title: '整理书单', content, subjectRole: 'agent', subjectKey: agentId,
+      title, content, subjectRole: 'agent', subjectKey: agentId,
       canonicalKey: 'unreliable-model-key', reality, worldId, worldFrame, eventDate,
       knownAt: `2026-09-${String(Number(id.replace(/\D/g, '')) || 1).padStart(2, '0')}T08:00:00.000Z` });
     const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: id, content: memory.content });
@@ -42,18 +43,25 @@ function fixture(t) {
     if (queue) runImmediateMemoryMaintenance({ repository, agentId, memoryIds: [id], batchId: id });
     return memory;
   }
-  const run = (options = {}) => runEventContinuityMaintenance({ repository, agentId: 'owner', generator, embeddingProvider, ...options });
-  return { database, repository, calls, embeddings, embeddingProvider, generator, seed, run,
+  const prepare = async ({ memoryIds, ...options } = {}) => {
+    const agentId = 'owner';
+    const ids = memoryIds ?? repository.listMemories(agentId, { kinds: ['event'], statuses: ['active'] }).items.map(memory => memory.id);
+    const selection = await selectEventContinuityCandidates({ repository, agentId, memoryIds: ids, embeddingProvider });
+    return prepareEventContinuity({ repository, agentId, selection, generator, ...options });
+  };
+  const run = async (options = {}) => applyEventContinuity({ repository, agentId: 'owner',
+    prepared: await prepare(options), generator, ...options });
+  return { database, repository, calls, embeddings, embeddingProvider, generator, seed, prepare, run,
     setDecision: callback => { decide = callback; } };
 }
 
 test('event progress shares identity across spaces, preserves records and reuses early embeddings', async t => {
   const f = fixture(t);
   const old = f.seed('event-1');
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(f.calls.length, 0);
   const next = f.seed('event-2', { worldId: 'room-b' });
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(f.calls.length, 1);
   assert.equal(f.embeddings.length, 2);
   const stored = f.repository.getMemory(next.id);
@@ -75,9 +83,8 @@ test('automatic graph refresh preserves evidence-backed event continuity', async
   await f.run();
   const origin = f.seed('event-2', { eventDate: '2026-09-01', content: '小林回忆那串钥匙前一晚就落在冰桶旁。' });
   f.setDecision(({ memory, candidates: [previous] }) => ({ memoryId: memory.id, resolution: 'matched',
-    candidateId: previous.id, relation: 'same_thread', memorySourceIds: [memory.sources[0].id],
-    candidateSourceIds: [previous.sources[0].id], rationale: '两条原话指向同一回钥匙遗落。' }));
-  assert.deepEqual((await f.run()).failed, []);
+    candidateId: previous.id, relation: 'same_thread', rationale: '两条原话指向同一回钥匙遗落。' }));
+  await f.run();
 
   const pair = { agentId, fromMemoryId: origin.id, toMemoryId: target.id, relation: 'same_thread' };
   const confirmed = f.repository.findEdge(pair);
@@ -94,15 +101,149 @@ test('automatic graph refresh preserves evidence-backed event continuity', async
   assert.ok(edited.eventContinuityInvalidatedMemoryIds.includes(origin.id));
 });
 
+for (const scenario of ['open target', 'closed target', 'unbound quotations']) test(`event contradictions require two grounded reports and an open target: ${scenario}`, async t => {
+  const f = fixture(t), agentId = 'owner';
+  const old = f.seed('event-1', { title: '工作室备用钥匙', content: '那把备用钥匙已经交给小王了。' });
+  await f.run();
+  if (scenario === 'closed target') f.repository.updateMemoryStatus(old.id, 'superseded');
+  const next = f.seed('event-2', { title: '工作室备用钥匙', content: '那把备用钥匙一直在我这里，没交给小王。' });
+  const rationale = scenario === 'unbound quotations' ? '「昨天就寄出了」与「交给小王」不能同时成立。'
+    : '「一直在我这里，没交给小王」与「已经交给小王了」描述同一把钥匙的不相容去向。';
+  f.setDecision(({ memory, candidates: [target], input }) => {
+    if (scenario === 'closed target') assert.deepEqual(input.events[0].closedDisputeCandidateIds, [old.id]);
+    return { memoryId: memory.id, resolution: 'matched', candidateId: target.id, relation: 'contradicts', rationale };
+  });
+  const report = await f.run();
+  const edge = f.repository.findEdge({ agentId, fromMemoryId: next.id, toMemoryId: old.id, relation: 'contradicts' });
+  if (scenario === 'open target') {
+    assert.equal(f.repository.getMemory(next.id).revision_action, 'add');
+    assert.equal(f.repository.getMemory(old.id).status, 'disputed');
+    assert.equal(f.repository.getMemory(next.id).status, 'disputed');
+    assert.ok(edge);
+    assert.deepEqual(report.repair, { requested: 0, repaired: 0, sentToReview: 0 });
+  } else {
+    assert.ok(!edge);
+    const reason = scenario === 'closed target' ? 'event-contradiction-requires-open-target' : 'event-contradiction-requires-two-source-quotes';
+    assert.deepEqual(report.repairReasons, { [reason]: 1 });
+    assert.equal(report.reviews[0].reason, 'validation-failed');
+  }
+});
+
+for (const [open, close, retry] of [['「', '」', false], ['“', '”', false], ['"', '"', true]]) {
+  test(`manual event contradictions bind projected quotations ${open}${close}${retry ? ' on repair' : ''}`, async t => {
+    const f = fixture(t), agentId = 'owner';
+    const save = (id, role, key, day, text) => {
+      const person = f.repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key, displayName: role === 'agent' ? '助手' : '用户' }).entity;
+      const content = { text, personSpans: [{ start_utf16: 0, end_utf16: 3, entity_id: person.id }] };
+      const event = f.repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', title: id, content,
+        reality: 'real', worldFrame: 'physical', worldId: 'office', evidenceMode: 'manual',
+        subjectRole: role, subjectKey: key, knownAt: '2026-09-' + day + 'T08:00:00Z' });
+      const source = f.repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: id,
+        content: '这段对话记录需要核对实际签到。' });
+      f.repository.linkSource(id, source.id);
+      return event;
+    };
+    const old = save('event-1', 'agent', agentId, '01', 'P20周二签到。');
+    const next = save('event-2', 'user', 'participant', '02', 'P20说周五才有人签到。');
+    let calls = 0;
+    const report = await f.run({ memoryIds: [next.id], generator: async request => {
+      calls++;
+      const input = JSON.parse(request.modelInput);
+      const shownOld = input.memories.find(memory => memory.title === old.id).content;
+      const shownNew = input.memories.find(memory => memory.title === next.id).content;
+      assert.match(shownOld, /^⟦P\d+⟧周二签到。$/u);
+      assert.match(shownNew, /^⟦P\d+⟧说周五才有人签到。$/u);
+      assert.notEqual(shownOld.slice(0, 4), shownNew.slice(0, 4));
+      const first = retry && calls === 1;
+      if (retry && !first) {
+        assert.deepEqual(input.validationErrors[0].problems, ['event-contradiction-requires-two-source-quotes']);
+        assert.equal(input.validationErrors[0].previousDecision.rationale, undefined);
+      }
+      return { output: { matches: [{ memoryId: next.id, candidateId: old.id, resolution: 'matched', relation: 'contradicts',
+        rationale: open + (first ? '凭空编造的日期' : shownNew.replace('。', '！')) + close + '与'
+          + open + shownOld + close + '记录了不同日期。' }] } };
+    } });
+    assert.equal(calls, retry ? 2 : 1);
+    assert.deepEqual(report.repair, { requested: retry ? 1 : 0, repaired: retry ? 1 : 0, sentToReview: 0 });
+    assert.ok(f.repository.findEdge({ agentId, fromMemoryId: next.id, toMemoryId: old.id, relation: 'contradicts' }));
+    const stored = f.repository.getMemory(next.id).metadata.eventContinuity.rationale;
+    assert.match(stored, /「P20说周五才有人签到」与「P20周二签到」/u);
+    assert.doesNotMatch(stored, /⟦P\d+⟧/u);
+    assert.equal(f.repository.getMemory(next.id).metadata.eventContinuity.personSpans.rationale.length, 2);
+  });
+}
+
+test('event quotation punctuation and ellipses preserve the words and sentence boundaries', () => {
+  const newer = { evidenceMode: 'manual', content: '周五才有人签到。另一次周六来访。' };
+  const older = { evidenceMode: 'manual', content: '周二，已经有人签到。' };
+  for (const rationale of ['“周五才有人签到！”与“周二,已经有人签到”',
+    '"周五…签到"和"周二,已经有人签到"']) {
+    assert.ok(eventContradictionIsGrounded(rationale, newer, older, [], []), rationale);
+  }
+  for (const rationale of ['「周五…周六来访」与「周二」', '「周六签到」与「周二」', '「周二」与「周五」']) {
+    assert.equal(eventContradictionIsGrounded(rationale, newer, older, [], []), false, rationale);
+  }
+});
+
 for (const resolution of ['new', 'ambiguous']) test(`similar events remain independent when ${resolution}`, async t => {
   const f = fixture(t);
   f.seed('event-1'); await f.run();
   f.seed('event-2');
-  f.setDecision(({ memory }) => ({ memoryId: memory.id, resolution, candidateId: '', relation: '',
-    memorySourceIds: [], candidateSourceIds: [], rationale: '仅主题相同，无法认定同一具体事项。' }));
-  assert.equal((await f.run()).failed.length, 0);
+  const report = await f.run({ generator: async request => {
+    const { events } = JSON.parse(request.input);
+    return { output: { matches: events.map(event => ({ memoryId: event.memoryId, resolution,
+      candidateId: '', relation: '',
+      rationale: '仅主题相同，无法认定同一具体事项。' })) } };
+  } });
+  assert.deepEqual(report.repair, { requested: 0, repaired: 0, sentToReview: 0 });
+  const decision = f.repository.getMemory('event-2').metadata.eventContinuity;
+  assert.equal(decision.resolution, resolution);
+  assert.equal(decision.targetMemoryId, '');
+  assert.equal(decision.relation, '');
+  assert.deepEqual(decision.evidenceSourceIds, []);
   assert.notEqual(f.repository.getMemory('event-1').canonical_key, f.repository.getMemory('event-2').canonical_key);
   assert.equal(f.database.prepare("SELECT COUNT(*) AS n FROM memory_edges WHERE provenance = 'event-continuity-v1'").get().n, 0);
+});
+
+test('a new event with a link requests one repair and retains the contradiction for review', async t => {
+  const f = fixture(t);
+  f.seed('event-1');
+  await f.run();
+  f.seed('event-2');
+  f.setDecision(({ memory, candidates: [previous] }) => ({ memoryId: memory.id,
+    resolution: 'new', candidateId: previous.id, relation: 'completes', rationale: '这次收尾。' }));
+
+  const result = await f.run();
+  assert.deepEqual(result.repair, { requested: 1, repaired: 0, sentToReview: 1 });
+  const applied = f.repository.getMemory('event-2').metadata.eventContinuity;
+  assert.equal(applied.resolution, 'ambiguous');
+  assert.equal(applied.targetMemoryId, '');
+  assert.equal(applied.relation, '');
+  assert.equal(f.database.prepare("SELECT COUNT(*) AS n FROM memory_edges WHERE provenance='event-continuity-v1'").get().n, 0);
+  const reviews = f.repository.listMaintenanceTasks('owner', { taskTypes: ['event-continuity-review'] });
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].review_state, 'pending');
+  assert.match(JSON.stringify(reviews[0].result.diagnostics), /non-matched-decision-has-link/u);
+});
+
+test('another event’s history cannot hide this event’s missing leading candidate', async t => {
+  const f = fixture(t);
+  f.seed('dental-1', { title: '牙科复诊预约', content: '周三上午要去医院做牙科复查。' });
+  f.seed('concert-2', { title: '周末音乐会门票', content: '买好了周六晚上的交响乐门票。' });
+  f.seed('dental-5', { title: '刚做完牙科检查', content: '今天上午刚去医院把牙科复查做完了。' });
+  f.seed('concert-6', { title: '准备看演出', content: '周六晚上去听交响乐。' });
+  const agentId = 'owner';
+  const selection = rankEventContinuityCandidates({ repository: f.repository, agentId, memoryIds: ['dental-5', 'concert-6'] });
+  const origins = new Map(selection.origins.map(origin => [origin.memoryId, origin]));
+  assert.equal(origins.get('dental-5').leadingCandidateId, 'dental-1');
+  assert.equal(origins.get('concert-6').leadingCandidateId, 'concert-2');
+  const { request } = prepareEventContinuity({ repository: f.repository, agentId, selection,
+    historyMemoryIds: ['concert-2'], generator: f.generator });
+  const events = new Map(JSON.parse(request.input).events.map(event => [event.memoryId, event]));
+  assert.ok(events.get('dental-5').candidateIds.includes('concert-2'));
+  assert.ok(!events.get('dental-5').candidateIds.includes('dental-1'));
+  assert.equal(events.get('dental-5').candidateCoverage, 'limited');
+  assert.equal(events.get('concert-6').candidateCoverage, undefined);
 });
 
 test('event candidates exclude other owners and incompatible fictional worlds', async t => {
@@ -114,35 +255,11 @@ test('event candidates exclude other owners and incompatible fictional worlds', 
   assert.equal(f.calls.length, 0);
 });
 
-for (const fault of ['changed-source', 'coverage']) test(`stale evidence and an unusable response leave decisions unapplied: ${fault}`, async t => {
-  const f = fixture(t);
-  f.seed('event-1'); await f.run();
-  const next = f.seed('event-2');
-  f.setDecision(({ memory, candidates }) => {
-    if (fault === 'changed-source') f.database.prepare('UPDATE source_records SET content = ? WHERE id = ?').run('已修改的证据', memory.sources[0].id);
-    return { memoryId: fault === 'coverage' ? 'omitted-event' : memory.id, resolution: 'matched',
-      candidateId: candidates[0].id, relation: 'completes',
-      memorySourceIds: [memory.sources[0].id], candidateSourceIds: [candidates[0].sources[0].id], rationale: '测试结果校验。' };
-  });
-  const result = await f.run();
-  assert.equal(result.failed.length, 1);
-  if (fault === 'changed-source') assert.match(result.failed[0].error_message, /evidence changed/);
-  assert.equal(f.repository.getMemory(next.id).canonical_key, next.canonical_key);
-  assert.equal(f.repository.getMemory(next.id).metadata.eventContinuity, undefined);
-  assert.equal(f.database.prepare("SELECT COUNT(*) AS n FROM memory_edges WHERE provenance = 'event-continuity-v1'").get().n, 0);
-  if (fault === 'coverage') {
-    assert.equal(JSON.parse(result.failed[0].failure_history_json).at(-1).details.errorCode, 'MEMORY_EVENT_CONTINUITY_COVERAGE');
-    await f.run();
-    assert.equal(f.calls.length, 1);
-  }
-});
-
 test('one batch resolves a chain in storage order and uses one matching call', async t => {
   const f = fixture(t);
   for (let i = 1; i <= 3; i++) f.seed(`event-${i}`, { queue: false });
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-3', 'event-1', 'event-2'] });
-  const result = await f.run();
-  assert.equal(result.failed.length, 0);
+  await f.run();
   assert.equal(f.calls.length, 1);
   assert.equal(new Set([1, 2, 3].map(i => f.repository.getMemory(`event-${i}`).canonical_key)).size, 1);
 });
@@ -152,18 +269,18 @@ test('shared candidates are transmitted once with complete source evidence', asy
   for (let i = 1; i <= 5; i++) f.seed(`event-${i}`, { queue: false });
   const original = new Map([1, 2, 3, 4, 5].map(i => [`event-${i}`, f.repository.getMemoryDetail('owner', `event-${i}`)]));
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: [...original.keys()] });
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(f.calls.length, 1);
   const input = JSON.parse(f.calls[0].input), byId = new Map(input.memories.map(memory => [memory.id, memory]));
   assert.equal(input.memories.length, 5);
   assert.equal(byId.size, 5);
-  assert.deepEqual(input.events.map(event => event.memoryId), ['event-2', 'event-3', 'event-4', 'event-5']);
+  assert.deepEqual(input.events.map(event => event.memoryId), ['event-1', 'event-2', 'event-3', 'event-4', 'event-5']);
   for (const [id, detail] of original) {
     assert.equal(byId.get(id).content, detail.memory.content);
     assert.deepEqual(byId.get(id).sources.map(source => [source.id, source.content]), detail.sources.map(source => [source.id, source.content]));
   }
   for (const event of input.events) {
-    assert.deepEqual(Object.keys(event), ['memoryId', 'candidateIds']);
+    assert.deepEqual(new Set(Object.keys(event)), new Set(['memoryId', 'candidateIds']));
     assert.deepEqual(new Set(event.candidateIds), new Set([...original.keys()].filter(id => id !== event.memoryId)));
   }
 });
@@ -175,13 +292,13 @@ for (const reciprocal of [false, true]) test(`same-batch forward references shar
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-2', 'event-3'] });
   f.setDecision(({ memory, candidates }) => {
     if (memory.id === 'event-3' && !reciprocal) return { memoryId: memory.id, resolution: 'new', candidateId: '',
-      relation: '', memorySourceIds: [], candidateSourceIds: [], rationale: '本条为同一事件的起点。' };
+      relation: '', rationale: '本条为同一事件的起点。' };
     const target = candidates.find(candidate => candidate.id === (memory.id === 'event-2' ? 'event-3' : 'event-2'));
     assert.ok(target, 'A same-batch event in the shared materials remains selectable.');
     return { memoryId: memory.id, resolution: 'matched', candidateId: target.id, relation: 'same_thread',
-      memorySourceIds: [memory.sources[0].id], candidateSourceIds: [target.sources[0].id], rationale: '两条原文描述同一件具体事情。' };
+      rationale: '两条原文描述同一件具体事情。' };
   });
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(f.repository.getMemory('event-2').canonical_key, f.repository.getMemory('event-3').canonical_key);
   assert.notEqual(f.repository.getMemory('event-1').canonical_key, f.repository.getMemory('event-2').canonical_key);
   assert.equal(f.calls.length, 1);
@@ -195,49 +312,19 @@ test('sharing materials never binds a match across incompatible fictional worlds
     f.seed(id, { queue: false, reality: 'fictional', worldFrame: 'fictional', worldId });
   }
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-1', 'event-2', 'event-3', 'event-4'] });
-  const result = await runEventContinuityMaintenance({ repository: f.repository, agentId: 'owner', embeddingProvider: f.embeddingProvider,
+  await f.run({
     generator: async request => {
       const input = JSON.parse(request.input), byId = new Map(input.memories.map(memory => [memory.id, memory]));
       assert.equal(byId.size, 4);
       return { output: { matches: input.events.map(({ memoryId }) => ({ memoryId, resolution: 'matched',
         candidateId: 'event-3', relation: 'same_thread',
-        memorySourceIds: [byId.get(memoryId).sources[0].id], candidateSourceIds: [byId.get('event-3').sources[0].id], rationale: '越过世界范围的错误判断。' })) } };
+        rationale: '越过世界范围的错误判断。' })) } };
     } });
-  assert.equal(result.failed.length, 0);
   assert.equal(f.repository.getMemory('event-2').metadata.eventContinuity.resolution, 'ambiguous');
   assert.equal(f.repository.getMemory('event-4').metadata.eventContinuity.resolution, 'matched');
   const edges = f.database.prepare("SELECT from_memory_id, to_memory_id FROM memory_edges WHERE provenance = 'event-continuity-v1'").all();
   assert.ok(edges.length);
   for (const edge of edges) assert.equal(f.repository.getMemory(edge.from_memory_id).world_id, f.repository.getMemory(edge.to_memory_id).world_id);
-});
-
-test('the service forwards its configured request limit without requiring a provider budget hook', async t => {
-  const f = fixture(t), ids = [];
-  for (let i = 1; i <= 20; i++) {
-    const memory = f.seed(`event-${i}`, { queue: false });
-    f.database.prepare('UPDATE memory_nodes SET content=? WHERE id=?').run(memory.content.repeat(60), memory.id);
-    ids.push(memory.id);
-  }
-  runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ids });
-  const limit = 28000;
-  assert.equal(f.generator.assertRequestBudget, undefined);
-  const service = new MemoryService({ agentId: 'owner', dataRoot: process.env.TEMP,
-    defaults: { ingestion: { maximumRequestCharacters: limit } },
-    providers: { generator: f.generator, embedding: f.embeddingProvider } });
-  service.withRepository = callback => callback(f.repository);
-  const result = await service.runSemanticMaintenance({ processInputEvents: false, structureGenerator: null, minimumStructureMemories: 100 });
-  assert.equal(result.eventContinuity.failed.length, 0);
-  assert.ok(f.calls.length > 1);
-  const judged = [];
-  for (const request of f.calls) {
-    assert.ok(request.input.length + request.systemPrompt.length + JSON.stringify(request.schema).length <= limit);
-    const input = JSON.parse(request.input);
-    assert.equal(new Set(input.memories.map(memory => memory.id)).size, input.memories.length);
-    judged.push(...input.events.map(event => event.memoryId));
-    for (const memory of input.memories) assert.equal(memory.content, f.repository.getMemory(memory.id).content);
-  }
-  assert.deepEqual(new Set(judged), new Set(ids.slice(1)));
-  assert.equal(judged.length, ids.length - 1);
 });
 
 for (const fault of ['missing', 'duplicate', 'unexpected']) test(`keeps valid decisions when the initial response has ${fault} entries`, async t => {
@@ -257,20 +344,18 @@ for (const fault of ['missing', 'duplicate', 'unexpected']) test(`keeps valid de
     if (!input.validationErrors) {
       if (fault === 'missing') matches.pop();
       if (fault !== 'missing') matches.push({ memoryId: fault === 'duplicate' ? defectiveId : 'event-1',
-        resolution: 'new', candidateId: '', relation: '', memorySourceIds: [], candidateSourceIds: [], rationale: '这是一件独立事件。' });
+        resolution: 'new', candidateId: '', relation: '', rationale: '这是一件独立事件。' });
     }
     return { output: { matches } };
   };
-  const result = await f.run({ generator });
-  assert.deepEqual(result.failed, []);
-  const part = result.completed[0].result.eventContinuityProgress.parts[0].result;
+  const part = await f.run({ generator });
   assert.deepEqual(part.coverage.initial, { expectedCount: 4, returnedCount: fault === 'missing' ? 3 : 5,
     missingMemoryIds: fault === 'missing' ? [defectiveId] : [], duplicateMemoryIds: fault === 'duplicate' ? [defectiveId] : [],
     unexpectedMemoryIds: fault === 'unexpected' ? ['event-1'] : [] });
   assert.equal(calls.length, fault === 'unexpected' ? 1 : 2);
   if (fault !== 'unexpected') {
     assert.deepEqual(calls[1].events.map(event => event.memoryId), [defectiveId]);
-    assert.equal(calls[1].events[0].allowNew, true);
+    assert.deepEqual(calls[1].events[0], calls[0].events.find(event => event.memoryId === defectiveId));
     assert.deepEqual(calls[1].validationErrors, [{ memoryId: defectiveId, problems: [`${fault}-decision`] }]);
   }
   for (const id of memoryIds) assert.equal(f.repository.getMemory(id).metadata.eventContinuity.targetMemoryId, 'event-1');
@@ -281,7 +366,7 @@ test('a late-arriving account can reference an already stored event with a later
   const f = fixture(t);
   f.seed('event-9'); await f.run();
   f.seed('event-1');
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(f.calls.length, 1);
   assert.equal(f.repository.getMemory('event-9').canonical_key, f.repository.getMemory('event-1').canonical_key);
 });
@@ -291,18 +376,49 @@ test('retrying an older event carries its already linked descendants into the re
   f.seed('event-1'); await f.run();
   f.seed('event-2');
   f.setDecision(() => { throw new Error('temporary outage'); });
-  assert.equal((await f.run()).failed.length, 1);
+  await assert.rejects(f.run(), /temporary outage/);
   f.seed('event-3');
   f.setDecision(({ memory, candidates }) => {
     const target = candidates.find(candidate => candidate.id === (memory.id === 'event-3' ? 'event-2' : 'event-1'));
     return { memoryId: memory.id, resolution: 'matched', candidateId: target.id, relation: 'same_thread',
-      memorySourceIds: [memory.sources[0].id], candidateSourceIds: [target.sources[0].id], rationale: '同一事项的进展。' };
+      rationale: '同一事项的进展。' };
   });
-  await f.run();
+  await f.run({ memoryIds: ['event-3'] });
   assert.equal(f.repository.getMemory('event-3').canonical_key, f.repository.getMemory('event-2').canonical_key);
-  f.database.prepare("UPDATE memory_maintenance_tasks SET available_at = '2000-01-01' WHERE task_type = 'event-continuity' AND status = 'pending'").run();
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(new Set([1, 2, 3].map(i => f.repository.getMemory(`event-${i}`).canonical_key)).size, 1);
+});
+
+test('an eligible event visible elsewhere in the packet is available for continuity', async t => {
+  const f = fixture(t);
+  const origin = f.seed('event-1', { queue: false });
+  const visible = f.seed('event-2', { queue: false, worldId: 'room-b' });
+  const selection = rankEventContinuityCandidates({ repository: f.repository, agentId: 'owner', memoryIds: [origin.id] });
+  assert.deepEqual(selection.candidateIds, [], 'Ranking only runs against prior events for this origin.');
+  const prepared = prepareEventContinuity({ repository: f.repository, agentId: 'owner', selection, historyMemoryIds: [visible.id] });
+  const result = await applyEventContinuity({ repository: f.repository, agentId: 'owner', prepared, generator: f.generator });
+  assert.equal(result.repair.requested, 0);
+  assert.equal(f.repository.getMemory(origin.id).metadata.eventContinuity.targetMemoryId, visible.id);
+});
+
+test('coverage reports a strong omitted history item, while weak omitted history leaves the decision unchanged', async t => {
+  const f = fixture(t);
+  const weak = f.seed('event-1', { queue: false, title: '花盆搬到窗前', content: '昨晚给它浇水。' });
+  const strong = f.seed('event-2', { queue: false, title: '订美术馆门票', content: '小明答应订票。' });
+  const origin = f.seed('event-3', { queue: false, title: '订美术馆门票', content: '小明把票订好了。' });
+  const selection = rankEventContinuityCandidates({ repository: f.repository, agentId: 'owner', memoryIds: [origin.id] });
+  const prepare = id => prepareEventContinuity({ repository: f.repository, agentId: 'owner', selection, historyMemoryIds: [id] });
+  assert.equal(JSON.parse(prepare(strong.id).request.input).events[0].candidateCoverage, undefined);
+  const prepared = prepare(weak.id);
+  assert.equal(JSON.parse(prepared.request.input).events[0].candidateCoverage, 'limited');
+  f.setDecision(({ memory, candidates, input }) => input.validationErrors
+    ? { memoryId: memory.id, resolution: 'new', rationale: '原话明确这是独立的新安排。', candidateId: '', relation: '' }
+    : { ...matched(memory, candidates[0]), relation: '' });
+  const result = await applyEventContinuity({ repository: f.repository, agentId: 'owner', prepared, generator: f.generator });
+  const sent = f.calls.map(call => JSON.parse(call.input).events[0]);
+  assert.deepEqual(sent[1], sent[0]);
+  assert.deepEqual(result.repair, { requested: 1, repaired: 1, sentToReview: 0 });
+  assert.equal(result.results[0].resolution, 'new');
 });
 
 test('embedding-only follow-ups do not schedule event analysis', t => {
@@ -318,110 +434,30 @@ test('retracted historical evidence is excluded from event candidates', async t 
   f.seed('event-1'); await f.run();
   f.database.prepare("UPDATE source_records SET lifecycle = 'retracted'").run();
   f.seed('event-2');
-  assert.equal((await f.run()).failed.length, 0);
-  assert.equal(f.calls.length, 0);
-});
-
-test('event input overflow partitions complete events and reuses already prepared embeddings', async t => {
-  const f = fixture(t);
-  for (let i = 1; i <= 3; i++) f.seed(`event-${i}`, { queue: false });
-  runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-1', 'event-2', 'event-3'] });
-  f.generator.assertRequestBudget = request => {
-    if (JSON.parse(request.input).events.length > 1) throw Object.assign(new Error('input budget'), { code: 'MEMORY_STATE_ANALYSIS_INPUT_TOO_LARGE' });
-  };
-  const report = await f.run();
-  assert.equal(report.failed.length, 0);
-  assert.equal(f.calls.length, 2);
-  assert.equal(f.embeddings.length, 3);
-  assert.equal(new Set([1, 2, 3].map(i => f.repository.getMemory(`event-${i}`).canonical_key)).size, 1);
   await f.run();
-  assert.equal(f.calls.length, 2);
-});
-
-for (const fits of [true, false]) test(`complete event batches use the provider request budget (fits=${fits})`, async t => {
-  const f = fixture(t), ids = [1, 2, 3].map(i => `event-${i}-${'a'.repeat(512)}`);
-  f.seed(ids[0], { content: '小明与我约定整理书单。' }); await f.run();
-  for (const id of ids.slice(1)) f.seed(id, { queue: false, content: '我和小明继续整理此前约定的同一份书单。' });
-  f.generator.measureRequest = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture', structuredOutputMode: 'strict-tool' },
-    fetchImpl: () => { throw new Error('Only request serialization is used here.'); },
-  }).measureRequest;
-  const prepared = await prepareEventContinuity({ repository: f.repository, agentId: 'owner', memoryIds: ids.slice(1),
-    generator: f.generator, embeddingProvider: f.embeddingProvider });
-  const limit = f.generator.measureRequest(prepared.request) - Number(!fits);
-  assert.ok(prepared.request.input.length + prepared.request.systemPrompt.length + JSON.stringify(prepared.request.schema).length > limit);
-  runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ids.slice(1) });
-  const result = await f.run({ maximumRequestCharacters: limit });
-  assert.equal(result.failed.length, 0);
-  assert.equal(f.calls.length, fits ? 1 : 2);
-  const judged = [];
-  for (const request of f.calls) {
-    assert.ok(f.generator.measureRequest(request) <= limit);
-    const input = JSON.parse(request.input);
-    judged.push(...input.events.map(event => event.memoryId));
-    for (const memory of input.memories) {
-      const detail = f.repository.getMemoryDetail('owner', memory.id);
-      assert.equal(memory.content, detail.memory.content);
-      assert.deepEqual(memory.sources.map(s => [s.id, s.content]), detail.sources.map(s => [s.id, s.content]));
-    }
-    if (fits) for (const event of input.events) {
-      assert.deepEqual(new Set(event.candidateIds), new Set(ids.filter(id => id !== event.memoryId)));
-    }
-  }
-  assert.deepEqual(judged, ids.slice(1));
-  assert.equal(new Set(ids.map(id => f.repository.getMemory(id).canonical_key)).size, 1);
-  await f.run({ maximumRequestCharacters: limit });
-  assert.equal(f.calls.length, fits ? 1 : 2);
-});
-
-test('an indivisible event request retains evidence and stops before provider invocation', async t => {
-  const f = fixture(t);
-  f.seed('event-1'); await f.run();
-  const next = f.seed('event-2', { content: '书单记录含有 "引号" 和 \\ 路径。'.repeat(30) });
-  let calls = 0;
-  const generator = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture', structuredOutputMode: 'strict-tool' },
-    fetchImpl: async (_url, { body }) => {
-      calls++;
-      const payload = JSON.parse(body), input = JSON.parse(payload.messages[1].content);
-      const byId = new Map(input.memories.map(memory => [memory.id, memory]));
-      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ type: 'function',
-        function: { name: payload.tools[0].function.name, arguments: JSON.stringify({ matches: input.events.map(event =>
-          matched(byId.get(event.memoryId), byId.get(event.candidateIds[0]))) }) } }] } }] });
-    },
-  });
-  const prepared = await prepareEventContinuity({ repository: f.repository, agentId: 'owner', memoryIds: [next.id],
-    generator, embeddingProvider: f.embeddingProvider });
-  const limit = generator.measureRequest(prepared.request) - 1;
-  assert.ok(prepared.request.input.length + prepared.request.systemPrompt.length + JSON.stringify(prepared.request.schema).length < limit,
-    'The unescaped internal request fits, but the complete provider payload exceeds the budget.');
-  const result = await f.run({ generator, maximumRequestCharacters: limit });
-  assert.equal(result.failed.length, 1);
-  assert.equal(result.failed[0].status, 'failed');
-  assert.equal(result.failed[0].review_state, 'pending');
-  assert.equal(calls, 0);
-  assert.equal(f.repository.getMemory(next.id).content, next.content);
-  assert.equal((await f.run({ generator, maximumRequestCharacters: limit })).failed.length, 0);
-  assert.equal(calls, 0);
+  assert.equal(f.calls.length, 0);
 });
 
 function matched(memory, candidate) {
   return { memoryId: memory.id, resolution: 'matched', candidateId: candidate.id, relation: 'same_thread',
-    memorySourceIds: [memory.sources[0].id], candidateSourceIds: [candidate.sources[0].id], rationale: '两端原文明示同一件具体事项。' };
+    rationale: '两端原文明示同一件具体事项。' };
 }
 
-test('event matching and citation repair exchange local references and store canonical evidence', async t => {
+test('event matching uses local references and binds all active evidence without model citations', async t => {
   const f = fixture(t);
   const historical = f.seed(`event-1-${'a'.repeat(512)}`, { content: '小明提出一起整理书单。' });
   await f.run();
   const incoming = f.seed(`event-2-${'b'.repeat(512)}`, { content: '我和小明已完成之前约定的书单。' });
-  const evidence = [historical, incoming].map(memory => f.repository.getMemoryDetail('owner', memory.id).sources[0]);
+  const extra = f.repository.upsertSource({ agentId: 'owner', sourceKind: 'conversation', externalId: 'more-evidence', content: '两人确认了书单。' });
+  f.repository.linkSource(incoming.id, extra.id);
+  const evidence = [historical, incoming].map(memory => f.repository.getMemoryDetail('owner', memory.id).sources);
   let calls = 0, limit;
   const generator = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture', structuredOutputMode: 'strict-tool' },
+    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture' },
     fetchImpl: async (_url, { body }) => {
-      assert.ok(body.length <= limit, 'Both the initial call and the citation repair fit the real serialized request budget.');
-      const { messages, tools } = JSON.parse(body);
+      assert.ok(body.length <= limit, 'The transmitted request fits the configured budget.');
+      const payload = JSON.parse(body);
+      const { messages } = payload;
       const input = JSON.parse(messages[1].content);
       const memory = input.memories.find(row => row.content === incoming.content);
       const candidate = input.memories.find(row => row.content === historical.content);
@@ -429,110 +465,116 @@ test('event matching and citation repair exchange local references and store can
       assert.notEqual(candidate.id, historical.id);
       assert.deepEqual(input.events[0].candidateIds, [candidate.id]);
       assert.equal(input.events[0].memoryId, memory.id);
-      for (const [row, source] of [[candidate, evidence[0]], [memory, evidence[1]]]) {
-        assert.equal(row.sources[0].content, source.content);
-        assert.notEqual(row.sources[0].id, source.id);
+      for (const [row, sources] of [[candidate, evidence[0]], [memory, evidence[1]]]) {
+        assert.deepEqual(row.sources.map(source => source.content), sources.map(source => source.content));
+        assert(row.sources.every((source, i) => source.id !== sources[i].id));
       }
+      calls++;
+      const required = JSON.parse(payload.messages[0].content.split('\n').at(-1)).properties.matches.items.required;
+      assert.deepEqual(required, ['memoryId', 'resolution', 'candidateId', 'relation', 'rationale']);
       const match = matched(memory, candidate);
-      if (++calls === 1) match.candidateSourceIds = match.memorySourceIds;
-      else {
-        const previous = input.validationErrors[0].previousDecision;
-        assert.equal(previous.candidateId, candidate.id);
-        assert.deepEqual(previous.candidateSourceIds, match.memorySourceIds);
-      }
-      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ type: 'function',
-        function: { name: tools[0].function.name, arguments: JSON.stringify({ matches: [match] }) } }] } }] });
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ matches: [match] }) } }] });
     },
   });
-  const prepared = await prepareEventContinuity({ repository: f.repository, agentId: 'owner', memoryIds: [incoming.id],
-    generator, embeddingProvider: f.embeddingProvider });
+  const prepared = await f.prepare({ memoryIds: [incoming.id], generator });
   limit = generator.measureRequest(prepared.request) + 1000;
   assert.ok(prepared.request.input.length + prepared.request.systemPrompt.length + JSON.stringify(prepared.request.schema).length > limit,
     'Canonical IDs exceed the budget even though the complete compact request fits.');
-  const result = await f.run({ generator, maximumRequestCharacters: limit });
-  assert.equal(result.failed.length, 0);
-  assert.equal(calls, 2);
+  await f.run({ generator, maximumRequestCharacters: limit });
+  assert.equal(calls, 1);
   const decision = f.repository.getMemory(incoming.id).metadata.eventContinuity;
   assert.equal(decision.targetMemoryId, historical.id);
-  assert.deepEqual(new Set(decision.evidenceSourceIds), new Set(evidence.map(source => source.id)));
+  assert.deepEqual(new Set(decision.evidenceSourceIds), new Set(evidence.flat().map(source => source.id)));
   assert.equal(f.repository.getMemory(incoming.id).content, incoming.content);
   await f.run({ generator, maximumRequestCharacters: limit });
-  assert.equal(calls, 2, 'A completed batch does not repeat matching or repair.');
+  assert.equal(calls, 1, 'A completed batch does not repeat matching or repair.');
 });
 
-test('event defaults and candidate pools preserve complete mixed-space evidence on matching and repair wires', async t => {
-  const f = fixture(t);
-  const ids = [];
-  for (let i = 1; i <= 16; i++) ids.push(f.seed(`event-${i}`, { queue: false, worldId: i === 16 ? 'different-room' : 'room-a',
-    worldFrame: i === 16 ? 'relational' : 'physical' }).id);
-  runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ids });
-  let current, calls = 0;
-  const native = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture', structuredOutputMode: 'strict-tool' },
-    fetchImpl: async (_url, { body }) => {
-      const payload = JSON.parse(body), wire = JSON.parse(payload.messages[1].content);
-      const { memoryDefaults = {}, candidatePools, ...material } = wire;
-      material.memories = wire.memories.map(memory => ({ ...memoryDefaults, ...memory }));
-      material.events = wire.events.map(({ candidatePool, ...event }) => ({ ...event,
-        candidateIds: candidatePools ? candidatePools[candidatePool].filter(id => id !== event.memoryId) : event.candidateIds }));
-      const canonical = JSON.parse(current.input), restored = current.decodeOutput(material);
-      const normalize = value => ({ ...value, events: value.events.map(event => ({ ...event, candidateIds: [...event.candidateIds].sort() })) });
-      assert.deepEqual(normalize(restored), normalize(canonical), 'Packing preserves every field, full body and allowed candidate.');
-      assert.ok(wire.memoryDefaults);
-      if (++calls === 1) {
-        assert.ok(wire.candidatePools);
-        assert.equal(wire.memories.find(memory => memory.worldId === 'different-room').worldFrame, 'relational');
-      } else assert.ok(canonical.validationErrors && canonical.events.every(event => Object.hasOwn(event, 'allowNew')));
-      const byId = new Map(material.memories.map(memory => [memory.id, memory]));
-      const matches = material.events.map(event => matched(byId.get(event.memoryId), byId.get(event.candidateIds[0])));
-      if (calls === 1) matches[0].candidateSourceIds = matches[0].memorySourceIds;
-      return Response.json({ choices: [{ message: { tool_calls: [{ function: {
-        name: payload.tools[0].function.name, arguments: JSON.stringify({ matches }),
-      } }] } }] });
-    },
-  });
-  const generator = Object.assign(request => { current = request; return native(request); }, { measureRequest: native.measureRequest });
-  const result = await f.run({ generator });
-  assert.equal(result.failed.length, 0, result.failed.map(task => task.error_message).join('\n'));
-  assert.equal(calls, 2);
-  assert.ok(f.repository.getMemory('event-2').metadata.eventContinuity);
+test('explicit event candidates preserve mixed-space evidence and reuse the repair prompt', async t => {
+  const repairPrompts = new Set();
+  for (const count of [16, 3]) {
+    const f = fixture(t);
+    const ids = Array.from({ length: count }, (_, index) => f.seed(`event-${index + 1}`, { queue: false,
+      worldId: index === count - 1 ? 'different-room' : 'room-a', worldFrame: index === count - 1 ? 'relational' : 'physical' }).id);
+    runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ids });
+    let current, calls = 0;
+    const native = createOpenAiCompatibleStructuredGenerator({
+      connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture' },
+      fetchImpl: async (_url, { body }) => {
+        const payload = JSON.parse(body), wire = JSON.parse(payload.messages[1].content);
+        const { memoryDefaults, ...material } = wire;
+        assert.ok(memoryDefaults);
+        material.memories = wire.memories.map(memory => ({ ...memoryDefaults, ...memory,
+          sources: memory.sources.map(source => ({ knownAt: source.occurredAt, ...source })) }));
+        const canonical = JSON.parse(current.input), restored = current.decodeOutput(material);
+        assert.deepEqual(restored, canonical, 'Packing preserves evidence and all allowed candidates in order.');
+        assert.ok(!Object.hasOwn(wire, 'candidatePools'));
+        const eventRef = /^e[1-9][0-9]*$/u;
+        for (const { memoryId, candidateIds } of wire.events) {
+          assert.match(memoryId, eventRef);
+          assert.ok(candidateIds.length && candidateIds.every(id => eventRef.test(id) && id !== memoryId));
+        }
+        const { memoryId, candidateId } = JSON.parse(payload.messages[0].content.split('\n').at(-1)).properties.matches.items.properties;
+        for (const reference of [memoryId, candidateId]) {
+          assert.equal(reference.type, 'string');
+          assert.ok(!Object.hasOwn(reference, 'pattern'));
+        }
+        if (++calls === 1) {
+          assert.equal(wire.memories.find(memory => memory.worldId === 'different-room').worldFrame, 'relational');
+        } else {
+          assert.ok(canonical.validationErrors);
+          repairPrompts.add(payload.messages[0].content);
+        }
+        const byId = new Map(material.memories.map(memory => [memory.id, memory]));
+        const matches = material.events.map(event => matched(byId.get(event.memoryId), byId.get(event.candidateIds[0])));
+        if (calls === 1) matches[0].candidateId = material.memories[0].sources[0].id;
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ matches }) } }] });
+      },
+    });
+    const generator = Object.assign(request => { current = request; return native(request); }, { measureRequest: native.measureRequest });
+    const result = await f.run({ generator });
+    assert.equal(calls, 2);
+    assert.equal(result.repair.repaired, 1);
+    assert.deepEqual(result.repairReasons, { 'candidate-is-not-available-for-this-event': 1 });
+    assert.ok(f.repository.getMemory('event-2').metadata.eventContinuity);
+  }
+  assert.equal(repairPrompts.size, 1);
 });
 
-for (const outcome of ['corrected', 'invalid', 'new', 'ambiguous']) test(`citation repair isolates one invalid decision and keeps four valid decisions: ${outcome}`, async t => {
+for (const outcome of ['corrected', 'invalid', 'new', 'ambiguous']) test(`event repair isolates one invalid decision and keeps four valid decisions: ${outcome}`, async t => {
   const f = fixture(t);
-  for (let i = 1; i <= 6; i++) f.seed(`event-${i}`, { queue: false });
+  f.seed('event-1', { queue: false }); await f.run();
+  for (let i = 2; i <= 6; i++) f.seed(`event-${i}`, { queue: false });
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: [1, 2, 3, 4, 5, 6].map(i => `event-${i}`) });
   f.setDecision(({ memory, candidates, input }) => {
     const match = matched(memory, candidates.find(candidate => candidate.id === 'event-1'));
     if (memory.id !== 'event-4') return match;
     if (input.validationErrors) {
-      assert.deepEqual(input.events, [{ memoryId: 'event-4', candidateIds: ['event-1'], allowNew: false }]);
-      assert.deepEqual(input.memories.map(memory => memory.id).sort(), ['event-1', 'event-4']);
+      const original = JSON.parse(f.calls[0].input).events.find(event => event.memoryId === 'event-4');
+      assert.deepEqual(input.events, [original]);
+      assert.deepEqual(new Set(original.candidateIds), new Set(['event-1', 'event-2', 'event-3', 'event-5', 'event-6']));
       assert.equal(input.validationErrors[0].previousDecision.candidateId, 'event-1');
-      assert.deepEqual(input.validationErrors[0].problems, ['candidateSourceIds:source-does-not-belong-to-its-endpoint']);
+      assert.deepEqual(input.validationErrors[0].problems, ['invalid-relation']);
       if (outcome === 'new' || outcome === 'ambiguous') return { ...match, resolution: outcome, candidateId: '', relation: '',
-        memorySourceIds: [], candidateSourceIds: [], rationale: '无法确认这两端属于同一件事。' };
+        rationale: '无法确认这两端属于同一件事。' };
       if (outcome === 'corrected') return match;
     }
-    // A real failure pattern: the chosen candidate is B, but citations come from C.
-    return { ...match, candidateSourceIds: [f.repository.getMemoryDetail('owner', 'event-3').sources[0].id] };
+    return { ...match, relation: '' };
   });
-  const result = await f.run();
-  assert.equal(result.failed.length, 0);
+  const part = await f.run();
   assert.equal(f.calls.length, 2);
   assert.equal(f.embeddings.length, 6, 'Repair does not repeat embedding or candidate preparation.');
-  const part = result.completed[0].result.eventContinuityProgress.parts[0].result;
-  assert.deepEqual(part.repair, { requested: 1, repaired: ['corrected', 'ambiguous'].includes(outcome) ? 1 : 0,
-    sentToReview: ['invalid', 'new'].includes(outcome) ? 1 : 0 });
+  assert.deepEqual(part.repair, { requested: 1, repaired: outcome === 'invalid' ? 0 : 1,
+    sentToReview: outcome === 'invalid' ? 1 : 0 });
   for (const id of ['event-2', 'event-3', 'event-5', 'event-6']) {
     const decision = f.repository.getMemory(id).metadata.eventContinuity;
     assert.equal(decision.resolution, 'matched');
     assert.equal(decision.targetMemoryId, 'event-1');
   }
   const decision = f.repository.getMemory('event-4').metadata.eventContinuity;
-  assert.equal(decision.resolution, outcome === 'corrected' ? 'matched' : 'ambiguous');
+  assert.equal(decision.resolution, outcome === 'corrected' ? 'matched' : outcome === 'new' ? 'new' : 'ambiguous');
   const reviews = f.repository.listMaintenanceTasks('owner').filter(task => task.task_type === 'event-continuity-review');
-  assert.equal(reviews.length, outcome === 'corrected' ? 0 : 1);
+  assert.equal(reviews.length, ['corrected', 'new'].includes(outcome) ? 0 : 1);
   if (reviews.length) {
     assert.equal(reviews[0].review_state, 'pending');
     assert.deepEqual(new Set(reviews[0].payload.candidateIds), new Set(['event-1', 'event-2', 'event-3', 'event-5', 'event-6']));
@@ -542,8 +584,8 @@ for (const outcome of ['corrected', 'invalid', 'new', 'ambiguous']) test(`citati
     await f.run();
     assert.equal(f.calls.length, 2, 'A pending review must not start automatic analysis again.');
     resolveEventContinuityReview(f.repository, { agentId: 'owner', taskId: reviews[0].id,
-      action: outcome === 'new' ? 'dismiss' : 'accept', candidateMemoryId: 'event-1' });
-    assert.equal(f.repository.getMemory('event-4').metadata.eventContinuity.resolution, outcome === 'new' ? 'new' : 'matched');
+      action: 'accept', candidateMemoryId: 'event-1' });
+    assert.equal(f.repository.getMemory('event-4').metadata.eventContinuity.resolution, 'matched');
   }
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-4'], batchId: 'repeat' });
   await f.run();
@@ -555,53 +597,40 @@ test('an unavailable candidate can only be repaired using the original allowed c
   f.seed('event-1'); await f.run(); f.seed('event-2');
   f.setDecision(({ memory, candidates, input }) => {
     if (input.validationErrors) {
-      assert.equal(input.events[0].allowNew, true);
       assert.deepEqual(input.events[0].candidateIds, ['event-1']);
       return matched(memory, candidates[0]);
     }
     return { ...matched(memory, candidates[0]), candidateId: 'unavailable' };
   });
-  assert.equal((await f.run()).failed.length, 0);
+  await f.run();
   assert.equal(f.calls.length, 2);
   assert.equal(f.repository.getMemory('event-2').metadata.eventContinuity.targetMemoryId, 'event-1');
 });
 
 test('a repair batch keeps its corrected decision when a sibling repair is missing', async t => {
   const f = fixture(t);
-  for (let i = 1; i <= 4; i++) f.seed(`event-${i}`, { queue: false });
+  f.seed('event-1', { queue: false }); await f.run();
+  for (let i = 2; i <= 4; i++) f.seed(`event-${i}`, { queue: false });
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-1', 'event-2', 'event-3', 'event-4'] });
   f.setDecision(({ memory, candidates, input }) => {
     const match = matched(memory, candidates.find(candidate => candidate.id === 'event-1'));
     if (input.validationErrors) {
       assert.deepEqual(input.events.map(event => event.memoryId), ['event-2', 'event-3']);
-      assert.deepEqual(input.memories.map(memory => memory.id).sort(), ['event-1', 'event-2', 'event-3']);
+      assert.deepEqual(input.memories.map(memory => memory.id).sort(), ['event-1', 'event-2', 'event-3', 'event-4']);
     }
     return memory.id === 'event-3' || (memory.id === 'event-2' && !input.validationErrors)
-      ? { ...match, candidateSourceIds: ['wrong-source'] } : match;
+      ? { ...match, relation: '' } : match;
   });
   const generator = async request => {
     const response = await f.generator(request);
     if (JSON.parse(request.input).validationErrors) response.output.matches.pop();
     return response;
   };
-  assert.equal((await f.run({ generator })).failed.length, 0);
+  await f.run({ generator });
   assert.equal(f.calls.length, 2);
   for (const id of ['event-2', 'event-4']) assert.equal(f.repository.getMemory(id).metadata.eventContinuity.resolution, 'matched');
   assert.equal(f.repository.getMemory('event-3').metadata.eventContinuity.resolution, 'ambiguous');
   assert.equal(f.repository.listMaintenanceTasks('owner').filter(task => task.task_type === 'event-continuity-review').length, 1);
-});
-
-test('an invalid initial response schema enters review without repeating the whole input', async t => {
-  const f = fixture(t);
-  f.seed('event-1'); await f.run(); f.seed('event-2');
-  f.setDecision(({ memory, candidates }) => ({ ...matched(memory, candidates[0]), memorySourceIds: undefined }));
-  const result = await f.run();
-  assert.equal(result.failed[0].status, 'failed');
-  assert.equal(result.failed[0].review_state, 'pending');
-  assert.equal(JSON.parse(result.failed[0].failure_history_json).at(-1).details.errorCode, 'MEMORY_TASK_SCHEMA_INVALID');
-  await f.run();
-  assert.equal(f.calls.length, 1);
-  assert.equal(f.repository.getMemory('event-2').metadata.eventContinuity, undefined);
 });
 
 for (const phase of ['initial', 'repair']) test(`source changes during ${phase} abort all writes and never use stale repair evidence`, async t => {
@@ -614,23 +643,22 @@ for (const phase of ['initial', 'repair']) test(`source changes during ${phase} 
       f.database.prepare('UPDATE source_records SET content=? WHERE id=?').run('已修改的原话', memory.sources[0].id);
     }
     const match = matched(memory, candidates[0]);
-    return memory.id === 'event-2' && !input.validationErrors ? { ...match, candidateSourceIds: ['wrong-source'] } : match;
+    return memory.id === 'event-2' && !input.validationErrors ? { ...match, relation: '' } : match;
   });
-  const result = await f.run();
-  assert.equal(result.failed.length, 1);
-  assert.match(result.failed[0].error_message, /evidence changed/);
+  await assert.rejects(f.run(), /evidence changed/);
   assert.equal(f.calls.length, phase === 'initial' ? 1 : 2);
   for (const id of ['event-2', 'event-3']) assert.equal(f.repository.getMemory(id).metadata.eventContinuity, undefined);
   assert.equal(f.database.prepare("SELECT COUNT(*) AS n FROM memory_edges WHERE provenance='event-continuity-v1'").get().n, 0);
 });
 
-for (const failure of ['budget', 'transport', 'schema', 'coverage', 'swapped-endpoints']) test(`bounded repair retains valid decisions and leaves one review after ${failure}`, async t => {
+for (const failure of ['budget', 'transport', 'schema', 'coverage', 'self-link']) test(`bounded repair retains valid decisions and leaves one review after ${failure}`, async t => {
   const f = fixture(t);
-  for (let i = 1; i <= 3; i++) f.seed(`event-${i}`, { queue: false });
+  f.seed('event-1', { queue: false }); await f.run();
+  for (let i = 2; i <= 3; i++) f.seed(`event-${i}`, { queue: false });
   runImmediateMemoryMaintenance({ repository: f.repository, agentId: 'owner', memoryIds: ['event-1', 'event-2', 'event-3'] });
   f.setDecision(({ memory, candidates, input }) => {
     const match = matched(memory, candidates.find(candidate => candidate.id === 'event-1'));
-    return memory.id === 'event-2' && !input.validationErrors ? { ...match, candidateSourceIds: ['wrong-source'] } : match;
+    return memory.id === 'event-2' && !input.validationErrors ? { ...match, relation: '' } : match;
   });
   const generator = Object.assign(async request => {
     const input = JSON.parse(request.input);
@@ -638,10 +666,10 @@ for (const failure of ['budget', 'transport', 'schema', 'coverage', 'swapped-end
       if (failure === 'transport') throw new Error('temporary connection failure');
       if (failure === 'schema') throw Object.assign(new Error('invalid schema'), { code: 'MEMORY_TASK_SCHEMA_INVALID' });
       if (failure === 'coverage') return { output: { matches: [] } };
-      if (failure === 'swapped-endpoints') {
+      if (failure === 'self-link') {
         const byId = new Map(input.memories.map(memory => [memory.id, memory]));
         const match = matched(byId.get('event-2'), byId.get('event-1'));
-        return { output: { matches: [{ ...match, memorySourceIds: match.candidateSourceIds, candidateSourceIds: match.memorySourceIds }] } };
+        return { output: { matches: [{ ...match, candidateId: match.memoryId }] } };
       }
     }
     return f.generator(request);
@@ -650,8 +678,7 @@ for (const failure of ['budget', 'transport', 'schema', 'coverage', 'swapped-end
   } });
   let providerCalls = 0;
   const counted = Object.assign(request => { providerCalls++; return generator(request); }, { assertRequestBudget: generator.assertRequestBudget });
-  const result = await f.run({ generator: counted });
-  assert.equal(result.failed.length, 0);
+  await f.run({ generator: counted });
   assert.equal(providerCalls, failure === 'budget' ? 1 : 2);
   assert.equal(f.repository.getMemory('event-3').metadata.eventContinuity.resolution, 'matched');
   assert.equal(f.repository.getMemory('event-2').metadata.eventContinuity.resolution, 'ambiguous');
@@ -667,12 +694,11 @@ for (const measured of [false, true]) test(`the configured character budget also
   f.seed('event-1'); await f.run();
   f.seed('event-2', { content: '书单记录含有 "引号" 和 \\ 路径。'.repeat(30) });
   if (measured) f.generator.measureRequest = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture', structuredOutputMode: 'strict-tool' },
+    connection: { baseUrl: 'https://provider.test', apiKey: 'test-key', model: 'fixture' },
     fetchImpl: () => { throw new Error('Only request serialization is used here.'); },
   }).measureRequest;
-  f.setDecision(({ memory, candidates }) => ({ ...matched(memory, candidates[0]), candidateSourceIds: ['wrong-source'] }));
-  const prepared = await prepareEventContinuity({ repository: f.repository, agentId: 'owner', memoryIds: ['event-2'],
-    generator: f.generator, embeddingProvider: f.embeddingProvider });
+  f.setDecision(({ memory, candidates }) => ({ ...matched(memory, candidates[0]), relation: '' }));
+  const prepared = await f.prepare({ memoryIds: ['event-2'] });
   prepared.maximumRequestCharacters = measured ? f.generator.measureRequest(prepared.request)
     : prepared.request.input.length + prepared.request.systemPrompt.length + JSON.stringify(prepared.request.schema).length;
   const result = await applyEventContinuity({ repository: f.repository, agentId: 'owner', prepared, generator: f.generator });
@@ -687,14 +713,14 @@ for (const failedRepair of [false, true]) test(`usage includes both the original
   t.after(() => rmSync(root, { recursive: true, force: true }));
   f.seed('event-1'); await f.run(); f.seed('event-2');
   f.setDecision(({ memory, candidates, input }) => ({ ...matched(memory, candidates[0]),
-    ...(!input.validationErrors ? { candidateSourceIds: ['wrong-source'] } : {}) }));
+    ...(!input.validationErrors ? { relation: '' } : {}) }));
   const generator = async request => {
     const repair = Boolean(JSON.parse(request.input).validationErrors);
     if (repair && failedRepair) throw Object.assign(new Error('repair failed'), { usage: { inputTokens: 70, outputTokens: 10, totalTokens: 80 }, model: 'test' });
     return { ...await f.generator(request), usage: { inputTokens: repair ? 70 : 100, outputTokens: 10, totalTokens: repair ? 80 : 110 } };
   };
   const ledger = join(root, 'usage.jsonl');
-  assert.equal((await f.run({ generator, usageLedgerPath: ledger })).failed.length, 0);
+  await f.run({ generator, usageLedgerPath: ledger });
   const events = readFileSync(ledger, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(event => event.source === 'memory-analysis');
   assert.deepEqual(events.map(event => event.feature), ['event-continuity', 'event-continuity-repair']);
   assert.deepEqual(events.map(event => event.usage.totalTokens), [110, 80]);
@@ -705,7 +731,7 @@ test('cancellation during repair exits without applying decisions or creating a 
   f.seed('event-1'); await f.run(); f.seed('event-2');
   f.setDecision(({ memory, candidates, input }) => {
     if (input.validationErrors) controller.abort(new Error('cancelled by host'));
-    return { ...matched(memory, candidates[0]), candidateSourceIds: ['wrong-source'] };
+    return { ...matched(memory, candidates[0]), relation: '' };
   });
   await assert.rejects(withEventSourceExecution(f.repository, () => f.run(), { signal: controller.signal }), /cancelled by host/);
   assert.equal(f.calls.length, 2);

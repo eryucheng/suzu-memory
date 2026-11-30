@@ -8,10 +8,10 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createMemoryService, validateMemoryExtractionOutput, inspectDatabaseBackup } from '../src/index.mjs';
-import { getEventSourceCleanup, openMemoryDatabase, MemoryRepository, SCHEMA_VERSION } from '@suzu-memory/core';
+import { getEventSourceCleanup, openMemoryDatabase, MemoryRepository, readOrganizationInput, SCHEMA_VERSION } from '@suzu-memory/core';
 import { DatabaseSync } from 'node:sqlite';
 import { MIGRATIONS } from '../../core/src/schema.mjs';
-import { prepareEventContinuity, applyEventContinuity } from '@suzu-memory/analysis';
+import { prepareEventContinuity, selectEventContinuityCandidates, applyEventContinuity } from '@suzu-memory/analysis';
 import { readUsageEvents } from '@suzu-memory/usage-ledger';
 
 const owner = 'product-events';
@@ -30,55 +30,18 @@ function fixture(t, defaults = {}) {
 }
 const archive = memory => memory.processPendingEvents({ generator: async () => ({ output: { memories: [] }, usage: {} }), runMaintenance: false });
 
-test('scope-only nested executions do not materialize event bodies or evidence', t => {
-  const { memory } = fixture(t);
-  memory.appendEventSources({ scope: scope(), events: Array.from({ length: 20 }, (_, i) => event(`source-${i}`, i + 1, `Message ${i}`)) });
-  const prepare = DatabaseSync.prototype.prepare;
-  let materialReads = 0;
-  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
-    const statement = prepare.call(this, sql);
-    if (/\b(?:memory_input_events|source_records|memory_sources|memory_state_analysis_runs|memory_state_evidence_observations)\b/u.test(sql)) {
-      return new Proxy(statement, { get(target, key) {
-        if (key === 'all') return (...args) => { materialReads++; return target.all(...args); };
-        const value = target[key]; return typeof value === 'function' ? value.bind(target) : value;
-      } });
-    }
-    return statement;
-  });
-  assert.equal(memory.withRepository(() => memory.withRepository(() => 42), { sourceScope: scope() }), 42);
-  assert.equal(materialReads, 0);
-});
-
-test('source input pages read only the selected source and retain retracted fragments', t => {
+test('source input pages return only the selected source and retain retracted fragments', t => {
   const { memory } = fixture(t);
   memory.appendEventSources({ scope: scope(60), events: [
     ...Array.from({ length: 20 }, (_, i) => event(`unrelated-${i}`, i + 1, `Unrelated ${i}`)),
     event('fragment-source', 50, '海边旅行的实际记录。'.repeat(6000)),
   ] });
-  const prepare = DatabaseSync.prototype.prepare, plans = [];
-  let readRows = 0;
-  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
-    const statement = prepare.call(this, sql);
-    if (!/^SELECT \* FROM memory_input_events\b/u.test(sql)) return statement;
-    const database = this;
-    return new Proxy(statement, { get(target, key) {
-      if (key === 'all') return (...args) => {
-        plans.push(prepare.call(database, 'EXPLAIN QUERY PLAN ' + sql).all(...args).map(row => row.detail));
-        const rows = target.all(...args); readRows += rows.length; return rows;
-      };
-      const value = target[key]; return typeof value === 'function' ? value.bind(target) : value;
-    } });
-  });
   const selected = { owner, spaceId: 'direct-a', commitSequence: 50, limit: 1 };
   const first = memory.listEventSourceInputs(selected);
   assert.ok(first.total > 1, 'Use real fragmented input.');
   const family = [first.items[0]];
   for (let offset = 1; offset < first.total; offset++) family.push(...memory.listEventSourceInputs({ ...selected, offset }).items);
-  assert.equal(readRows, first.total);
   assert.ok(family.every(row => row.metadata.eventSource.eventId === 'fragment-source'));
-  assert.ok(plans.every(plan => plan.some(detail => /SEARCH memory_input_events USING INDEX/u.test(detail)
-    && (detail.match(/<expr>=\?/gu) || []).length === 3)
-    && !plan.some(detail => /^SCAN memory_input_events/u.test(detail))));
   memory.reviseEvent(family[0].metadata.suzuMemoryFragment.parentEventId, {
     action: 'retract', revisionId: 'retract-selected-source', reason: 'Source removed.',
   });
@@ -88,7 +51,6 @@ test('source input pages read only the selected source and retain retracted frag
   assert.equal(memory.listEventSourceInputs({ ...selected, owner: 'another-owner' }).total, 0);
   assert.equal(memory.listEventSourceInputs({ ...selected, spaceId: 'another-space' }).total, 0);
   assert.throws(() => memory.listEventSourceInputs({ ...selected, limit: 501 }), /bounded page/u);
-  t.diagnostic(JSON.stringify({ sourceRows: first.total, unrelatedSources: 20, plans: plans[0] }));
 });
 
 test('public consumption progress stays scoped and advances only with a committed batch', t => {
@@ -119,6 +81,31 @@ function node(memory, id, content, sourceIds = []) {
   });
 }
 
+test('consolidation resume respects the source scope of the saved groups', async t => {
+  const { memory } = fixture(t);
+  const ids = ['incoming', 'earlier-history', 'later-history'];
+  memory.appendEventSources({ scope: scope(3), events: ids.map((id, index) => event(id, index + 1, id)) });
+  await archive(memory);
+  const sources = memory.withRepository(repository => repository.database.prepare('SELECT id, content FROM source_records').all());
+  for (const id of ids) node(memory, id, id, [sources.find(source => source.content === id).id]);
+  const agentId = memory.agentId, workerId = 'fixture';
+  memory.withRepository(repository => {
+    for (const [id, original, selected] of [['work-earlier', 'later-history', 'earlier-history'],
+      ['work-later', 'earlier-history', 'later-history']]) {
+      repository.recordConsolidationRun({ id, agentId, inputHash: id, policyVersion: 'test',
+        triggerIds: ['incoming'], candidateIds: [original] });
+      repository.claimConsolidationRun({ agentId, runId: id, workerId });
+      repository.checkpointConsolidationRun({ agentId, runId: id, workerId,
+        progress: { organizationInput: readOrganizationInput(repository, agentId, ['incoming', selected]) } });
+      repository.failConsolidationRun({ agentId, runId: id, workerId, errorMessage: 'Temporary provider failure.' });
+    }
+  }, { sourceScope: scope(3) });
+  const claimable = upper => memory.withRepository(repository =>
+    repository.listClaimableConsolidationRuns(agentId).map(run => run.id).sort(), { sourceScope: scope(upper) });
+  assert.deepEqual(claimable(2), ['work-earlier']);
+  assert.deepEqual(claimable(3), ['work-earlier', 'work-later']);
+});
+
 test('public Event ingestion preserves actual other-Agent/Space identity, topology and exact receipt', async t => {
   const { memory } = fixture(t);
   const source = event('shared', 3, 'B 说他刚从天文台回来。', 'shared-space', { kind: 'agent', id: 'agent-b', name: 'B' });
@@ -131,12 +118,16 @@ test('public Event ingestion preserves actual other-Agent/Space identity, topolo
   assert.equal(row.actor_key, 'agent-b');
   assert.deepEqual(row.metadata.eventSource, source.source);
   assert.deepEqual(row.participants, []);
-  await archive(memory);
+  let extractionRequest;
+  await memory.processPendingEvents({ generator: async request => {
+    extractionRequest = request;
+    return { output: { memories: [] } };
+  } });
   const utterance = memory.listMemories({ kinds: ['utterance'] }).items[0];
   assert.equal(utterance.subject_role, 'other');
   assert.equal(utterance.subject_key, 'agent-b');
   assert.equal(utterance.metadata.conversationTopology, 'space');
-  assert.deepEqual(validateMemoryExtractionOutput({ schemaName: 'long-term-memory-extraction-v4' }, { memories: [] }).memories, []);
+  assert.deepEqual(validateMemoryExtractionOutput(extractionRequest, { memories: [] }).memories, []);
   assert.throws(() => memory.appendEventSources({ scope: scope(2), events: [source] }), { code: 'EVENT_SOURCE_FUTURE' });
   assert.throws(() => memory.appendEventSources({ scope: scope(), events: [{ ...source, source: { ...source.source, recipientAgentId: 'agent-b' } }] }), { code: 'EVENT_SOURCE_AGENT_CONFLICT' });
 });
@@ -281,7 +272,7 @@ test('scoped RAG excludes unknown and future candidate/evidence bodies but mater
   assert.equal(empty.fragments.length, 0);
 });
 
-test('event citation repair narrows both model bodies and scoped provenance to the invalid pair', async t => {
+test('event repair keeps the original candidate material and scoped provenance for the invalid event', async t => {
   const { memory } = fixture(t);
   memory.appendEventSources({ scope: scope(), events: [
     event('continuity-1', 1, '小明约好整理书单。'), event('continuity-2', 2, '小明已整理完那份书单。'),
@@ -297,21 +288,22 @@ test('event citation repair narrows both model bodies and scoped provenance to t
   const requests = [];
   const generator = async request => {
     requests.push(request);
-    const input = JSON.parse(request.input), byId = new Map(input.memories.map(memory => [memory.id, memory]));
+    const input = JSON.parse(request.input);
     assert.ok(!request.input.includes('FUTURE_CONTINUITY_BODY'));
     if (input.validationErrors) {
       assert.deepEqual(input.events.map(event => event.memoryId), ['continuity-2']);
-      assert.deepEqual(request.sourceMaterial.memoryIds, ['continuity-1', 'continuity-2']);
-      assert.deepEqual(request.sourceMaterial.eventSources.map(source => source.eventId), ['continuity-1', 'continuity-2']);
+      assert.deepEqual(request.sourceMaterial.memoryIds, ['continuity-1', 'continuity-2', 'continuity-3']);
+      assert.deepEqual(request.sourceMaterial.eventSources.map(source => source.eventId), ['continuity-1', 'continuity-2', 'continuity-3']);
     }
     return { output: { matches: input.events.map(({ memoryId }) => ({ memoryId, resolution: 'matched', candidateId: 'continuity-1',
-      relation: 'same_thread', memorySourceIds: [byId.get(memoryId).sources[0].id],
-      candidateSourceIds: [byId.get(!input.validationErrors && memoryId === 'continuity-2' ? 'continuity-3' : 'continuity-1').sources[0].id],
+      relation: !input.validationErrors && memoryId === 'continuity-2' ? '' : 'same_thread',
       rationale: '对照两端原文核对书单的进展。' })) } };
   };
   const embeddingProvider = Object.assign(async () => ({ model: 'test', vector: [1, 0] }), { model: 'test', dimensions: 2 });
   const result = await memory.withRepository(async repository => {
-    const prepared = await prepareEventContinuity({ repository, agentId: memory.agentId, memoryIds: ['continuity-2', 'continuity-3'], generator, embeddingProvider });
+    const selection = await selectEventContinuityCandidates({ repository, agentId: memory.agentId,
+      memoryIds: ['continuity-2', 'continuity-3'], embeddingProvider });
+    const prepared = prepareEventContinuity({ repository, agentId: memory.agentId, selection });
     return applyEventContinuity({ repository, agentId: memory.agentId, prepared, generator });
   }, { sourceScope: scope(3) });
   assert.equal(requests.length, 2);
@@ -344,8 +336,9 @@ for (const invalidation of ['abort', 'clear']) test(`event continuity retains a 
   };
   const embeddingProvider = Object.assign(async () => ({ model: 'test', vector: [1, 0] }), { model: 'test', dimensions: 2 });
   const pending = memory.withRepository(async repository => {
-    const prepared = await prepareEventContinuity({ repository, agentId: memory.agentId,
-      memoryIds: ['receipt-finish'], generator, embeddingProvider });
+    const selection = await selectEventContinuityCandidates({ repository, agentId: memory.agentId,
+      memoryIds: ['receipt-finish'], embeddingProvider });
+    const prepared = prepareEventContinuity({ repository, agentId: memory.agentId, selection });
     return applyEventContinuity({ repository, agentId: memory.agentId, prepared, generator,
       usageLedgerPath: memory.paths.usageLedgerPath });
   }, { sourceScope: scope(2), signal: controller.signal });

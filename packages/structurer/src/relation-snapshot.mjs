@@ -32,6 +32,8 @@ export function buildRelationSnapshot({
   maxSnapshotChars = 48_000,
   retrospective = null,
   relationContext = null,
+  useSourceExcerpts = true,
+  includeEventContinuityEvidence = false,
 } = {}) {
   if (!repository) throw new Error("Relation snapshot requires a repository.");
   const normalizedAgentId = clean(agentId);
@@ -66,8 +68,10 @@ export function buildRelationSnapshot({
     }
     for (const source of sources) {
       if (!sourceRecords.has(source.id)) {
-        const excerpt = readCausalExcerpt(source);
-        if (excerpt) sourceExcerpts.set(source.id, excerpt);
+        if (useSourceExcerpts) {
+          const excerpt = readCausalExcerpt(source);
+          if (excerpt) sourceExcerpts.set(source.id, excerpt);
+        }
         sourceRecords.set(source.id, {
           id: source.id,
           sourceKind: source.source_kind,
@@ -77,6 +81,7 @@ export function buildRelationSnapshot({
         });
       }
     }
+    const includesContinuity = includeEventContinuityEvidence && memory.kind === 'event' && sources.length > 0;
     memories.push({
       id: memory.id,
       kind: memory.kind,
@@ -89,9 +94,11 @@ export function buildRelationSnapshot({
       worldId: memory.world_id,
       worldFrame: memory.world_frame,
       temporalState: memory.temporal_state,
-      ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'knownAt'], sources),
+      ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange', 'knownAt'], sources),
+      ...(includesContinuity
+        ? { ...(memory.metadata?.eventIdentityKey ? { canonicalKey: memory.metadata.eventIdentityKey } : {}),
+          ...(memory.evidence_mode === 'manual' ? { evidenceMode: 'manual' } : {}) } : {}),
       sourceIds: sources.map((source) => source.id),
-      sourcesTruncated: false,
     });
   }
   let retrospectiveContext = null;
@@ -126,13 +133,6 @@ export function buildRelationSnapshot({
     sourceRecords: [...sourceRecords.values()],
     retrospectiveContext,
     ...(selectedRelations ? { relationContext: selectedRelations } : {}),
-    inputPolicy: {
-      candidateEndpointsAreBounded: true,
-      sourceIdsMustAlreadySupportAnEndpoint: true,
-      includesFilesystemPaths: false,
-      includesSourceMetadata: false,
-      modelCannotWriteEdges: true,
-    },
     omitted: {
       requestedMemories: requestedIds.length,
       memoriesExcluded: excluded,

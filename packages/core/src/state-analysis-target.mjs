@@ -1,3 +1,4 @@
+import { personRoleCode } from './person-facts.mjs';
 import { ENTITY_KINDS } from './entity-identity.mjs';
 const SIMPLE_TARGET_FAMILIES = new Set([
   "preference",
@@ -19,7 +20,7 @@ export const RELATIONSHIP_DIMENSIONS = Object.freeze([
   "role", "naming", "trust", "boundary", "permission", "expectation",
   "closeness", "agreement", "support", "other",
 ]);
-const IDENTITY_CARDINALITIES = new Set(["single", "multi_item", "sequence"]);
+export const STATE_IDENTITY_FIELD_CARDINALITIES = Object.freeze(["single", "multi_item", "sequence"]);
 export const STATE_TARGET_OBJECT_ROLES = Object.freeze(["user", "agent", "other", "world"]);
 const OBJECT_ROLES = new Set(STATE_TARGET_OBJECT_ROLES);
 const PERSONAL_ROLES = new Set(["user", "agent", "other"]);
@@ -69,7 +70,7 @@ export function normalizeStateAnalysisTargetSpec(stateFamily, value, { allowEmpt
     if (!exactKeys(source, ["identityField", "fieldCardinality"])) return invalid(family);
     const identityField = clean(source.identityField);
     const fieldCardinality = clean(source.fieldCardinality);
-    if (!IDENTITY_FIELDS.has(identityField) || !IDENTITY_CARDINALITIES.has(fieldCardinality)) {
+    if (!IDENTITY_FIELDS.has(identityField) || !STATE_IDENTITY_FIELD_CARDINALITIES.includes(fieldCardinality)) {
       return invalid(family);
     }
     if (identityField === "relationship_status" && fieldCardinality !== "single") return invalid(family);
@@ -90,6 +91,7 @@ export function normalizeStateAnalysisTargetSpec(stateFamily, value, { allowEmpt
     if (!exactKeys(source, [
       "counterpartRole", "counterpartKey", "counterpartLabel", "direction", ...entityKeys(source, "counterpart"),
       ...(Object.hasOwn(source, "relationshipDimension") ? ["relationshipDimension"] : []),
+      ...(Object.hasOwn(source, "roleCode") ? ["roleCode"] : []),
     ])) return invalid(family);
     const counterpartRole = clean(source.counterpartRole);
     const counterpartKey = clean(source.counterpartKey);
@@ -99,8 +101,10 @@ export function normalizeStateAnalysisTargetSpec(stateFamily, value, { allowEmpt
       || direction !== "holder_to_counterpart") return invalid(family);
     const relationshipDimension = clean(source.relationshipDimension);
     if (Object.hasOwn(source, "relationshipDimension") && !RELATIONSHIP_DIMENSIONS.includes(relationshipDimension)) return invalid(family);
+    const roleCode = Object.hasOwn(source, 'roleCode') ? personRoleCode(source.roleCode) : '';
+    if (Object.hasOwn(source, 'roleCode') && (!roleCode || relationshipDimension !== 'role')) return invalid(family);
     return { counterpartRole, counterpartKey, counterpartLabel, direction, ...entityFields(source, "counterpart"),
-      ...(relationshipDimension ? { relationshipDimension } : {}) };
+      ...(relationshipDimension ? { relationshipDimension } : {}), ...(roleCode && { roleCode }) };
   }
   if (family === "affective_association") {
     if (!exactKeys(source, ["triggerRole", "triggerKey", "triggerLabel", ...entityKeys(source, "trigger")])) return invalid(family);

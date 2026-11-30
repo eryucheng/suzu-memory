@@ -135,6 +135,7 @@ function maintenanceOptions(options) {
       "--max-input-batches",
     ) || 1,
     maximumEvents: numberOption(options["max-events"], "--max-events") || 100,
+    maximumContentTokens: numberOption(options["max-content-tokens"], "--max-content-tokens"),
     maximumContentCharacters: numberOption(
       options["max-content-characters"],
       "--max-content-characters",
@@ -164,7 +165,7 @@ export function memoryCliUsage() {
     "  revise-event <event-id> --action <amend|supersede|retract> [replacement-event.json] [--reason <text>]",
     "  events [--status <pending,processing,archived>] [--type <event-type>] [--lifecycle <active,superseded,retracted>]",
     "  event-batches [--limit <1-500>]",
-    "  process-events [--max-events <1-500>] [--max-content-characters <n>] [--lease-seconds <60-86400>]",
+    "  process-events [--max-events <1-500>] [--max-content-tokens <n>] [--lease-seconds <60-86400>]",
     "  recover-events [--batch-id <id>] [--force]",
     "  backup-database [destination.db] [--overwrite]",
     "  inspect-backup <backup.db>",
@@ -265,6 +266,7 @@ export async function runMemoryCli({
   } else if (command === "process-events") {
     data = await service.processPendingEvents({
       maximumEvents: numberOption(parsed.options["max-events"], "--max-events") || 100,
+      maximumContentTokens: numberOption(parsed.options["max-content-tokens"], "--max-content-tokens"),
       maximumContentCharacters: numberOption(
         parsed.options["max-content-characters"],
         "--max-content-characters",

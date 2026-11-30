@@ -5,9 +5,12 @@ const relationContext = (anchorMemoryIds, candidateMemoryIds, includeAnchorPairs
 
 export function consolidationProgress(run) {
   const saved = run.metadata.organizationProgress;
-  if (!saved) return { pairCoverageVersion: 1, parts: [{ id: run.id, status: 'pending',
-    organizeNewMemories: run.metadata.organizationMode === 'unified-v1',
-    relationContext: relationContext(run.triggerIds, run.candidateIds, true) }] };
+  if (!saved) {
+    const unified = run.metadata.organizationMode === 'unified-v1';
+    return { pairCoverageVersion: 1, parts: [{ id: run.id, status: 'pending',
+      organizeNewMemories: unified, ...(unified ? { selectLocalHistory: true } : {}),
+      relationContext: relationContext(run.triggerIds, run.candidateIds, true) }] };
+  }
   if (saved.pairCoverageVersion === 1) return saved;
   // Previous releases covered only new/old pairs. Preserve all their results;
   // give the missing within-batch comparisons a separate, resumable part.
@@ -37,30 +40,48 @@ export function sharesAnchorPrefix(part, parts) {
     && scope.anchorMemoryIds.every((id, index) => id === previous.anchorMemoryIds[index]));
 }
 
-export function partitionConsolidationPart(part) {
+export function partitionConsolidationPart(part, { selectHistory, coverAllAnchorPairs = true, compareLocalGroups = false } = {}) {
   const scope = part.relationContext;
   const { anchorMemoryIds, candidateMemoryIds, includeAnchorPairs } = scope;
-  const field = candidateMemoryIds.length > anchorMemoryIds.length ? 'candidateMemoryIds' : 'anchorMemoryIds';
-  const ids = scope[field];
-  if (ids.length < 2) return [];
+  const bisect = ids => {
+    const middle = Math.ceil(ids.length / 2);
+    return [ids.slice(0, middle), ids.slice(middle)];
+  };
+  const anchorHalves = bisect(anchorMemoryIds);
+  const anchorSideLarger = anchorMemoryIds.length >= candidateMemoryIds.length;
+  const localHistory = selectHistory && anchorMemoryIds.length > 1 && (compareLocalGroups || anchorSideLarger)
+    ? anchorHalves.map(selectHistory) : null;
+  // Splitting history repeats all the new memories. Try local new groups when
+  // their selected history would carry fewer records overall.
+  const localCandidateCount = localHistory?.reduce((total, selection) => total + selection.candidateIds.length, 0);
+  const splitAnchors = anchorSideLarger || (compareLocalGroups && localCandidateCount !== undefined
+    && localCandidateCount < anchorMemoryIds.length + candidateMemoryIds.length);
+  const halves = splitAnchors ? anchorHalves : bisect(candidateMemoryIds);
+  if (!halves[1].length) return [];
+  const field = splitAnchors ? 'anchorMemoryIds' : 'candidateMemoryIds';
   const coveredOutputs = [...new Set([...(part.coveredOutputs || []),
     ...['structure', 'relations'].filter(key => part[key]
       && !['capacity-reached', 'partial-failure'].includes(part[key].status))])];
   const { structure, relations, result, error, errorCode, providerDiagnostics, ...base } = part;
-  const middle = Math.ceil(ids.length / 2);
-  const children = [ids.slice(0, middle), ids.slice(middle)].map((members, index) => ({ ...base,
-    id: `${part.id}.${index}`, status: 'pending', coveredOutputs,
-    relationContext: { ...scope, [field]: members,
-      includeAnchorPairs: includeAnchorPairs && (field === 'anchorMemoryIds' || index === 0) },
-  }));
-  if (includeAnchorPairs && field === 'anchorMemoryIds'
+  const children = halves.map((members, index) => {
+    const selected = splitAnchors ? localHistory?.[index] : null;
+    return { ...base, id: `${part.id}.${index}`, status: 'pending', coveredOutputs,
+      ...(part.selectLocalHistory ? { selectLocalHistory: Boolean(selected) } : {}),
+      ...(selected ? { nearbyContainerIds: selected.containers.map(container => container.id) } : {}),
+      relationContext: { ...scope, [field]: members,
+        ...(selected ? { candidateMemoryIds: selected.candidateIds } : {}),
+        includeAnchorPairs: includeAnchorPairs && (splitAnchors || index === 0) },
+    };
+  });
+  if (includeAnchorPairs && splitAnchors && (coverAllAnchorPairs || !localHistory)
     && (!coveredOutputs.includes('relations') || (part.organizeNewMemories && !coveredOutputs.includes('structure')))) {
     // Internal pairs on either side stay in the ordinary children. Only the
     // pairs cut by this partition need another comparison, in both directions.
     children.push({ id: `${part.id}.cross`, status: 'pending',
       organizeNewMemories: part.organizeNewMemories,
+      ...(localHistory ? { nearbyContainerIds: [] } : {}),
       coveredOutputs,
-      relationContext: relationContext(ids.slice(0, middle), ids.slice(middle), false),
+      relationContext: relationContext(anchorHalves[0], anchorHalves[1], false),
       requiresFullRelationEvidence: part.requiresFullRelationEvidence });
   }
   return children;

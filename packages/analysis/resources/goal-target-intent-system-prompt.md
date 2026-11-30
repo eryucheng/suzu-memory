@@ -1,5 +1,0 @@
-Classify the fixed subject's intent toward the specified goal and faithfully summarize goalText.
-
-wish/considering distinguish desire from consideration; intention requires a decision to act; plan includes an identifiable action, time or steps; commitment requires an explicit promise; open_loop requires something started, agreed or explicitly awaiting closure. An unaccepted external demand remains external_requirement. targetMatch distinguishes the same goal, substep, broader goal, background and unrelated content.
-
-Compare related claims in memories and comparisonMemories by intent and expected outcome. peerRelations: equivalent is the same claim; complementary is compatible steps, progress or added detail; conflicting is incompatible claims within the same scope; unrelated/unknown means unrelated or unclear. Different wording or stages alone do not establish different goals. Compare each relevant pair once. comparisonMemories are references; output analyses only for memories. Preserve the actual speaker's attribution of a joint plan.

@@ -363,21 +363,6 @@ export function buildCanonicalStateEvidenceSnapshot({
       silentlyTruncated: false,
     },
     synthesisEligibility: qualifiedDirectional.length ? "family-policy-required" : "evidence-only",
-    inputPolicy: {
-      targetIsFixedByCaller: true,
-      familyIsolationIsRequired: true,
-      allCurrentObservationsAreIncluded: !sourceView,
-      ...(sourceView ? { allEligibleCurrentObservationsAreIncluded: true } : {}),
-      excludedAndUnresolvedAreVisible: true,
-      evidenceGroupsAreNotVotes: true,
-      familyThresholdsAreNotApplied: true,
-      modelCannotWriteMemoryOrProposals: true,
-      currentStateLayerIsFixedByCaller: Boolean(normalizedCurrentRepresentationLayer),
-      requestBoundExplicitLane: requestLane ? {
-        requestId: requestLane.requestId,
-        observationIds: [...requestLane.observationIds].sort(),
-      } : null,
-    },
   };
   if (JSON.stringify(snapshot).length > charLimit) {
     throw new Error(`Canonical state review exceeds the complete ${charLimit}-character budget.`);

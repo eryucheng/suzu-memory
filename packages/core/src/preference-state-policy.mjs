@@ -1,10 +1,12 @@
-import { memoryWorldScope, commonMemoryWorld } from './ontology.mjs';
+import { memoryWorldScope, commonMemoryWorld, memoryWorldsCompatible } from './ontology.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { createHash } from "node:crypto";
 import { readStateAnalysisSemanticMemory, recordStateClosure } from './reported-state-policy.mjs';
-import { syncMemoryRelationshipMemberships } from './relationship-structure.mjs';
 import { updateAssociationGraph } from './association-graph.mjs';
-import { invalidatePreferenceEvidenceMemories } from './preference-evidence-memory.mjs';
+import { readStateObservationExtractionFields } from './state-extraction-fields.mjs';
+import { currentEstablishedPreference, reconcilePreferenceEstablishedPromotion,
+  reconcileAffectedPreferencePromotions } from './state-promotion-policy.mjs';
 
 import {
   NON_STATE_SCOPE_KEY,
@@ -471,7 +473,7 @@ export function proposePreferenceState(repository, input = {}) {
   });
 }
 
-function preferenceProposalWorld(repository, proposal) {
+export function preferenceProposalWorld(repository, proposal) {
   const semantic = readStateAnalysisSemanticMemory(repository, proposal);
   if (semantic) return memoryWorldScope(semantic);
   const observationIds = cleanStringList([
@@ -493,6 +495,22 @@ function preferenceProposalWorld(repository, proposal) {
   const world = commonMemoryWorld(memories, semantic);
   if (!world) throw new PreferenceStateValidationError('Preference proposal evidence crosses incompatible worlds.');
   return world;
+}
+
+export function preferenceInferenceWasWithdrawn(repository, target, sourceIds) {
+  const { agentId, canonicalKey, subjectRole, subjectKey } = target;
+  const proof = cleanStringList(sourceIds).sort();
+  return repository.listPreferenceStateProposals(agentId, { canonicalKey, reviewStates: ['dismissed'], limit: 500 })
+    .some(item => {
+      if (item.subject_role !== subjectRole || item.subject_key !== subjectKey || item.resolved_by === 'preference-accumulation'
+        || !isDeepStrictEqual(cleanStringList(item.evidence.flatMap(row => row.sourceIds)).sort(), proof)) return false;
+      try {
+        return memoryWorldsCompatible(target, preferenceProposalWorld(repository, item), { allowRealSpaces: true });
+      } catch (error) {
+        if (error instanceof PreferenceStateValidationError) return false;
+        throw error;
+      }
+    });
 }
 
 function currentStateForProposal(repository, proposal) {
@@ -629,7 +647,7 @@ function provisionalPreferenceId(proposal) {
   return 'pending-preference-' + canonicalHash([proposal.agent_id, proposal.id]).slice(0, 24);
 }
 
-function preferenceVersion(memory) {
+export function preferenceVersion(memory) {
   return canonicalHash([memory.id, memory.title, memory.content, memory.layer, memory.kind,
     memory.subject_role, memory.subject_key, memory.canonical_key, memory.state_scope_key,
     memory.representation_layer, memoryWorldScope(memory), memory.valid_from,
@@ -679,6 +697,11 @@ function preserveLegacyPreferenceApplication(repository, proposal, memory) {
 function applyPreferenceState(repository, proposal, { recompute = false } = {}) {
   if (proposal.review_state === 'dismissed') return { status: 'skipped', proposal, memory: null };
   const applied = appliedPreferenceStateMemory(repository, proposal);
+  if (applied?.status === 'superseded' && proposal.metadata?.accumulatedPreference
+    && currentEstablishedPreference(repository, { ...memoryWorldScope(applied), agentId: proposal.agent_id,
+      subjectRole: proposal.subject_role, subjectKey: proposal.subject_key, canonicalKey: proposal.canonical_key })) {
+    return { status: 'existing', proposal, memory: applied };
+  }
   const reapply = recompute && proposal.metadata?.preferenceApplication?.invalidated
     || proposal.metadata?.accumulatedPreference && applied?.status === 'superseded'
     && !repository.getCurrentCanonicalMemory({ ...memoryWorldScope(applied), agentId: proposal.agent_id,
@@ -688,11 +711,13 @@ function applyPreferenceState(repository, proposal, { recompute = false } = {}) 
   if (proposal.review_state !== 'pending' && !reapply) return { status: 'existing', proposal, memory: applied };
   const current = currentStateForProposal(repository, proposal);
   validateCanonicalReviewSnapshot(repository, proposal);
+  let newestObservation;
   for (const expected of proposal.metadata?.observationHashes || []) {
     const observation = repository.getStateEvidenceObservation(proposal.agent_id, expected.id);
     if (!observation || observation.lifecycle !== 'current' || observation.observation_hash !== expected.hash) {
       throw new PreferenceStateValidationError('Preference evidence changed after accumulation; recompute it.');
     }
+    if (!newestObservation || observation.observed_at > newestObservation.observed_at) newestObservation = observation;
   }
   const createsVersion = proposal.metadata?.accumulatedPreference || !['challenge', 'reinforce'].includes(proposal.transition);
   if (current && createsVersion && repository.listCurrentScopedExceptions({ agentId: proposal.agent_id, rootMemoryId: current.id }).length) {
@@ -704,6 +729,7 @@ function applyPreferenceState(repository, proposal, { recompute = false } = {}) 
     const preview = repository.getMemory(provisionalPreferenceId(proposal));
     if (preview?.status === 'deleted' && !reapply) return { status: 'skipped', proposal, memory: null };
     const memoryId = applied?.id || preview?.id || 'preference-state-' + canonicalHash([proposal.agent_id, proposal.id]).slice(0, 24);
+    const extracted = readStateObservationExtractionFields(repository, newestObservation);
     memory = repository.upsertMemory({
       id: memoryId, agentId: proposal.agent_id, kind: proposal.proposed_kind, layer: 'semantic', status: 'active',
       title: proposal.title, content: proposal.content, subjectRole: proposal.subject_role, subjectKey: proposal.subject_key,
@@ -713,10 +739,10 @@ function applyPreferenceState(repository, proposal, { recompute = false } = {}) 
       statePhase: 'active', temporalState: 'current', revisionAction: current ? 'update' : 'add',
       knownAt: proposal.known_at, validFrom: proposal.valid_from,
       confidence: proposal.proposed_kind === 'derived_hypothesis' ? Math.min(0.65, proposal.confidence) : proposal.confidence,
-      importance: 0.6,
+      importance: extracted.importance ?? 0.6,
       actorRoles: [{ role: 'preference_holder', actorRole: proposal.subject_role, actorKey: proposal.subject_key,
         isPrimary: true, confidence: proposal.confidence, provenance: 'preference-state-proposal-v1' }],
-      metadata: { ...proposal.metadata, preferenceStateLevel: proposal.proposed_level,
+      metadata: { ...proposal.metadata, ...extracted.metadata, preferenceStateLevel: proposal.proposed_level,
         preferenceScope: proposal.scope, preferenceScopeLabel: proposal.scope_label, preferenceProposalId: proposal.id,
         preferencePolicyVersion: proposal.policy_version, preferencePreviewStatus: proposal.preview_status,
         preferenceTransition: proposal.transition, preferenceMetrics: proposal.metrics },
@@ -741,10 +767,14 @@ function applyPreferenceState(repository, proposal, { recompute = false } = {}) 
   ).run(memory.id, JSON.stringify(application), new Date().toISOString(), proposal.agent_id, proposal.id);
   if (createsVersion) {
     const maintenance = { repository, agentId: proposal.agent_id, memoryIds: [memory.id] };
-    syncMemoryRelationshipMemberships(maintenance);
     updateAssociationGraph(maintenance);
     enqueueMemoryMaintenanceTasks({ ...maintenance, batchId: 'preference-state:' + proposal.id,
       taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding, MAINTENANCE_TASK_TYPES.structureProposal] });
+  }
+  if (proposal.metadata?.accumulatedPreference && proposal.proposed_level === 'stable_preference'
+    && proposal.state_scope_key === ROOT_STATE_SCOPE_KEY) {
+    reconcilePreferenceEstablishedPromotion(repository, { ...memoryWorldScope(memory), agentId: proposal.agent_id,
+      subjectRole: proposal.subject_role, subjectKey: proposal.subject_key, canonicalKey: proposal.canonical_key });
   }
   return { status: proposal.transition === 'challenge' ? 'challenge-accepted'
     : proposal.transition === 'reinforce' ? 'reinforced' : proposal.transition,
@@ -771,6 +801,9 @@ function undoPreferenceState(repository, proposal, memory, erasing) {
   const ownsVersion = application?.version || memory.metadata?.preferenceProposalId === proposal.id;
   if (ownsVersion) repository.setMemoryDeleted({ agentId: proposal.agent_id, memoryId: memory.id,
     actor: 'preference-review', reason: 'Preference state withdrawn.' });
+  if (proposal.metadata?.accumulatedPreference && currentEstablishedPreference(repository,
+    { ...memoryWorldScope(memory), agentId: proposal.agent_id, subjectRole: proposal.subject_role,
+      subjectKey: proposal.subject_key, canonicalKey: proposal.canonical_key })) return null;
   let owner = proposal;
   let change = application?.transition;
   while (change) {
@@ -787,7 +820,6 @@ function undoPreferenceState(repository, proposal, memory, erasing) {
 
 export function invalidatePreferenceStateEvidence(repository, { agentId, memoryIds = [], observationIds = [], proposalIds = [] }) {
   if (!memoryIds.length && !observationIds.length && !proposalIds.length) return;
-  invalidatePreferenceEvidenceMemories(repository, { agentId, memoryIds, observationIds });
   const affected = repository.database.prepare(`SELECT proposal.id FROM memory_preference_state_proposals proposal
     WHERE proposal.agent_id=? AND proposal.review_state IN ('pending','accepted') AND proposal.result_memory_id IS NOT NULL
       AND (EXISTS (SELECT 1 FROM memory_preference_proposal_evidence evidence WHERE evidence.proposal_id=proposal.id
@@ -809,6 +841,9 @@ export function invalidatePreferenceStateEvidence(repository, { agentId, memoryI
       WHERE agent_id=? AND id=?`).run(new Date().toISOString(), agentId, proposal.id);
     undoPreferenceState(repository, proposal, memory, erasing);
   }
+  const observedMemoryIds = observationIds.map(id => repository.getStateEvidenceObservation(agentId, id)?.memory_id).filter(Boolean);
+  const targets = repository.getInferredPreferenceTargets({ agentId, memoryIds: [...memoryIds, ...observedMemoryIds] });
+  reconcileAffectedPreferencePromotions(repository, agentId, targets);
 }
 
 export function resolvePreferenceStateProposal(repository, { agentId, proposalId, action, resolvedBy = 'human', note = '' } = {}) {
@@ -842,3 +877,33 @@ export function resolvePreferenceStateProposal(repository, { agentId, proposalId
 }
 
 export const PREFERENCE_STATE_LEVELS = LEVELS;
+// Recover the recorded conclusion whose evidence still matches. Model
+// interpretation remains in the original analysis, separate from startup.
+export function recoverPreferenceStateProposal(repository, proposal) {
+  if (!proposal || proposal.review_state === 'dismissed' || proposal.representation_layer !== 'inferred') return null;
+  const { agent_id: agentId, id: proposalId } = proposal;
+  const valid = proposal.evidence.every(item => {
+    const detail = repository.getMemoryDetail(agentId, item.memoryId);
+    if (!detail || detail.memory.status !== 'active') return false;
+    try { return preferenceEvidenceSnapshot(detail, item) === item.evidenceSnapshotHash; }
+    catch (error) { if (error instanceof PreferenceStateValidationError) return false; throw error; }
+  }) && (proposal.metadata.observationHashes || []).every(({ id, hash }) => {
+    const item = repository.getStateEvidenceObservation(agentId, id);
+    return item?.lifecycle === 'current' && item.observation_hash === hash;
+  });
+  if (!valid) {
+    if (proposal.resultMemoryId) invalidatePreferenceStateEvidence(repository, { agentId, proposalIds: [proposalId] });
+    return null;
+  }
+  if (appliedPreferenceStateMemory(repository, proposal)?.status === 'active') return null;
+  const world = preferenceProposalWorld(repository, proposal);
+  if (proposal.metadata?.accumulatedPreference && currentEstablishedPreference(repository, {
+    ...world, agentId, subjectRole: proposal.subject_role, subjectKey: proposal.subject_key,
+    canonicalKey: proposal.canonical_key,
+  })) return null;
+  const current = repository.getCurrentCanonicalMemory({ ...world, agentId,
+    stateFamily: 'preference', subjectRole: proposal.subject_role, subjectKey: proposal.subject_key,
+    canonicalKey: proposal.canonical_key, representationLayer: 'inferred', stateScopeKey: proposal.state_scope_key });
+  if (current && current.id !== proposal.resultMemoryId && current.id !== proposal.previousMemoryId) return null;
+  return repository.transaction(() => applyPreferenceState(repository, proposal, { recompute: true }));
+}

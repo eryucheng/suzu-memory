@@ -156,8 +156,7 @@ function publicIngestionOutput(caseId) {
       })],
     },
     "shared-commitment-keeps-shared-owner": {
-      memories: [extractionCandidate({
-        kind: "commitment",
+      memories: [episodicEvent({
         title: "一起整理照片",
         content: "双方约定周日一起整理照片。",
         subjectRole: "shared",
@@ -515,6 +514,7 @@ test("long-term extraction executor uses the production schema contract", async 
   assert.match(request.modelInput, /〔1〕今天下雨。/u);
   const fields = request.modelSchema.properties.memories.items.properties;
   assert.equal(fields.evidence.type, 'array');
-  assert.deepEqual(fields.time.anyOf.map(branch => branch.type), ['string', 'null', 'object']);
+  assert.deepEqual(fields.time.anyOf.map(branch => branch.type), ['object', 'string', 'null', 'object']);
+  assert.deepEqual(fields.time.anyOf[0].properties.unit.enum, ['day', 'week', 'month', 'year']);
   assert.deepEqual(output, { memories: [] });
 });

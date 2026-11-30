@@ -20,6 +20,7 @@ export {
   assignMemoryRefs,
   buildLongTermExtractionInput,
   buildLongTermExtractionRequest,
+  decodeLongTermExtractionOutput,
   detectExtractionLanguage,
   normalizeExtractionLanguage,
   extractionContextLanguage,
@@ -34,9 +35,13 @@ export {
   buildArchivedUtteranceIdentity,
 } from "./utterance-evidence.mjs";
 
-export { buildExtractionParticipants, resolveExtractionParticipant, resolveExtractionSpeaker, resolveExtractionActor } from './participant-identity.mjs';
+export { collectExtractionActors, resolveExtractionParticipant, resolveExtractionSpeaker, resolveExtractionActor } from './participant-identity.mjs';
 
-export { LONG_TERM_EXTRACTION_REPAIR_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA, parseGeneratedExtractionRepair, parseExtractionRepairResultEnvelope } from './repair.mjs';
-export { collectCalendarEvidence } from './temporal-evidence.mjs';
+export { LONG_TERM_EXTRACTION_REPAIR_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA, decodeExtractionRepairOutput,
+  extractionRepairModelSchema, readExtractionRepairResponse,
+  parseGeneratedExtractionRepair, parseExtractionRepairResultEnvelope } from './repair.mjs';
 
 export { createExtractionEntityBinder } from './entity-bindings.mjs';
+
+export { createExtractionPersonModel, mapExtractionDraft } from './person-model.mjs';
+export { RELATIONSHIP_JUDGMENT_GUIDANCE } from './relationship-judgment.mjs';

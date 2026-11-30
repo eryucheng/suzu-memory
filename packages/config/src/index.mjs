@@ -6,9 +6,9 @@ import {
   createOpenAiCompatibleStructuredGenerator,
   DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
 } from "@suzu-memory/providers";
-import { WORLD_FRAMES, currentEventSourceExecution } from "@suzu-memory/core";
+import { MODEL_TOKEN_BUDGETS, WORLD_FRAMES, currentEventSourceExecution } from "@suzu-memory/core";
 import { createMemoryService } from "@suzu-memory/service";
-import { DEFAULT_LENGTH_ARCHIVE_POLICY } from "@suzu-memory/ingestion";
+import { archiveChunkPolicyDefaults } from "@suzu-memory/ingestion";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -70,16 +70,11 @@ function normalizeProvider(value, kind) {
   }
   const model = clean(input.model);
   if (!model) throw new Error(`providers.${kind}.model is required.`);
-  const structuredOutputMode = clean(input.structuredOutputMode || "json-object").toLowerCase();
-  if (!["json-object", "strict-tool"].includes(structuredOutputMode)) {
-    throw new Error(`providers.${kind}.structuredOutputMode is not supported: ${structuredOutputMode}.`);
-  }
   return Object.freeze({
     type,
     name: clean(input.name) || "OpenAI Compatible",
     baseUrl: httpUrl(input.baseUrl, `providers.${kind}.baseUrl`),
     endpoint: clean(input.endpoint),
-    structuredOutputMode,
     model,
     apiKey: clean(input.apiKey),
     apiKeyEnv: clean(input.apiKeyEnv),
@@ -139,8 +134,15 @@ export function normalizeMemoryConfig(value, {
   const interventionProvider = Object.hasOwn(providers, "intervention")
     ? normalizeProvider(providers.intervention, "intervention")
     : generationProvider;
+  const maximumBatchCharacters = finiteInteger(ingestion.maximumBatchCharacters, undefined,
+    1_000, 10_000_000, 'defaults.ingestion.maximumBatchCharacters');
+  const maximumBatchTokens = finiteInteger(ingestion.maximumBatchTokens,
+    maximumBatchCharacters === undefined ? MODEL_TOKEN_BUDGETS.archive.coreTokens : undefined,
+    1, 10_000_000, 'defaults.ingestion.maximumBatchTokens');
+  const maximumRequestTokens = finiteInteger(ingestion.maximumRequestTokens, undefined,
+    1, 10_000_000, 'defaults.ingestion.maximumRequestTokens');
   const normalizedIngestion = Object.freeze({
-    ...Object.fromEntries(Object.entries(DEFAULT_LENGTH_ARCHIVE_POLICY).map(([key, fallback]) => [
+    ...Object.fromEntries(Object.entries(archiveChunkPolicyDefaults(ingestion)).map(([key, fallback]) => [
       key, finiteInteger(ingestion[key], fallback, 1, 10_000_000, `defaults.ingestion.${key}`),
     ])),
     maximumEventCharacters: finiteInteger(
@@ -150,13 +152,9 @@ export function normalizeMemoryConfig(value, {
       1_000_000,
       "defaults.ingestion.maximumEventCharacters",
     ),
-    maximumBatchCharacters: finiteInteger(
-      ingestion.maximumBatchCharacters,
-      48_000,
-      1_000,
-      10_000_000,
-      "defaults.ingestion.maximumBatchCharacters",
-    ),
+    ...(maximumBatchCharacters === undefined ? {} : { maximumBatchCharacters }),
+    ...(maximumBatchTokens === undefined ? {} : { maximumBatchTokens }),
+    ...(maximumRequestTokens === undefined ? {} : { maximumRequestTokens }),
     leaseSeconds: finiteInteger(
       ingestion.leaseSeconds,
       1800,
@@ -196,7 +194,7 @@ export function normalizeMemoryConfig(value, {
       apiKeyEnv: clean(server.apiKeyEnv) || "SUZU_MEMORY_API_KEY",
       maxBodyBytes: finiteInteger(
         server.maxBodyBytes,
-        defaultServerBodyBytes(normalizedIngestion.maximumBatchCharacters),
+        defaultServerBodyBytes(normalizedIngestion.maximumBatchCharacters ?? normalizedIngestion.maximumEventCharacters),
         MINIMUM_SERVER_BODY_BYTES,
         MAXIMUM_SERVER_BODY_BYTES,
         "server.maxBodyBytes",
@@ -275,10 +273,11 @@ export function createProvidersFromMemoryConfig(config, {
     });
   const generator = generationConfig ? async request => resolveGenerator()(request) : null;
   if (generator) {
-    generator.supportsCombinedStateAnalysis = true;
     generator.supportsCombinedConsolidation = true;
     generator.supportsPlannedOrganization = true;
     generator.measureRequest = request => resolveGenerator().measureRequest(request);
+    generator.measureInputTokens = (request, count, options) => resolveGenerator().measureInputTokens(request, count, options);
+    generator.outputTokenLimit = generationConfig.maxOutputTokens ?? DEFAULT_GENERATION_MAX_OUTPUT_TOKENS;
   }
   let resolvedInterventionGenerator = null;
   const interventionGenerator = interventionConfig === generationConfig

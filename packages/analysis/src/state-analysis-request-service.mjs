@@ -1,762 +1,427 @@
-import { assertEventSourceExecutionCurrent, materializePreferenceEvidenceMemory, PreferenceStateValidationError } from '@suzu-memory/core';
+import { isDeepStrictEqual } from 'node:util';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { assertEventSourceExecutionCurrent, executionEventSourceView, appliedReportedStateMemory, dateKeyInTimeZone, eventGoalEvidenceIsCurrent, isStateAnalysisTargetComplete, ROOT_STATE_SCOPE_KEY,
+  materializeStateEvidenceMemory, memoryWorldScope, memoryWorldsCompatible,
+  PreferenceStateValidationError } from '@suzu-memory/core';
+import { resolveExtractedCandidateIdentity, fallbackStateAnalysisToProvisionalReview } from '@suzu-memory/extraction';
+import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
+import { STATE_FAMILY_POLICY, stateJudgmentLayer } from './state-family-policy.mjs';
+import { buildPreferenceEvidenceSnapshot, currentPreferenceBehavior, preferenceObservationProof } from './preference-snapshot.mjs';
+import { analysisSourceMaterial } from './source-material.mjs';
+import { isStateAnalysisBudgetError } from './request-budget.mjs';
+import { prepareStateMemoryCandidates, bindStateJudgmentTarget, stateCandidateView, readStateComparison } from './state-memory-candidates.mjs';
+import { proposeReportedStateFromReview } from './reported-state-persistence.mjs';
 import { withStateAnalysisExecution, withStateAnalysisExecutions, isStateAnalysisExecutionObsolete } from './state-analysis-execution.mjs';
-import { createStateFirstStageBatch, selectStateFirstStageGroup } from './state-first-stage-batch.mjs';
-import {
-  buildPreferenceEvidenceSnapshot,
-} from "./preference-snapshot.mjs";
-import { isStateAnalysisTargetComplete } from "@suzu-memory/core";
-import { fallbackStateAnalysisToProvisionalReview, resolveExtractedCandidateIdentity } from "@suzu-memory/extraction";
-import {
-  evaluatePreferenceEvidenceSpecialists,
-} from "./preference-specialist-service.mjs";
-import {
-  PREFERENCE_SPECIALIST_ANALYZERS,
-} from "./preference-specialist-contracts.mjs";
-import {
-  mergePreferenceSpecialistEvidence,
-} from "./preference-specialist-merge.mjs";
-import {
-  reviewReportedPreferenceState,
-} from "./reported-preference-review.mjs";
-import {
-  proposeReportedStateFromReview,
-} from "./reported-state-persistence.mjs";
-import { evaluateGoalEvidence } from "./goal-service.mjs";
-import { GOAL_ANALYZERS } from "./goal-contracts.mjs";
-import { reviewReportedGoalState } from "./reported-goal-review.mjs";
-import { evaluateValueEvidence } from "./value-service.mjs";
-import { VALUE_ANALYZERS } from "./value-contracts.mjs";
-import { reviewReportedValueState } from "./reported-value-review.mjs";
-import { evaluateCapabilityEvidence } from "./capability-service.mjs";
-import { CAPABILITY_ANALYZERS } from "./capability-contracts.mjs";
-import { reviewReportedCapabilityState } from "./reported-capability-review.mjs";
-import { evaluateSelfConceptEvidence } from "./self-concept-service.mjs";
-import { SELF_CONCEPT_ANALYZERS } from "./self-concept-contracts.mjs";
-import { reviewReportedSelfConceptState } from "./reported-self-concept-review.mjs";
-import { evaluateBehaviorStateEvidence } from "./behavior-state-service.mjs";
-import { BEHAVIOR_STATE_ANALYZERS } from "./behavior-state-contracts.mjs";
-import { reviewReportedConditionState } from "./reported-condition-review.mjs";
-import { reviewReportedHabitState } from "./reported-habit-review.mjs";
-import { reviewReportedDispositionState } from "./reported-disposition-review.mjs";
-import { evaluateIdentityEvidence } from "./identity-service.mjs";
-import { IDENTITY_ANALYZERS } from "./identity-contracts.mjs";
-import { reviewReportedIdentityState } from "./reported-identity-review.mjs";
-import { evaluateBeliefEvidence } from "./belief-service.mjs";
-import { BELIEF_ANALYZERS } from "./belief-contracts.mjs";
-import { reviewReportedBeliefState } from "./reported-belief-review.mjs";
-import { evaluateRelationshipEvidence } from "./relationship-service.mjs";
-import { RELATIONSHIP_ANALYZERS } from "./relationship-contracts.mjs";
-import { queueCounterpartRelationshipRequests } from "./relationship-requests.mjs";
-import { reviewReportedRelationshipState } from "./reported-relationship-review.mjs";
-import { evaluateAffectiveAssociationEvidence } from "./affective-association-service.mjs";
-import { AFFECTIVE_ASSOCIATION_ANALYZERS } from "./affective-association-contracts.mjs";
-import { reviewReportedAffectiveAssociationState } from "./reported-affective-association-review.mjs";
-import { createRelatedAnalyzerBatch } from "./related-analyzer-batch.mjs";
-import { isStateAnalysisBudgetError } from "./request-budget.mjs";
-import { accumulateInferredPreference, DEFAULT_PREFERENCE_FORMATION_POLICY } from "./inferred-preference.mjs";
-import { prepareStateMemoryCandidates } from './state-memory-candidates.mjs';
+import { buildStateJudgmentBatch, createStateJudgmentBatch } from './state-judgment-batch.mjs';
+import { applyPreferenceJudgment, bindStateJudgment, formReportedState, resolveStateJudgmentMatch } from './state-judgment-engine.mjs';
+import { recordStateJudgment, previousIdentityValues, STATE_JUDGMENT_VERSION, stateJudgmentHash } from './state-judgment-storage.mjs';
+import { queueCounterpartRelationshipRequests } from './relationship-requests.mjs';
+import { prepareExtractedRelationship } from './extracted-relationship-judgment.mjs';
 
-export const STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION = "state-analysis-request-v9";
-export const REPORTED_PREFERENCE_REVIEW_VERSION = "reported-preference-review-v2";
-export const REPORTED_STATE_REQUEST_REVIEW_VERSIONS = Object.freeze({
-  preference: REPORTED_PREFERENCE_REVIEW_VERSION,
-  goal: "reported-goal-review-v1",
-  value: "reported-value-review-v1",
-  capability: "reported-capability-review-v1",
-  self_concept: "reported-self-concept-review-v1",
-  condition: "reported-condition-review-v1",
-  habit: "reported-habit-review-v1",
-  disposition: "reported-disposition-review-v1",
-  identity: "reported-identity-review-v2",
-  belief: "reported-belief-review-v1",
-  relationship: "reported-relationship-review-v2",
-  affective_association: "reported-affective-association-review-v2",
-});
+export const STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION = 'state-analysis-request-v10';
+export const DEFAULT_MAXIMUM_STATE_REQUESTS = 500;
+export const REPORTED_PREFERENCE_REVIEW_VERSION = STATE_JUDGMENT_VERSION;
+export const REPORTED_STATE_REQUEST_REVIEW_VERSIONS = Object.freeze(Object.fromEntries(
+  Object.keys(STATE_FAMILY_POLICY).map(family => [family, STATE_JUDGMENT_VERSION])));
 
-function clean(value) {
-  return String(value ?? "").trim();
-}
-
-function exactSet(values) {
-  return new Set((Array.isArray(values) ? values : []).map(clean).filter(Boolean));
-}
-
-function sameMembers(left, right) {
-  if (left.size !== right.size) return false;
-  return [...left].every((value) => right.has(value));
-}
+const clean = value => String(value ?? '').trim();
+const sameMembers = (left, right) => isDeepStrictEqual([...new Set(left)].sort(), [...new Set(right)].sort());
 
 function supportedRequest(request) {
-  if (Boolean(REPORTED_STATE_REQUEST_REVIEW_VERSIONS[request?.state_family]) && request.representation_layer === "inferred"
-    && ["observed", "inferred"].includes(request.evidence_mode)) {
-    return isStateAnalysisTargetComplete(request.state_family, request.targetSpec);
-  }
-  return Boolean(REPORTED_STATE_REQUEST_REVIEW_VERSIONS[request?.state_family])
-    && request?.representation_layer === "reported"
-    && request.evidence_mode === "explicit"
-    && isStateAnalysisTargetComplete(request.state_family, request.targetSpec);
+  if (!STATE_FAMILY_POLICY[request.state_family] || !isStateAnalysisTargetComplete(request.state_family, request.targetSpec)) return false;
+  if (request.representation_layer === 'reported') return request.evidence_mode === 'explicit';
+  return request.representation_layer === 'inferred' && ['observed', 'inferred'].includes(request.evidence_mode);
 }
 
-function requestAnalyzers(definitions, generator, request, onBudgetExceeded, stateContext, analysisExecution, firstStageBatch) {
-  return createRelatedAnalyzerBatch({
-    definitions,
-    generator,
-    onBudgetExceeded,
-    stateContext,
-    analysisExecution,
-    firstStageBatch,
-    onGenerationError: error => { if (error?.code === 'MAX_TOKENS') onBudgetExceeded(error); },
-    request: {
-      id: request.id,
-      stateFamily: request.state_family,
-      processorVersion: STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION,
-      attempt: Number(request.metadata?.attemptCount || 0) + 1,
-    },
-  });
-}
-
-function commonEvaluationInput(request, repository, usageLedgerPath, snapshotOptions) {
-  return {
-    repository,
-    agentId: request.agent_id,
-    subjectRole: request.subject_role,
-    subjectKey: request.subject_key,
-    canonicalKey: request.canonical_key,
-    memoryIds: request.memoryIds,
-    usageLedgerPath,
-    snapshotOptions,
-  };
-}
-
-function subjectLabel(request) {
-  return clean(request.metadata?.subjectName) || request.subject_key;
-}
-
-function evaluationObservationIds(evaluation, stateFamily) {
-  const observations = Array.isArray(evaluation?.observations)
-    ? evaluation.observations
-    : evaluation?.observations?.[stateFamily] || [];
-  return observations.map((observation) => clean(observation?.id)).filter(Boolean);
-}
-
-const SIMPLE_REPORTED_REQUEST_ADAPTERS = {
-  goal: Object.freeze({
-    definitions: GOAL_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateGoalEvidence({
-      ...common,
-      goalLabel: request.target_label,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedGoalState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      goalLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-  value: Object.freeze({
-    definitions: VALUE_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateValueEvidence({
-      ...common,
-      valueLabel: request.target_label,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedValueState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      valueLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-  capability: Object.freeze({
-    definitions: CAPABILITY_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateCapabilityEvidence({
-      ...common,
-      capabilityLabel: request.target_label,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedCapabilityState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      capabilityLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-  self_concept: Object.freeze({
-    definitions: SELF_CONCEPT_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateSelfConceptEvidence({
-      ...common,
-      selfConceptLabel: request.target_label,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedSelfConceptState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      selfConceptLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-  condition: null,
-  habit: null,
-  disposition: null,
-  identity: Object.freeze({
-    definitions: IDENTITY_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateIdentityEvidence({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      identityField: request.targetSpec.identityField,
-      identityLabel: request.target_label,
-      fieldCardinality: request.targetSpec.fieldCardinality,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedIdentityState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      identityLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-  belief: Object.freeze({
-    definitions: BELIEF_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateBeliefEvidence({
-      ...common,
-      topicLabel: request.target_label,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedBeliefState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      topicLabel: request.target_label,
-      objectRole: request.targetSpec.objectRole,
-      objectKey: request.targetSpec.objectKey,
-      objectLabel: request.targetSpec.objectLabel,
-      snapshotOptions,
-    }),
-  }),
-  relationship: Object.freeze({
-    definitions: RELATIONSHIP_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateRelationshipEvidence({
-      ...common,
-      counterpartRole: request.targetSpec.counterpartRole,
-      counterpartKey: request.targetSpec.counterpartKey,
-      counterpartLabel: request.targetSpec.counterpartLabel,
-      relationshipLabel: request.target_label,
-      relationshipDimension: request.targetSpec.relationshipDimension,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedRelationshipState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      counterpartRole: request.targetSpec.counterpartRole,
-      counterpartKey: request.targetSpec.counterpartKey,
-      counterpartLabel: request.targetSpec.counterpartLabel,
-      relationshipLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-  affective_association: Object.freeze({
-    definitions: AFFECTIVE_ASSOCIATION_ANALYZERS,
-    evaluate: (common, analyzers, request) => evaluateAffectiveAssociationEvidence({
-      ...common,
-      triggerRole: request.targetSpec.triggerRole,
-      triggerKey: request.targetSpec.triggerKey,
-      triggerLabel: request.targetSpec.triggerLabel,
-      associationLabel: request.target_label,
-      currentRepresentationLayer: request.representation_layer,
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => reviewReportedAffectiveAssociationState({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      associationLabel: request.target_label,
-      snapshotOptions,
-    }),
-  }),
-};
-
-for (const [stateFamily, review] of [
-  ["condition", reviewReportedConditionState],
-  ["habit", reviewReportedHabitState],
-  ["disposition", reviewReportedDispositionState],
-]) {
-  SIMPLE_REPORTED_REQUEST_ADAPTERS[stateFamily] = Object.freeze({
-    definitions: { [stateFamily]: BEHAVIOR_STATE_ANALYZERS[stateFamily] },
-    evaluate: (common, analyzers, request) => evaluateBehaviorStateEvidence({
-      repository: common.repository,
-      agentId: common.agentId,
-      subjectRole: common.subjectRole,
-      subjectKey: common.subjectKey,
-      memoryIds: common.memoryIds,
-      usageLedgerPath: common.usageLedgerPath,
-      snapshotOptions: common.snapshotOptions,
-      targets: {
-        [stateFamily]: {
-          canonicalKey: request.canonical_key,
-          conceptLabel: request.target_label,
-          currentRepresentationLayer: request.representation_layer,
-        },
-      },
-      analyzers,
-    }),
-    review: (common, request, snapshotOptions) => review({
-      ...common,
-      subjectLabel: subjectLabel(request),
-      [`${stateFamily}Label`]: request.target_label,
-      snapshotOptions,
-    }),
-  });
-}
-Object.freeze(SIMPLE_REPORTED_REQUEST_ADAPTERS);
-
-function requestSnapshotOptions(request, snapshotOptions) {
-  return {
-    ...snapshotOptions,
-    allowUtteranceEvidence: true,
-    allowedSourceIds: request.sourceIds,
-    analysisRequestId: request.id,
-  };
+function embedsComparisonDraft(request) {
+  // First-pass observations can compare locally while their attribution is unresolved.
+  return !request.metadata.relationshipJudgment
+    && (request.state_family === 'preference' || request.representation_layer === 'reported');
 }
 
 function validatePreflight(repository, request, snapshot) {
-  const visibleMemoryIds = exactSet(snapshot.memories.map((memory) => memory.id));
-  const visibleSourceIds = exactSet(snapshot.sourceRecords.map((source) => source.id));
-  if (!sameMembers(visibleMemoryIds, exactSet(request.memoryIds))) {
-    return "request-memory-became-ineligible";
-  }
-  if (!sameMembers(visibleSourceIds, exactSet(request.sourceIds))) {
-    return "request-source-boundary-mismatch";
-  }
-  if (snapshot.memories.some(memory => (
-    memory.kind === "utterance"
-    && !((memory.storedSubjectRole ?? memory.subjectRole) === request.subject_role
-      && (memory.storedSubjectKey ?? memory.subjectKey) === request.subject_key)
-    && !memory.actorRoles.some(role => ["subject", "speaker", "participant"].includes(role.role)
-      && role.actorRole === request.subject_role && role.actorKey === request.subject_key)
-  ))) {
-    // The request must still point at the captured extraction identity.
-    const decision = repository.getIngestionDecisionByBatchCandidate(request.agent_id, request.batch_id, request.candidate_index);
-    const candidate = decision?.candidate;
+  if (!sameMembers(snapshot.memories.map(item => item.id), request.memoryIds)) return 'request-memory-became-ineligible';
+  if (!sameMembers(snapshot.sourceRecords.map(item => item.id), request.sourceIds)) return 'request-source-boundary-mismatch';
+  if (snapshot.memories.some(memory => memory.kind === 'utterance'
+    && !(memory.storedSubjectRole === request.subject_role && memory.storedSubjectKey === request.subject_key)
+    && !memory.actorRoles.some(role => ['subject', 'speaker', 'participant'].includes(role.role)
+      && role.actorRole === request.subject_role && role.actorKey === request.subject_key))) {
+    if (request.metadata.stateJudgmentRecovery) {
+      const current = repository.listStateEvidenceObservations(request.agent_id, { stateFamily:'preference',
+        subjectRole:request.subject_role,subjectKey:request.subject_key,canonicalKey:request.canonical_key,lifecycles:['current'],limit:1000 });
+      if (snapshot.memories.every(memory=>current.some(item=>item.memory_id===memory.id
+        && memory.sourceIds.every(id=>item.sourceIds.includes(id))))) return '';
+    }
+    const candidate = repository.getIngestionDecisionByBatchCandidate(request.agent_id, request.batch_id, request.candidate_index)?.candidate;
     if (!candidate) return 'request-subject-identity-mismatch';
     const identity = resolveExtractedCandidateIdentity(candidate, request.agent_id,
       candidate.metadata?.actorIdentity || request.metadata?.actorIdentity || {});
-    if (candidate.subjectRole !== request.subject_role || !identity.subjectKey || identity.subjectKey !== request.subject_key) {
-      return 'request-subject-identity-mismatch';
-    }
+    if (candidate.subjectRole !== request.subject_role || identity.subjectKey !== request.subject_key) return 'request-subject-identity-mismatch';
   }
-  return "";
+  return '';
 }
 
-function fallbackRequest(repository, request, reason, preferenceAccumulationErrorCode) {
-  const fallback = fallbackStateAnalysisToProvisionalReview({
-    repository,
-    request,
-    reason,
-    preferenceAccumulationErrorCode,
-  });
+function fallbackRequest(repository, request, reason, eventGoalStatus = 'failed') {
+  if (request.metadata?.eventGoalEvidence) {
+    const resolved = repository.resolveStateAnalysisRequest({ agentId: request.agent_id, requestId: request.id,
+      status: eventGoalStatus, errorMessage: reason });
+    return { status: 'completed-without-proposal', reason, request: resolved,
+      evaluation: null, merged: null, review: null, proposal: null };
+  }
+  const fallback = fallbackStateAnalysisToProvisionalReview({ repository, request, reason });
   return {
-    status: fallback.provisional ? "provisional-review" : "completed-without-proposal",
+    status: fallback.provisional ? 'provisional-review' : 'completed-without-proposal',
     reason: fallback.provisional ? reason : fallback.request.error_message,
-    request: fallback.request,
-    evaluation: null,
-    merged: null,
-    review: null,
-    proposal: null,
-    provisional: fallback.provisional,
-    ingestionDecision: fallback.decision,
+    request: fallback.request, evaluation: null, merged: null, review: null, proposal: null,
+    provisional: fallback.provisional, ingestionDecision: fallback.decision,
   };
 }
 
-function retryOrFallbackRequest(repository, request, reason, details = {}) {
+function retryOrFallbackRequest(repository, request, error) {
+  const reason = clean(error.message) || 'state-judgment-failed';
+  if (isStateAnalysisBudgetError(error)) return fallbackRequest(repository, request, reason);
   const recorded = repository.recordStateAnalysisRequestFailure({
-    agentId: request.agent_id,
-    requestId: request.id,
-    errorMessage: reason,
-    errorDetails: details,
-    maxAttempts: details.errorCode === 'MAX_TOKENS' ? 1 : 3,
+    agentId: request.agent_id, requestId: request.id, errorMessage: reason,
+    errorDetails: { stage: 'state-judgment', stateFamily: request.state_family, errorCode: error.code || '',
+      providerDiagnostics: error.diagnostics || error.metadata?.providerDiagnostics || {} },
+    maxAttempts: error.code === 'MAX_TOKENS' ? 1 : 3,
   });
-  if (!recorded.exhausted) {
-    return {
-      status: "retry-pending",
-      reason,
-      request: recorded.request,
-      evaluation: null,
-      merged: null,
-      review: null,
-      proposal: null,
-      attemptCount: recorded.attemptCount,
-      maxAttempts: recorded.maxAttempts,
-      failure: recorded.failure,
-    };
-  }
-  const fallback = fallbackRequest(repository, recorded.request, reason);
-  return {
-    ...fallback,
-    attemptCount: recorded.attemptCount,
-    maxAttempts: recorded.maxAttempts,
-    failure: recorded.failure,
-  };
+  const attempts = { attemptCount: recorded.attemptCount, maxAttempts: recorded.maxAttempts, failure: recorded.failure };
+  if (recorded.exhausted) return { ...fallbackRequest(repository, recorded.request, reason), ...attempts };
+  return { status: 'retry-pending', reason, request: recorded.request, proposal: null, ...attempts };
 }
 
-async function processStateAnalysisRequestInternal({
-  repository,
-  embeddingProvider,
-  agentId,
-  requestId,
-  generator,
-  usageLedgerPath = "",
-  snapshotOptions = {},
-  reviewVersion = "",
-  preferencePolicy = DEFAULT_PREFERENCE_FORMATION_POLICY,
-  analysisExecution,
-  firstStageBatch,
-} = {}) {
-  if (!repository) throw new Error("State analysis request processing requires a repository.");
-  const normalizedAgentId = clean(agentId);
-  const normalizedRequestId = clean(requestId);
-  if (!normalizedAgentId || !normalizedRequestId) {
-    throw new Error("State analysis request processing requires agentId and requestId.");
-  }
-  const request = repository.getStateAnalysisRequest(normalizedAgentId, normalizedRequestId);
-  if (!request) throw new Error("State analysis request was not found.");
-  if (request.status !== "pending") {
-    return {
-      status: "already-resolved",
-      reason: request.status,
-      request,
-      evaluation: null,
-      merged: null,
-      review: null,
-      proposal: null,
-    };
-  }
-  if (!supportedRequest(request)) {
-    return {
-      status: "unsupported",
-      reason: `${request.state_family}:${request.representation_layer}`,
-      request,
-      evaluation: null,
-      merged: null,
-      review: null,
-      proposal: null,
-    };
-  }
-  if (typeof generator !== "function") {
-    throw new Error("State analysis request processing requires a generator.");
-  }
-  if (request.subject_role === "shared") {
-    return fallbackRequest(repository, request, "reported-state-family-requires-individual-subject");
-  }
-
-  const boundedSnapshotOptions = requestSnapshotOptions(request, snapshotOptions);
-  const preflight = buildPreferenceEvidenceSnapshot({
-    repository,
-    agentId: normalizedAgentId,
-    subjectRole: request.subject_role,
-    subjectKey: request.subject_key,
-    canonicalKey: request.canonical_key,
-    memoryIds: request.memoryIds,
-    ...boundedSnapshotOptions,
+function evidenceSnapshot(repository, request, snapshotOptions, extra = {}) {
+  return buildPreferenceEvidenceSnapshot({
+    repository, agentId: request.agent_id, subjectRole: request.subject_role, subjectKey: request.subject_key,
+    canonicalKey: request.canonical_key, memoryIds: request.memoryIds, ...snapshotOptions,
+    allowUtteranceEvidence: true, allowedSourceIds: request.sourceIds, analysisRequestId: request.id, ...extra,
   });
-  const boundaryProblem = validatePreflight(repository, request, preflight);
-  if (boundaryProblem) return fallbackRequest(repository, request, boundaryProblem);
-  const evidenceOnly = request.representation_layer === "inferred" && request.state_family !== "preference";
-  const stateContext = evidenceOnly ? null
-    : await prepareStateMemoryCandidates({ repository, request, embeddingProvider, usageLedgerPath });
-  if (stateContext) boundedSnapshotOptions.prepareStateSnapshot = snapshot => stateContext.attach(snapshot);
-  analysisExecution?.track([
-    ...(preflight.memories || []).flatMap(memory => memory.episodeIds || []),
-    preflight.currentState?.id, preflight.relationshipComparison?.memoryId,
-    stateContext?.draft?.id, ...(stateContext?.candidates || []).map(memory => memory.id),
-  ]);
-  // An unresolved state binding requires a fresh identity decision before replay.
-  boundedSnapshotOptions.reuseAnalysisRuns = Number(request.metadata?.attemptCount || 0) > 0
-    && (!stateContext || stateContext.resolved);
+}
 
-  let evaluation;
-  let merged;
-  let review;
-  let inferredPreference = null;
-  let budgetError = null;
-  const onBudgetExceeded = error => { budgetError = error; };
-  if (request.state_family === "preference") {
-    const analyzers = requestAnalyzers(PREFERENCE_SPECIALIST_ANALYZERS, generator, request, onBudgetExceeded, stateContext, analysisExecution, firstStageBatch);
-    evaluation = await evaluatePreferenceEvidenceSpecialists({
-      repository,
-      agentId: normalizedAgentId,
-      subjectRole: request.subject_role,
-      subjectKey: request.subject_key,
-      canonicalKey: request.canonical_key,
-      objectLabel: request.target_label,
-      memoryIds: request.memoryIds,
-      analyzers,
-      usageLedgerPath,
-      snapshotOptions: boundedSnapshotOptions,
-    });
-    analysisExecution?.finishAnalysis();
-    if (stateContext?.ambiguous && evaluation.status !== 'incomplete') {
-      return { ...fallbackRequest(repository, request, 'state-identity-needs-human-resolution'), evaluation };
+function appendPreferenceHistory(repository, request, snapshot, context) {
+  const keys = [...new Set(context.candidates.map(item => item.anchor.canonicalKey).filter(Boolean))];
+  if (!keys.length) return;
+  const seen = new Set(request.memoryIds);
+  const comparisonMemories = [];
+  const sources = new Map(snapshot.sourceRecords.map(row => [row.id, row]));
+  const sourceView = executionEventSourceView(repository, request.agent_id);
+  for (const canonicalKey of keys) {
+    const observations = repository.listStateEvidenceObservations(request.agent_id, { stateFamily: 'preference', canonicalKey,
+      subjectRole: request.subject_role, subjectKey: request.subject_key, world: snapshot.world,
+      qualifications: ['qualified'], limit: 1000 })
+      .filter(item => !seen.has(item.memory_id) && currentPreferenceBehavior(repository, item, sourceView));
+    const support = observations.filter(item => item.effective_direction === 'support').map(item => ({ item,
+      ...preferenceObservationProof(repository, item, sourceView), day: dateKeyInTimeZone(item.observed_at, repository.timeZone) }));
+    const contexts = new Set(), days = new Set(), sent = new Set();
+    const comparison = [];
+    // Preserve the strongest available proof for the existing thresholds
+    // within three supporting memories and one piece of counterevidence.
+    while (comparison.length < 3) {
+      const remaining = support.filter(row => !sent.has(row.item.memory_id));
+      const newContext = row => contexts.size < 2 && row.contextId && !contexts.has(row.contextId);
+      const newDay = row => days.size < 2 && row.day && !days.has(row.day);
+      const next = (!comparison.length && remaining.find(row => row.signal === 'active_choice'))
+        || remaining.find(row => newContext(row) && newDay(row)) || remaining.find(newContext) || remaining.find(newDay) || remaining[0];
+      if (!next) break;
+      sent.add(next.item.memory_id);
+      if (next.contextId) contexts.add(next.contextId);
+      if (next.day) days.add(next.day);
+      comparison.push(next.item);
     }
-    if (evaluation.status !== "incomplete") {
-      merged = repository.transaction(() => {
-        const result = mergePreferenceSpecialistEvidence(repository, {
-          evaluation, analysisRequest: request, policy: preferencePolicy,
-        });
-        for (const observation of result.observations) materializePreferenceEvidenceMemory(repository, observation);
-        return result;
-      });
-      inferredPreference = accumulateInferredPreference({ repository, request, policy: preferencePolicy });
-      if (request.representation_layer === "inferred") {
-        if (inferredPreference.status === "review-required") {
-          return { ...fallbackRequest(repository, request, inferredPreference.reason, inferredPreference.failure?.code),
-            evaluation, merged, inferredPreference };
-        }
-        const resolved = repository.resolveStateAnalysisRequest({ agentId: normalizedAgentId, requestId: request.id,
-          status: "completed", analysisBatchId: evaluation.batchId,
-          metadata: { outcome: inferredPreference.status, preferenceProposalId: inferredPreference.proposal?.id || "" } });
-        return { status: inferredPreference.status === "proposal-pending" ? "proposal-pending" : "completed-without-proposal",
-          request: resolved, evaluation, merged, inferredPreference, preferenceProposal: inferredPreference.proposal, proposal: null };
-      }
-      review = reviewReportedPreferenceState({
-        repository,
-        agentId: normalizedAgentId,
-        subjectRole: request.subject_role,
-        subjectKey: request.subject_key,
-        canonicalKey: request.canonical_key,
-        subjectLabel: subjectLabel(request),
-        objectLabel: request.target_label,
-        stateScopeKey: stateContext?.stateScopeKey,
-        preferenceSupport: stateContext?.preferenceSupport,
-        analysisRequestId: request.id,
-      });
+    const counter = observations.find(item => item.effective_direction === 'opposition');
+    if (counter) comparison.push(counter);
+    for (const item of comparison) {
+      if (seen.has(item.memory_id)) continue;
+      const requestId = item.payload.analysisRequest?.id;
+      const earlier = requestId && repository.getStateAnalysisRequest(request.agent_id, requestId);
+      if (!earlier || earlier.status !== 'completed') continue;
+      const material = evidenceSnapshot(repository, earlier, {}, { memoryIds: [item.memory_id], allowedSourceIds: item.sourceIds });
+      if (!material.memories.length) continue;
+      seen.add(item.memory_id);
+      comparisonMemories.push(...material.memories);
+      for (const source of material.sourceRecords) if (!sources.has(source.id)) sources.set(source.id, source);
     }
+  }
+  snapshot.comparisonMemories = comparisonMemories;
+  snapshot.sourceRecords = [...sources.values()];
+}
+
+async function prepareJob(options, request) {
+  const { repository, snapshotOptions, embeddingProvider, usageLedgerPath, analysisExecution, draftEmbeddingFailures, preparedComparisons } = options;
+  const snapshot = evidenceSnapshot(repository, request, snapshotOptions);
+  const problem = validatePreflight(repository, request, snapshot);
+  if (problem) return { problem };
+  snapshot.target = { ...snapshot.target, stateLabel: request.target_label,
+    subjectLabel: request.metadata?.subjectName || request.subject_key, ...request.targetSpec,
+    canonicalKey: request.metadata.originalCanonicalKey || request.canonical_key };
+  // Preserve the exact persisted target contract, including fixed identity and counterpart fields.
+  let context;
+  if (request.state_family === 'relationship' && request.metadata.relationshipJudgment) {
+    const draft = repository.materializeStateAnalysisMemory(request.agent_id, request.id);
+    if (draft) snapshot.world = memoryWorldScope(draft);
+    const { judgment, canonicalKey, candidates } = prepareExtractedRelationship(repository, request, snapshot);
+    return { request, repository, snapshot, context: { draft, candidates, defaultCanonicalKey: canonicalKey }, extractedJudgment: judgment };
+  }
+  const eventEvidence = request.metadata.eventGoalEvidence;
+  if (eventEvidence) {
+    if (!eventGoalEvidenceIsCurrent(repository, request.agent_id, eventEvidence)) return { problem: 'event-continuity-evidence-changed' };
+    const current = repository.getCurrentCanonicalMemory({ ...snapshot.world, agentId: request.agent_id,
+      subjectRole: request.subject_role, subjectKey: request.subject_key, canonicalKey: request.canonical_key,
+      representationLayer: 'reported', stateFamily: 'goal', includeDisputed: true });
+    if (!current || !memoryWorldsCompatible(snapshot.world, current, { allowRealSpaces: true })) {
+      return { problem: 'event-goal-no-longer-open' };
+    }
+    const goal = stateCandidateView(repository, current);
+    context = { candidates: [{ anchor: goal, current: goal, scopeKey: current.state_scope_key }] };
+  } else if (request.metadata.stateJudgmentRecovery) {
+    context = { candidates: [], draft: repository.materializeStateAnalysisMemory(request.agent_id,request.id) };
   } else {
-    const adapter = SIMPLE_REPORTED_REQUEST_ADAPTERS[request.state_family];
-    const common = commonEvaluationInput(
-      request,
-      repository,
-      usageLedgerPath,
-      boundedSnapshotOptions,
-    );
-    evaluation = await adapter.evaluate(
-      common,
-      requestAnalyzers(adapter.definitions, generator, request, onBudgetExceeded, stateContext, analysisExecution, firstStageBatch),
-      request,
-    );
-    analysisExecution?.finishAnalysis();
-    if (request.state_family === 'relationship' && request.representation_layer === "reported") {
-      evaluation.counterpartRequests = queueCounterpartRelationshipRequests(repository, request, evaluation);
-    }
-    if (stateContext?.ambiguous && evaluation.status !== 'incomplete') {
-      return { ...fallbackRequest(repository, request, 'state-identity-needs-human-resolution'), evaluation };
-    }
-    if (evaluation.status !== "incomplete") {
-      const observationIds = evaluationObservationIds(evaluation, request.state_family);
-      merged = {
-        observations: Array.isArray(evaluation.observations)
-          ? evaluation.observations
-          : evaluation.observations?.[request.state_family] || [],
-        previews: evaluation.actionPreviews || [],
-      };
-      review = request.representation_layer === "reported" && observationIds.length
-        ? adapter.review({
-          repository,
-          agentId: normalizedAgentId,
-          subjectRole: request.subject_role,
-          subjectKey: request.subject_key,
-          canonicalKey: request.canonical_key,
-        }, request, {
-          ...snapshotOptions,
-          analysisRequestId: request.id,
-          analysisRequestObservationIds: observationIds,
-        })
-        : {
-          status: "skipped",
-          reason: "no-state-evidence-observations",
-          representationLayer: "reported",
-          automaticStateWriteAllowed: false,
-        };
-    }
+    if (draftEmbeddingFailures?.has(request.id)) throw draftEmbeddingFailures.get(request.id);
+    const comparison = preparedComparisons?.get(request.id);
+    preparedComparisons?.delete(request.id);
+    context = await prepareStateMemoryCandidates({ repository, request, comparison,
+      embeddingProvider: embedsComparisonDraft(request) ? embeddingProvider : null, usageLedgerPath }) || { candidates: [] };
   }
-  if (evaluation.status === "incomplete") {
-    if (budgetError?.code === 'MAX_TOKENS') return { ...retryOrFallbackRequest(repository, request, budgetError.message, {
-      stage: 'specialist-analysis', stateFamily: request.state_family, errorCode: budgetError.code,
-      failedRoles: evaluation.failedRoles || [], analysisBatchId: clean(evaluation.batchId),
-      providerDiagnostics: budgetError.diagnostics || {},
-    }), evaluation };
-    if (budgetError) return { ...fallbackRequest(repository, request, budgetError.message), evaluation };
-    const retry = retryOrFallbackRequest(repository, request, evaluation.reason, {
-      stage: "specialist-analysis",
-      stateFamily: request.state_family,
-      failedRoles: Array.isArray(evaluation.failedRoles) ? evaluation.failedRoles : [],
-      analysisBatchId: clean(evaluation.batchId),
-    });
-    return { ...retry, evaluation };
+  if (context.draft) snapshot.world = memoryWorldScope(context.draft);
+  else if (request.metadata.stateJudgmentRecovery?.world) snapshot.world = request.metadata.stateJudgmentRecovery.world;
+  if (request.state_family === 'preference') {
+    appendPreferenceHistory(repository, request, snapshot, context);
   }
+  const candidates = context.candidates.flatMap(item => [item.anchor, ...(item.current ? [item.current] : [])]);
+  const comparisonMemories = snapshot.comparisonMemories || [];
+  analysisExecution.track([
+    eventEvidence?.targetMemoryId,
+    ...snapshot.memories.flatMap(item => item.episodeIds || []),
+    ...(context.draft ? [context.draft.id] : []), ...candidates.map(item => item.id), ...comparisonMemories.map(item => item.id),
+  ]);
+  const material = analysisSourceMaterial({ ...snapshot, stateCandidates: [...candidates, ...comparisonMemories],
+    semanticMemory: context.draft });
+  const job = { repository, request, snapshot, context, material, execution: analysisExecution };
+  const single = buildStateJudgmentBatch([job]).request;
+  const checkpoint = analysisExecution.firstStage(single, snapshot);
+  return { ...job, checkpoint, inputHash: stateJudgmentHash([single.input, single.schema, single.systemPrompt, material, request.input_hash]) };
+}
 
-  if (evidenceOnly) {
-    const observations = merged?.observations || [];
-    // Use the existing provisional evidence owner so the result is immediately
-    // retrievable and reviewable, without fabricating a reported state.
-    const result = fallbackRequest(repository, request, request.evidence_mode === "observed"
-      ? "observed-state-evidence-awaits-formation" : "inferred-state-evidence-awaits-formation");
-    if (result.provisional) repository.updateMemoryMetadata({ agentId: normalizedAgentId, memoryId: result.provisional.id,
-      metadata: { ...result.provisional.metadata, evidenceAnalysis: {
-        stateFamily: request.state_family, observationIds: observations.map(item => item.id),
-        qualified: observations.filter(item => item.qualification === "qualified").length,
-        stateFormation: "not-established",
-      } }, reason: "Retain analyzed evidence without asserting a reported or established state." });
-    return { ...result, evaluation, merged, review: null, proposal: null };
-  }
-
-  const resolvedReviewVersion = clean(reviewVersion)
-    || REPORTED_STATE_REQUEST_REVIEW_VERSIONS[request.state_family];
-  if (review.reason === 'reported-preference-evidence-withdrawn') {
-    const resolved = repository.resolveStateAnalysisRequest({ agentId: normalizedAgentId, requestId: request.id,
-      status: 'completed', analysisBatchId: evaluation.batchId,
-      metadata: { outcome: 'no-proposal', reviewStatus: review.status, reviewReason: review.reason } });
-    return { status: 'completed-without-proposal', reason: review.reason, request: resolved, evaluation, merged, review };
-  }
-  if (review.status !== "ready") {
-    if (request.state_family === "preference" && inferredPreference
-      && inferredPreference.status !== "review-required"
-      && merged.observations.some(item => item.scope?.currentRepresentationLayer === "inferred")
-      && !merged.observations.some(item => item.signal.startsWith("explicit_"))) {
-      const resolved = repository.resolveStateAnalysisRequest({ agentId: normalizedAgentId, requestId: request.id,
-        status: "completed", analysisBatchId: evaluation.batchId,
-        metadata: { outcome: inferredPreference.status, preferenceProposalId: inferredPreference.proposal?.id || "" } });
-      return { status: inferredPreference.status === "proposal-pending" ? "proposal-pending" : "completed-without-proposal",
-        request: resolved, evaluation, merged, review, inferredPreference, preferenceProposal: inferredPreference.proposal, proposal: null };
+async function prepareDraftEmbeddings(options, requests, assertLeaseAndEvidence) {
+  const { repository, agentId, embeddingProvider, usageLedgerPath, snapshotOptions } = options;
+  if (typeof embeddingProvider !== 'function') return;
+  const drafts = new Map();
+  const owners = new Map();
+  const preparedComparisons = new Map();
+  const draftEmbeddingFailures = new Map();
+  for (const request of requests) {
+    if (!supportedRequest(request) || request.subject_role === 'shared' || request.metadata.stateJudgmentRecovery
+      || request.metadata.eventGoalEvidence || !embedsComparisonDraft(request)) continue;
+    try {
+      assertLeaseAndEvidence(request);
+      if (validatePreflight(repository, request, evidenceSnapshot(repository, request, snapshotOptions))) continue;
+      const draft = repository.materializeStateAnalysisMemory(agentId, request.id);
+      if (draft) drafts.set(request, draft);
+    } catch (error) {
+      assertEventSourceExecutionCurrent();
+      draftEmbeddingFailures.set(request.id, error);
     }
-    const fallback = fallbackRequest(repository, request, clean(review.reason) || "state-analysis-review-rejected");
-    return { ...fallback, evaluation, merged, review };
   }
-  // The stored narrative must not depend on whether vector matching was enabled.
-  const semanticMemory = stateContext?.draft
-    || repository.materializeStateAnalysisMemory(normalizedAgentId, request.id);
+  const version = repository.database.prepare('PRAGMA data_version');
+  const { data_version: before } = version.get();
+  for (const [request, draft] of drafts) {
+    try {
+      const comparison = readStateComparison(repository, request, draft, embeddingProvider);
+      preparedComparisons.set(request.id, comparison);
+      if (comparison.hasVectors && !comparison.draftVector) owners.set(draft.id, request);
+    } catch (error) {
+      assertEventSourceExecutionCurrent();
+      draftEmbeddingFailures.set(request.id, error);
+    }
+  }
+  if (owners.size) {
+    try {
+      const report = await syncMemoryEmbeddings({ repository, agentId, embeddingProvider, batchSize: 10,
+        ledgerPath: usageLedgerPath, memoryIds: [...owners.keys()],
+        assertMemoryCurrent: id => assertLeaseAndEvidence(owners.get(id)),
+      });
+      for (const failure of report.failures) for (const id of failure.memoryIds) {
+        draftEmbeddingFailures.set(owners.get(id).id, Object.assign(new Error(failure.error), { code: failure.errorCode }));
+      }
+    } catch (error) {
+      assertEventSourceExecutionCurrent();
+      for (const request of owners.values()) draftEmbeddingFailures.set(request.id, error);
+    }
+  }
+  if (version.get().data_version !== before) preparedComparisons.clear();
+  return { draftEmbeddingFailures, preparedComparisons };
+}
+
+function completeRequest(repository, request, record, result, review, preferenceProposal, stateJudgmentResult, accumulating) {
+  const proposal = result?.proposal;
+  const outcome = proposal?.review_state === 'pending' || preferenceProposal?.review_state === 'pending' ? 'proposal-pending'
+    : accumulating ? 'accumulating' : 'no-proposal';
+  const resolved = repository.resolveStateAnalysisRequest({ agentId: request.agent_id, requestId: request.id,
+    status: 'completed', analysisBatchId: record.batchId,
+    metadata: { processorVersion: STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION, outcome,
+      reviewStatus: review.status, reviewReason: clean(review.reason), proposalId: clean(proposal?.id),
+      preferenceProposalId: clean(preferenceProposal?.id), stateJudgmentResult, firstStage: null, stateCandidateIds: [],
+      ...(request.metadata.relationshipJudgment && { relationshipJudgment: null, extractionReceipt: null }),
+      stateIdentityResolution: { resolution: request.metadata.stateIdentityResolution?.resolution || '' } },
+  });
+  return { status: outcome === 'proposal-pending' ? outcome : 'completed-without-proposal',
+    reason: clean(result?.reason || review.reason), request: resolved, proposal: proposal || null,
+    ...(preferenceProposal || request.representation_layer === 'inferred' || !accumulating ? { preferenceProposal } : {}),
+    ...(result?.automaticApplication && { automaticApplication: result.automaticApplication }) };
+}
+
+function applyJudgment(options, job, judgment, generation) {
+  const { repository, analysisExecution, reviewVersion } = options;
+  const { request, snapshot, context } = job;
   return repository.transaction(() => {
-    const proposalResult = proposeReportedStateFromReview({
-      repository,
-      reviewResult: review,
-      reviewVersion: resolvedReviewVersion,
-      batchId: evaluation.batchId,
-      metadata: {
-        stateAnalysisRequestId: request.id,
-        semanticMemoryId: semanticMemory?.id || '',
-        ...(semanticMemory ? { semanticMemorySnapshot: { title: semanticMemory.title, content: semanticMemory.content } } : {}),
+    const match = resolveStateJudgmentMatch(repository, request, judgment, snapshot, context.candidates);
+    analysisExecution.assertCurrent();
+    const bound = bindStateJudgmentTarget(repository, request, context, match, judgment.inputHash);
+    snapshot.target = { ...snapshot.target, canonicalKey: bound.canonical_key };
+    snapshot.currentState = match.candidate?.current || null;
+    const evidenceMaterial = analysisSourceMaterial({ ...snapshot,
+      memories: snapshot.memories.map(({episodeIds,...memory})=>memory) }, { includeComparisons: false });
+    const record = recordStateJudgment(repository, bound, judgment, match, snapshot, generation, evidenceMaterial);
+    const review = formReportedState(repository, bound, snapshot, judgment, match, record);
+    const materialized = record.observations.map(observation => ({ observation,
+      evidence: materializeStateEvidenceMemory(repository, observation) }));
+    const hasReportEvidence = materialized.some(({ evidence }) => evidence?.kind === 'report');
+    let preferenceProposal = null;
+    let inferredPreference = null;
+    if (bound.state_family === 'preference') {
+      // An unresolved target may keep its attributable evidence. Its formation
+      // does not borrow an existing target until its identity is known.
+      try {
+        inferredPreference = applyPreferenceJudgment(repository, bound,
+          match.resolution === 'ambiguous' ? { ...judgment, formation: null } : judgment, snapshot.world);
+        preferenceProposal = inferredPreference.proposal;
+      } catch (error) {
+        if (!(error instanceof PreferenceStateValidationError)) throw error;
+        review.preferenceFormationReason = error.message;
+      }
+    }
+    const evaluation = { status: 'completed', reason: '', batchId: record.batchId, snapshot,
+      runs: { judgment: record.run }, observations: record.observations, judgment };
+    if (bound.state_family === 'relationship' && !job.extractedJudgment) {
+      evaluation.counterpartRequests = queueCounterpartRelationshipRequests(repository, bound, evaluation);
+    }
+    const merged = { observations: record.observations };
+    const accumulating = bound.state_family === 'preference' && (bound.representation_layer === 'inferred'
+      || record.observations.some(observation => currentPreferenceBehavior(repository, observation)));
+    if (!bound.metadata.eventGoalEvidence && !hasReportEvidence && review.status !== 'ready'
+      && !['reported-preference-evidence-withdrawn', 'reported-dispute-already-recorded'].includes(review.reason)
+      && !accumulating
+      && !preferenceProposal) {
+      return { ...fallbackRequest(repository, bound, review.reason), evaluation, merged, review };
+    }
+    const result = review.status === 'ready' ? proposeReportedStateFromReview({
+      repository, reviewResult: review, reviewVersion: clean(reviewVersion) || STATE_JUDGMENT_VERSION,
+      batchId: record.batchId, metadata: {
+        stateAnalysisRequestId: bound.id,
+        semanticMemoryId: context.draft?.id || '',
+        ...(context.draft && { semanticMemorySnapshot: { title: context.draft.title, content: context.draft.content } }),
+        ...(bound.metadata.eventGoalEvidence && { eventGoalEvidence: bound.metadata.eventGoalEvidence }),
         processorVersion: STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION,
       },
+    }) : null;
+    const state = result?.proposal && repository.getReportedStateProposal(bound.agent_id, result.proposal.id);
+    const written = state && appliedReportedStateMemory(repository, state);
+    const storedValues = written ? previousIdentityValues(written) : [];
+    const values = judgment.observations.flatMap(row => row.values || []).map(item => {
+      const value = review.identityValues?.written.find(([origin]) => origin === item)?.[1];
+      const index = value ? storedValues.findIndex(stored => isDeepStrictEqual(stored, value)) : -1;
+      return index >= 0 ? { memoryId: written.id, index } : null;
     });
-    const resolved = repository.resolveStateAnalysisRequest({
-      agentId: normalizedAgentId,
-      requestId: request.id,
-      status: "completed",
-      analysisBatchId: evaluation.batchId,
-      metadata: {
-        processorVersion: STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION,
-        outcome: proposalResult.status === "pending" ? "proposal-pending" : "no-proposal",
-        reviewStatus: review.status,
-        reviewReason: clean(review.reason),
-        proposalId: clean(proposalResult.proposal?.id),
-      },
+    const stateId = (state?.action === 'dispute' && written ? state.previousMemoryId : written?.id)
+      || inferredPreference?.promotion?.memory?.id || preferenceProposal?.resultMemoryId || '';
+    const targetEvidence = stateId || match.resolution === 'ambiguous' ? [] : materialized.flatMap(({ observation, evidence }) => {
+      if (evidence?.kind === 'report') return evidence.memory ? [{ observationId: observation.id, reportId: evidence.memory.id }] : [];
+      return accumulating && observation.qualification === 'qualified' ? [{ observationId: observation.id }] : [];
     });
-    return {
-      status: proposalResult.status === "pending" ? "proposal-pending" : "completed-without-proposal",
-      reason: clean(proposalResult.reason),
-      request: resolved,
-      evaluation,
-      merged,
-      review,
-      proposal: proposalResult.proposal,
-      ...(proposalResult.automaticApplication ? { automaticApplication: proposalResult.automaticApplication } : {}),
-      inferredPreference,
-      preferenceProposal: inferredPreference?.proposal || null,
-    };
+    return { ...completeRequest(repository, bound, record, result, review, preferenceProposal,
+      { stateId, values, ...(targetEvidence.length && { canonicalKey: bound.canonical_key,
+        target: bound.targetSpec, world: snapshot.world, scopeKey: match.scopeKey || match.candidate?.scopeKey || ROOT_STATE_SCOPE_KEY,
+        evidence: targetEvidence }) }, accumulating), evaluation, merged, review, inferredPreference };
   });
 }
 
-async function processClaimedStateAnalysisRequest(options) {
+async function processClaimed(options, batch) {
+  const { repository, requestId, agentId, analysisExecution } = options;
+  const request = repository.getStateAnalysisRequest(agentId, requestId);
+  if (!request) throw new Error('State analysis request was not found.');
+  if (request.status !== 'pending') return { status: 'already-resolved', reason: request.status, request, proposal: null };
+  if (!supportedRequest(request)) return { status: 'unsupported', reason: request.state_family, request, proposal: null };
+  if (request.subject_role === 'shared') return fallbackRequest(repository, request, 'reported-state-family-requires-individual-subject');
+
+  let finish;
+  const finished = new Promise(resolve => { finish = resolve; });
   try {
-    return await processStateAnalysisRequestInternal(options);
+    let job = await prepareJob(options, request);
+    if (job.problem) return fallbackRequest(repository, request, job.problem, 'cancelled');
+    if (job.extractedJudgment) {
+      return applyJudgment(options, job, job.extractedJudgment, request.metadata.extractionReceipt || {});
+    }
+    const runInScope = AsyncLocalStorage.snapshot();
+    const refresh = () => runInScope(() => {
+      analysisExecution.refreshComparisons();
+      return prepareJob(options, request);
+    });
+    const response = await batch.submit({ ...job, finished, refresh });
+    job = response.job;
+    const generation = response.generation;
+    let judgment = generation.output;
+    if (response.result) {
+      judgment = bindStateJudgment(response.result, response.scope, job.snapshot, job.inputHash, job.request.state_family);
+      job.checkpoint.save({ ...generation, output: judgment });
+    }
+    return applyJudgment(options, job, judgment, generation);
   } catch (error) {
     assertEventSourceExecutionCurrent();
     if (isStateAnalysisExecutionObsolete(error)) throw error;
-    const request = options.repository.getStateAnalysisRequest(options.agentId, options.requestId);
-    if (isStateAnalysisBudgetError(error) || error instanceof PreferenceStateValidationError) {
-      return fallbackRequest(options.repository, request, error.message);
-    }
-    if (!options.retryFailures || ['EVENT_SOURCE_TASK_DEFERRED', 'EVENT_SOURCE_MATERIAL_INELIGIBLE'].includes(error.code)) throw error;
-    return retryOrFallbackRequest(options.repository, request, clean(error.message) || 'state-analysis-request-failed', {
-      stage: 'state-analysis-request', stateFamily: request.state_family,
-      errorCode: clean(error.code), errorName: clean(error.name), providerDiagnostics: error.diagnostics || {},
-    });
+    return retryOrFallbackRequest(repository, request, error);
+  } finally {
+    finish();
   }
+}
+
+function makeBatch(options, requestIds) {
+  return createStateJudgmentBatch({ ...options.firstStageBatchOptions, generator: options.generator,
+    agentId: options.agentId, usageLedgerPath: options.usageLedgerPath, requestIds });
 }
 
 export async function processStateAnalysisRequest(options = {}) {
-  const firstStageBatch = createStateFirstStageBatch({ ...options.firstStageBatchOptions,
-    generator: options.generator, agentId: options.agentId, usageLedgerPath: options.usageLedgerPath,
-    requestIds: [options.requestId] });
-  try {
-    return await withStateAnalysisExecution(options, guarded => processClaimedStateAnalysisRequest({ ...guarded, firstStageBatch }));
-  } finally { firstStageBatch.complete(options.requestId); }
+  const batch = makeBatch(options, [options.requestId]);
+  return withStateAnalysisExecution(options, async claimed => {
+    try { return await processClaimed(claimed, batch); }
+    finally { batch.complete(options.requestId); }
+  });
 }
 
-export async function processPendingStateAnalysisRequests({
-  repository,
-  embeddingProvider,
-  agentId,
-  generator,
-  maxRequests,
-  usageLedgerPath = "",
-  snapshotOptions = {},
-  reviewVersion = "",
-  preferencePolicy = DEFAULT_PREFERENCE_FORMATION_POLICY,
-  onProposal,
-  firstStageBatchOptions = {},
-} = {}) {
-  if (!repository) throw new Error("State analysis batch processing requires a repository.");
-  const normalizedAgentId = clean(agentId);
-  const normalizedMaximum = Number(maxRequests);
-  if (!normalizedAgentId) {
-    throw new Error("State analysis batch processing requires agentId.");
+export async function processPendingStateAnalysisRequests({ maxRequests = DEFAULT_MAXIMUM_STATE_REQUESTS, onProposal, ...options } = {}) {
+  const { repository, generator } = options;
+  const agentId = clean(options.agentId);
+  const maximum = Number(maxRequests);
+  if (!repository || !agentId) throw new Error('State analysis requires a repository and Agent.');
+  if (!Number.isInteger(maximum) || maximum < 1 || maximum > DEFAULT_MAXIMUM_STATE_REQUESTS) {
+    throw new Error('State analysis batch processing requires maxRequests between 1 and 500.');
   }
-  if (!Number.isInteger(normalizedMaximum) || normalizedMaximum < 1 || normalizedMaximum > 500) {
-    throw new Error("State analysis batch processing requires maxRequests between 1 and 500.");
-  }
-  if (typeof generator !== "function") {
-    throw new Error("State analysis batch processing requires a generator.");
-  }
-
-  const requests = repository.listStateAnalysisRequests(normalizedAgentId, {
-    statuses: ["pending"],
-    stateFamilies: Object.keys(REPORTED_STATE_REQUEST_REVIEW_VERSIONS),
-    limit: 500,
-  }).filter(supportedRequest).slice(0, normalizedMaximum);
+  if (typeof generator !== 'function') throw new Error('State analysis batch processing requires a generator.');
+  options.agentId = agentId;
+  const requests = repository.listStateAnalysisRequests(agentId, {
+    statuses: ['pending'], stateFamilies: Object.keys(STATE_FAMILY_POLICY), limit: DEFAULT_MAXIMUM_STATE_REQUESTS,
+  }).filter(supportedRequest).slice(0, maximum);
   const results = [];
-  const executionOptions = { retryFailures: true, repository, embeddingProvider, agentId: normalizedAgentId,
-    generator, usageLedgerPath, snapshotOptions, reviewVersion, preferencePolicy, firstStageBatchOptions };
-  for (let offset = 0; offset < requests.length;) {
-    const group = selectStateFirstStageGroup(repository, requests.slice(offset), generator);
-    offset += group.length;
-    const firstStageBatch = createStateFirstStageBatch({ ...firstStageBatchOptions, generator,
-      agentId: normalizedAgentId, usageLedgerPath, requestIds: group.map(request => request.id) });
-    let initial;
-    try {
-      initial = await withStateAnalysisExecutions(executionOptions, group.map(request => request.id), async guarded => {
-        try { return await processClaimedStateAnalysisRequest({ ...guarded, firstStageBatch }); }
-        finally { firstStageBatch.complete(guarded.requestId); }
-      });
-    } finally { group.forEach(request => firstStageBatch.complete(request.id)); }
+  for (const group of Map.groupBy(requests, request => request.batch_id).values()) {
+    const ids = group.map(request => request.id);
+    const batch = makeBatch(options, ids);
+    const initial = await withStateAnalysisExecutions(options, ids, claimed => processClaimed(claimed, batch), {
+      prepare: (claimed, assertLeaseAndEvidence) => prepareDraftEmbeddings(options, claimed, assertLeaseAndEvidence),
+      onSettled: id => batch.complete(id),
+    });
     for (const [index, request] of group.entries()) {
       const attempts = [];
-      let result = null;
+      let result;
       let first = initial[index];
       do {
         try {
@@ -765,63 +430,26 @@ export async function processPendingStateAnalysisRequests({
             first = null;
             if (outcome.status === 'rejected') throw outcome.reason;
             result = outcome.value;
-          } else result = await processStateAnalysisRequest({ ...executionOptions, requestId: request.id });
+          } else result = await processStateAnalysisRequest({ ...options, requestId: request.id });
         } catch (error) {
           assertEventSourceExecutionCurrent();
-          if (['EVENT_SOURCE_TASK_DEFERRED', 'EVENT_SOURCE_MATERIAL_INELIGIBLE'].includes(error.code)) {
-            result = { status: 'deferred', reason: error.message, request };
-            break;
-          }
-          const reason = clean(error?.message) || "state-analysis-request-failed";
-          // Failure accounting belongs to the claimed execution. This batch
-          // boundary only reports errors; it must not mutate a released request.
-          result = { status: 'retryable-failure', reason,
-            request: repository.getStateAnalysisRequest(normalizedAgentId, request.id),
-            evaluation: null, merged: null, review: null, proposal: null };
+          result = { status: 'retryable-failure', reason: error.message, request: repository.getStateAnalysisRequest(agentId, request.id) };
         }
-        attempts.push({
-          status: result.status,
-          reason: clean(result.reason),
-          attemptCount: Number(result.attemptCount || result.request?.metadata?.attemptCount || 0),
-          failure: result.failure || null,
-        });
-      } while (result.status === "retry-pending");
-      results.push({
-        ...result,
-        automaticRetries: Math.max(0, attempts.length - 1),
-        attempts,
-      });
+        attempts.push({ status: result.status, reason: clean(result.reason),
+          attemptCount: Number(result.attemptCount || result.request?.metadata?.attemptCount || 0), failure: result.failure || null });
+      } while (result.status === 'retry-pending');
+      results.push({ ...result, automaticRetries: attempts.length-1, attempts });
       if (result.proposal) await onProposal?.(result.proposal);
     }
   }
-
-  const counts = Object.fromEntries([
-    "proposal-pending",
-    "completed-without-proposal",
-    "provisional-review",
-    "retry-pending",
-    "retryable-failure",
-    "blocked",
-    "already-resolved",
-    "deferred",
-  ].map((status) => [status, results.filter((result) => result.status === status).length]));
-  const unsuccessful = counts["retryable-failure"] + counts.blocked;
+  const counts = Object.fromEntries(['proposal-pending', 'completed-without-proposal', 'provisional-review', 'retry-pending',
+    'retryable-failure', 'blocked', 'already-resolved', 'deferred'].map(status => [status, results.filter(result => result.status === status).length]));
   return {
-    status: results.length === 0
-      ? "empty"
-      : counts.deferred === results.length
-        ? 'deferred'
-      : unsuccessful > 0
-        ? "partial-failure"
-        : "completed",
-    processorVersion: STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION,
-    agentId: normalizedAgentId,
-    maxRequests: normalizedMaximum,
-    selected: requests.length,
-    automaticRetries: results.reduce((sum, result) => sum + result.automaticRetries, 0),
-    retriesScheduled: counts["retry-pending"],
-    sentToReview: counts["provisional-review"],
-    counts,
-    results,
+    status: !results.length ? 'empty' : counts.deferred === results.length ? 'deferred'
+      : counts['retryable-failure'] || counts.blocked || results.some(result => result.request?.status === 'failed')
+        ? 'partial-failure' : 'completed',
+    processorVersion: STATE_ANALYSIS_REQUEST_PROCESSOR_VERSION, agentId, maxRequests: maximum, selected: requests.length,
+    automaticRetries: results.reduce((total, result) => total+result.automaticRetries, 0),
+    retriesScheduled: counts['retry-pending'], sentToReview: counts['provisional-review'], counts, results,
   };
 }

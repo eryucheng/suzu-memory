@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  DEFAULT_LENGTH_ARCHIVE_POLICY,
-} from "@suzu-memory/ingestion";
+import { archiveChunkPolicyDefaults } from '@suzu-memory/ingestion';
 
 export {
   createMemoryInterventionPolicy,
@@ -343,6 +341,8 @@ export class ChatHostMemoryAdapter {
         interventionDecision = await this.interventionPolicy({
           userText: normalizedUserText,
           recentMessages,
+          preparePeople: typeof this.memory.prepareModelIntervention === 'function' ? (text, messages) =>
+            this.memory.prepareModelIntervention(text, messages, { sourceScope: recallOptions.sourceScope, signal: recallOptions.signal }) : undefined,
           metadata: {
             source: "chat-host-adapter",
             hostId: this.hostId,
@@ -384,8 +384,8 @@ export class ChatHostMemoryAdapter {
       stage = "retrieval";
       const retrieval = await this.memory.search(query, {
         now,
+        time: recallOptions.time,
         anchors: recallOptions.anchors,
-        anchorSelection: recallOptions.anchorSelection,
         queryPerspective: {
           speakerRole: "user",
           speakerKey: this.identity.primaryUserId,
@@ -402,6 +402,8 @@ export class ChatHostMemoryAdapter {
         },
         allowCrossWorld: Boolean(world?.allowCrossWorld),
         options: recallOptions.options,
+        sourceScope: recallOptions.sourceScope,
+        signal: recallOptions.signal,
         persistTrace: !readOnly,
         reactivate: !readOnly,
       });
@@ -435,6 +437,8 @@ export class ChatHostMemoryAdapter {
         },
         interventionDecision,
         retrieval,
+        ...(typeof this.memory.prepareModelReply === 'function' && { prepareModelReply: () =>
+          this.memory.prepareModelReply(retrieval, { sourceScope: recallOptions.sourceScope, signal: recallOptions.signal }) }),
         memoryDiagnostics: null,
       };
     } catch (error) {
@@ -530,9 +534,9 @@ export class ChatHostMemoryAdapter {
     });
   }
 
-  async pendingWork({ sessionId = "", minimumStructureMemories } = {}) {
+  async pendingWork({ sessionId = "" } = {}) {
     if (typeof this.memory.maintenanceStatus !== "function") return null;
-    const status = await this.memory.maintenanceStatus({ limit: 1, minimumStructureMemories });
+    const status = await this.memory.maintenanceStatus({ limit: 1 });
     if (!status.work) return null;
     const input = await this.memory.listInputEvents({ statuses: ['pending', 'processing'], hostId: this.hostId, sessionId, limit: 1 });
     const pending = { inputEvents: input.total, ...status.work.pending };
@@ -553,7 +557,8 @@ export class ChatHostMemoryAdapter {
       : [...new Set([...this.pendingSessionIds, ...persistedSessionIds])];
     const reports = [];
     for (const pendingSessionId of processInputEvents && sessionIds.length ? sessionIds : [""]) {
-      const chunkPolicy = { ...DEFAULT_LENGTH_ARCHIVE_POLICY, ...this.memory.defaults?.ingestion,
+      const ingestion = this.memory.defaults?.ingestion;
+      const chunkPolicy = { ...archiveChunkPolicyDefaults(ingestion), ...ingestion,
         hostId: this.hostId, sessionId: pendingSessionId, flush };
       try {
         reports.push({ sessionId: pendingSessionId, result: await this.memory.runMaintenance({
@@ -565,13 +570,13 @@ export class ChatHostMemoryAdapter {
           result: { status: 'failed', error: diagnostic, failures: [diagnostic] } });
       }
     }
-    const progress = await this.pendingWork({ minimumStructureMemories: options.minimumStructureMemories });
+    const progress = await this.pendingWork();
     if (progress?.pending.inputEvents === 0) this.pendingSessionIds.clear();
     const failures = reports.flatMap(report => report.result.failures?.length
       ? report.result.failures.map(failure => ({ ...failure, sessionId: report.sessionId }))
       : ['failed', 'partial-failure', 'completed-with-failures', 'degraded'].includes(report.result.status)
         ? [{ sessionId: report.sessionId, status: report.result.status, result: report.result }] : []);
-    return { status: failures.length || progress?.failures
+    return { status: failures.length
       ? "completed-with-failures" : "completed",
       input: reports.map(report => ({ sessionId: report.sessionId, status: report.result.status,
         error: report.result.error || null, batches: report.result.semantic?.inputBatches || [] })),
@@ -619,18 +624,19 @@ export async function executeChatTurn({
     world,
   });
   let assistantMessage;
+  let reply;
   try {
-    const generated = await generateReply({
-      userMessage,
-      memoryContext: prepared.memoryContext,
-    });
-    assistantMessage = typeof generated === "string"
-      ? { text: generated, occurredAt: new Date().toISOString() }
-      : generated;
+    reply = prepared.prepareModelReply?.();
+    const modelContext = reply ? { ...prepared.memoryContext, content: reply.context,
+      ...(reply.instruction && { personReferenceInstruction: reply.instruction }) } : prepared.memoryContext;
+    const generated = await generateReply({ userMessage, memoryContext: modelContext });
+    const message = typeof generated === "string"
+      ? { text: generated, occurredAt: new Date().toISOString() } : generated;
+    assistantMessage = reply && typeof message?.text === 'string' ? { ...message, text: reply.decode(message.text) } : message;
   } catch (error) {
     await adapter.abortReply({ sessionId }).catch(() => null);
     throw error;
-  }
+  } finally { reply?.close(); }
   try {
     const archived = await adapter.afterReply({
       sessionId,

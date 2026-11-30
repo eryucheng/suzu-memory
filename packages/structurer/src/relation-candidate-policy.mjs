@@ -4,6 +4,14 @@ function clean(value) {
   return String(value ?? "").trim();
 }
 
+export function relationPairScope({ relationContext, retrospectiveContext }) {
+  return relationContext ?? (retrospectiveContext && {
+    anchorMemoryIds: retrospectiveContext.triggerMemoryIds,
+    candidateMemoryIds: retrospectiveContext.historicalMemoryIds,
+    includeAnchorPairs: false,
+  });
+}
+
 export function enforceRelationCandidatePolicy(candidate, snapshot, {
   requiredTriggerMemoryIds = [],
   requiredHistoricalMemoryIds = [],
@@ -46,8 +54,9 @@ export function enforceRelationCandidatePolicy(candidate, snapshot, {
   if (!clean(candidate?.rationale)) {
     throw new OrganizationCandidateError("Relation candidate requires a reviewable rationale.");
   }
-  if (snapshot.relationContext) {
-    const { anchorMemoryIds, candidateMemoryIds, includeAnchorPairs } = snapshot.relationContext;
+  const scope = relationPairScope(snapshot);
+  if (scope) {
+    const { anchorMemoryIds, candidateMemoryIds, includeAnchorPairs } = scope;
     const anchor = new Set(anchorMemoryIds), candidates = new Set(candidateMemoryIds);
     const cross = (anchor.has(fromMemoryId) && candidates.has(toMemoryId))
       || (candidates.has(fromMemoryId) && anchor.has(toMemoryId));

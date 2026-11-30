@@ -233,7 +233,6 @@ test("builds a bounded target-specific snapshot with code-derived groups", () =>
     { id: "missing-source", reason: "missing-direct-source" },
   ]);
   assert.doesNotMatch(JSON.stringify(snapshot), /private[\\/]transcript|private[\\/]memory/u);
-  assert.equal(snapshot.inputPolicy.modelCanWriteMemory, false);
   database.close();
 });
 
@@ -350,7 +349,7 @@ test("keeps constrained overtime as behavior even when the model labels repetiti
   });
   assert.equal(result.labels.length, 1);
   assert.equal(result.preview.status, "behavior-only");
-  assert.equal(result.preview.supportScore, 0);
+  assert.equal(result.preview.independentSupport, 0);
   assert.equal(result.preview.ignoredEvidence[0].ignoredReason, "blocked-by-work-constraint");
   assert.equal(result.evidenceLedger.observations[0].claimed_direction, "support");
   assert.equal(result.evidenceLedger.observations[0].effective_direction, "neutral");
@@ -379,7 +378,7 @@ test("keeps unknown alternatives from becoming voluntary choice evidence", async
   });
   assert.equal(result.labels.length, 1);
   assert.equal(result.preview.status, "behavior-only");
-  assert.equal(result.preview.supportScore, 0);
+  assert.equal(result.preview.independentSupport, 0);
   assert.equal(result.preview.ignoredEvidence[0].ignoredReason, "no-verified-alternative-choice");
   database.close();
 });

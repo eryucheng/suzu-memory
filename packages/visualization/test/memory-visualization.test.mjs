@@ -9,7 +9,6 @@ import {
   MemoryRepository,
   ensureCompanionRelationshipStructure,
   openMemoryDatabase,
-  syncMemoryRelationshipMemberships,
 } from "@suzu-memory/core";
 import {
   createBrainSnapshot,
@@ -64,11 +63,9 @@ test('people connect to the owner and their own memories; shared events remain s
   }
   repository.upsertMemoryRole({ agentId, memoryId: 'second', role: 'observer', actorRole: 'agent', actorKey: 'owner' });
   repository.upsertMemory({ id: 'unassigned', agentId, kind: 'event', layer: 'episodic', content: '没有人物证据的共同事件', subjectRole: 'shared', subjectKey: 'shared:unknown' });
-  syncMemoryRelationshipMemberships({ repository, agentId, memoryIds: ['first', 'second', 'group'] });
   const snapshot = createBrainSnapshot({ repository, agentId });
   const relationships = snapshot.nodes.filter(node => node.graphNodeType === 'relationship');
   assert.equal(relationships.length, 0);
-  assert.equal(repository.listRelationships(agentId).length, 3, 'Rendering preserves the recorded relationships.');
   const person = key => snapshot.nodes.find(node => node.actorKey === key).id;
   assert.notEqual(person('mio-one'), person('mio-two'));
   assert.ok(snapshot.edges.some(edge => edge.source === 'first' && edge.target === person('mio-one')));
@@ -403,7 +400,6 @@ test("connects each person by identity and only uses recorded relationship membe
     subjectKey: "relationship",
   });
 
-  syncMemoryRelationshipMemberships({ repository, agentId: 'agent-test', memoryIds: ['shared-memory'] });
   repository.linkMemoryToRelationship({ agentId: 'agent-test', memoryId: 'relationship-memory', relationshipId: identity.relationship.id });
   const snapshot = createBrainSnapshot({ repository, agentId: "agent-test" });
   const personId = 'topology:actor:user:user-primary';

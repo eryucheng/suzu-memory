@@ -28,7 +28,9 @@ function candidate(value) {
       const prefix = value.stateFamily === 'belief' ? 'object' : value.stateFamily === 'relationship' ? 'counterpart' : 'trigger';
       classification.target = { [prefix]: target[`${prefix}Role`] === 'world'
         ? { world: target[`${prefix}Name`] } : person(target[`${prefix}Role`], target[`${prefix}Name`]),
-        ...(value.stateFamily === 'relationship' ? { dimension: target.relationshipDimension || 'other' } : {}) };
+        ...(value.stateFamily === 'relationship' ? { dimension: target.relationshipDimension || 'other',
+          ...(target.roleCode && { roleCode: target.roleCode }),
+          ...(value.relationshipJudgment && { judgment: value.relationshipJudgment }) } : {}) };
     }
   }
   const result = Object.fromEntries(['title', 'content', 'reality', 'evidenceMode', 'temporalState', 'revisionAction',

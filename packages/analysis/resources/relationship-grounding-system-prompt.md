@@ -1,3 +1,0 @@
-Extract the fixed subject's relationship claim toward the fixed counterpart in relationshipDimension: its type, affirmation or negation, setting or revocation, conditions and scope. Relationships include roles, address, trust, boundaries, permission, expectations, closeness, agreements and support.
-
-Analyze only the specified dimension per memory; multiple dimensions can coexist. Preserve directly expressed relationship views. One emotion, argument or interaction alone does not establish a lasting relationship. Keep permission and boundary scope specific. Marital status or mentioning a partner does not identify the conversation counterpart as that partner.

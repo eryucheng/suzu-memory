@@ -1,7 +1,8 @@
 import { assertEventSourceExecutionCurrent } from './event-source-execution.mjs';
 import { runImmediateMemoryMaintenance } from './immediate-maintenance.mjs';
 import { MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
-import { applyReportedStateProposal, isRepeatedReportedStateTransition } from './reported-state-policy.mjs';
+import { applyReportedStateProposal, isRepeatedReportedStateTransition, reportedStateSpeakerMatches } from './reported-state-policy.mjs';
+import { ownsPersonFacts } from './person-facts.mjs';
 
 const clean = value => String(value ?? '').trim();
 
@@ -9,6 +10,7 @@ const SAFE_AUTOMATIC_REPORTED_STATE_ACTIONS = new Set(["create", "reinforce"]);
 
 function isDirectSelfReport(observation) {
   const payload = observation?.payload || {};
+  if (payload.stateJudgment) return payload.stateJudgment.direct === true && payload.stateJudgment.basis === 'self_report';
   switch (clean(observation?.state_family)) {
     case "preference":
       return payload.explicitExpression?.directness === "explicit_self_statement";
@@ -63,8 +65,10 @@ export function assessReportedStateAutoAcceptance({
   if (proposal.state_family === 'preference') {
     return { eligible: false, reason: 'reported-preference-uses-direct-application', proposal };
   }
-  const goalProgress = proposal.state_family === "goal" && proposal.action === "progress_update";
-  if (!SAFE_AUTOMATIC_REPORTED_STATE_ACTIONS.has(proposal.action) && !goalProgress
+  const selected = repository.getStateEvidenceObservation(normalizedAgentId, proposal.selectedObservationId);
+  const unified = Boolean(selected?.payload?.stateJudgment);
+  const goalProgress = !unified && proposal.state_family === 'goal' && proposal.action === 'progress_update';
+  if (!unified && !SAFE_AUTOMATIC_REPORTED_STATE_ACTIONS.has(proposal.action) && !goalProgress
     && !isRepeatedReportedStateTransition(repository, proposal)) {
     return { eligible: false, reason: "state-transition-requires-review", proposal };
   }
@@ -76,17 +80,14 @@ export function assessReportedStateAutoAcceptance({
     ? repository.getStateAnalysisRequest(normalizedAgentId, requestId)
     : null;
   if (!request
-    || request.evidence_mode !== "explicit"
-    || request.representation_layer !== "reported"
+    || (!unified && (request.evidence_mode !== "explicit" || request.representation_layer !== "reported"))
+    || request.state_family !== proposal.state_family
     || request.subject_role !== proposal.subject_role
     || request.subject_key !== proposal.subject_key
     || request.canonical_key !== proposal.canonical_key) {
     return { eligible: false, reason: "request-boundary-mismatch", proposal };
   }
-  const observation = repository.getStateEvidenceObservation(
-    normalizedAgentId,
-    proposal.selectedObservationId,
-  );
+  const observation = selected;
   if (!observation
     || observation.lifecycle !== "current"
     || observation.qualification !== "qualified"
@@ -99,13 +100,13 @@ export function assessReportedStateAutoAcceptance({
   }
   const memoryId = clean(observation.memory_id || observation.memoryId);
   const detail = repository.getMemoryDetail(normalizedAgentId, memoryId);
-  const isOwnUtterance = detail?.roles.some((role) => (
+  const isOwnEvidence = unified ? reportedStateSpeakerMatches(detail, observation.sourceIds, proposal) : detail?.roles.some((role) => (
     role.role === "speaker"
     && role.actor_role === proposal.subject_role
     && role.actor_key === proposal.subject_key
     && Boolean(role.is_primary)
   ));
-  if (!isOwnUtterance
+  if (!isOwnEvidence
     || !request.memoryIds.includes(memoryId)
     || observation.sourceIds.some((sourceId) => !request.sourceIds.includes(sourceId))) {
     return { eligible: false, reason: "speaker-or-source-boundary-mismatch", proposal };
@@ -132,9 +133,12 @@ export function applyAutomaticReportedState({ repository, agentId, proposalId })
   if (!assessment.eligible) return { proposalId, reason: assessment.reason };
   return repository.transaction(() => {
     const resolution = applyReportedStateProposal(repository, { agentId, proposalId });
+    const memoryIds = [resolution.memory?.id, resolution.previous?.id].filter(Boolean);
     const maintenance = runImmediateMemoryMaintenance({
       repository, agentId, batchId: `auto-reported-state:${proposalId}`,
-      memoryIds: [resolution.memory?.id, resolution.previous?.id].filter(Boolean),
+      memoryIds,
+      embeddingMemoryIds: ownsPersonFacts(resolution.memory)
+        ? (resolution.memory.id === resolution.previous?.id ? [] : [resolution.memory.id]) : memoryIds,
       followUpTaskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding], requiredFollowUpEnqueue: true,
     });
     return { proposalId, resolution, maintenance };

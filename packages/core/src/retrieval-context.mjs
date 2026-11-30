@@ -1,4 +1,14 @@
+import { renderPersonText } from './person-text.mjs';
+import { storedPersonText } from './person-storage.mjs';
 import { createHash } from "node:crypto";
+import { eventCalendarRange, isValidCalendarDate } from './calendar-time.mjs';
+import { executionEventSourceView } from './event-source-execution.mjs';
+import { readReportedStateDraft } from './reported-state-policy.mjs';
+import { memoryIdentitySearchLabels } from './search-index.mjs';
+import { entityLabelKey, entityLabelOccurs } from './entity-identity.mjs';
+
+export const UTTERANCE_EMBEDDING_MINIMUM_WEIGHT = 0.65;
+const hanScript = /\p{Script=Han}/u;
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -17,6 +27,7 @@ function canonicalJsonValue(value) {
 }
 
 export function buildMemoryRetrievalContextSource(memory = {}) {
+  const range = eventCalendarRange(memory);
   return {
     schemaVersion: 1,
     memoryId: clean(field(memory, "id")),
@@ -35,6 +46,7 @@ export function buildMemoryRetrievalContextSource(memory = {}) {
     eventDate: clean(field(memory, "event_date", "eventDate")),
     eventStart: clean(field(memory, "event_start", "eventStart")),
     eventEnd: clean(field(memory, "event_end", "eventEnd")),
+    ...(range ? { eventTimeRange: range } : {}),
     knownAt: clean(field(memory, "known_at", "knownAt")),
     validFrom: clean(field(memory, "valid_from", "validFrom")),
     validTo: clean(field(memory, "valid_to", "validTo")),
@@ -47,7 +59,109 @@ export function buildMemoryRetrievalContextSource(memory = {}) {
 
 export function memoryRetrievalContextSourceHash(memory = {}) {
   const source = buildMemoryRetrievalContextSource(memory);
+  if (memory.metadata?.personTextRevision) source.personTextRevision = memory.metadata.personTextRevision;
   return createHash("sha256")
     .update(JSON.stringify(canonicalJsonValue(source)))
     .digest("hex");
+}
+
+function embeddingTextHash(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function displayValue(value) {
+  const result = clean(value && typeof value === 'object' ? renderPersonText(value, (_id, literal) => literal) : value);
+  return result && result !== "unknown" && result !== "unspecified" && result !== "not_applicable"
+    ? result
+    : "";
+}
+
+export function hasMemoryEmbeddingContent(memory) {
+  return Boolean(displayValue(memory?.content));
+}
+
+export function buildMemoryEmbeddingDocument(memory = {}, { retrievalContext = null, includeStateFields = true } = {}) {
+  if (!hasMemoryEmbeddingContent(memory)) {
+    throw new Error(`记忆 ${clean(memory.id) || "<unknown>"} 没有可索引正文。`);
+  }
+  const lines = [
+    ["标题", displayValue(memory.title)],
+    ["内容", displayValue(memory.content)],
+    ["检索上下文", displayValue(storedPersonText(retrievalContext?.context_text ?? retrievalContext?.contextText,
+      retrievalContext?.metadata?.personSpans?.context))],
+    ["常见查询表达", Array.isArray(retrievalContext?.queryTerms)
+      ? retrievalContext.queryTerms.map((term, index) =>
+        displayValue(storedPersonText(term, retrievalContext.metadata?.personSpans?.queryTerms?.[index]))).filter(Boolean).join("；")
+      : ""],
+  ].filter(([, value]) => value);
+  if (includeStateFields) {
+    const family = field(memory, 'state_family', 'stateFamily');
+    const ownText = entityLabelKey([memory.title, memory.content].map(displayValue).filter(Boolean).join('\n'));
+    const chinese = hanScript.test(ownText);
+    if (family === 'goal') {
+      const date = clean((readReportedStateDraft(memory).goalClaim || memory.metadata?.goalClaim)?.deadlineDate);
+      if (isValidCalendarDate(date) && !ownText.includes(date)) lines.push([chinese ? '截止日期' : 'Deadline', date]);
+    }
+    if (family === 'identity') {
+      const label = memoryIdentitySearchLabels({ ...memory, state_family: family }).find(label => hanScript.test(label) === chinese);
+      if (label && !entityLabelOccurs(ownText, entityLabelKey(label))) lines.push([chinese ? '身份类别' : 'Identity field', label]);
+    }
+  }
+  return lines.map(([label, value]) => `${label}：${value}`).join("\n");
+}
+
+export function memoryEmbeddingContentHash(memory, options = {}) {
+  return embeddingTextHash(buildMemoryEmbeddingDocument(memory, options));
+}
+
+function prepareEmbeddingDocument(repository, memory, {
+  sourceView = executionEventSourceView(repository, memory.agent_id),
+  includeStateFields = true,
+} = {}, includeUtteranceOrigin = false) {
+  let retrievalContext = memory.kind === "utterance"
+    ? utteranceRetrievalContext(repository, memory.agent_id, memory, sourceView, includeUtteranceOrigin)
+    : repository.getCurrentMemoryRetrievalContext?.(memory.id) || null;
+  if (sourceView && retrievalContext?.sourceMemoryIds?.some(id => !sourceView.memoryIds.has(id))) retrievalContext = null;
+  const spans = !includeUtteranceOrigin && repository.listMemoryPersonSpans?.(memory.id);
+  const material = spans ? { ...memory, title: storedPersonText(memory.title, spans.title),
+    content: storedPersonText(memory.content, spans.content) } : memory;
+  const text = buildMemoryEmbeddingDocument(material, { retrievalContext, includeStateFields });
+  return { text, contentHash: embeddingTextHash(text), retrievalContext };
+}
+
+export function prepareMemoryEmbeddingDocument(repository, memory, options) {
+  return prepareEmbeddingDocument(repository, memory, options);
+}
+
+export function prepareSchema59MemoryEmbeddingDocument(repository, memory, options) {
+  return prepareEmbeddingDocument(repository, memory, { ...options, includeStateFields: false }, true);
+}
+
+function utteranceRetrievalContext(repository, agentId, memory, sourceView, includeUtteranceOrigin) {
+  if (memory.kind !== "utterance" || typeof repository.expand !== "function") return null;
+  const expanded = repository.expand(agentId, [memory.id], {
+    maxDepth: 1,
+    maxNodes: 5,
+    minimumWeight: UTTERANCE_EMBEDDING_MINIMUM_WEIGHT,
+    relations: ["followed_by"],
+    traversal: "both",
+    allowedMemoryIds: sourceView?.memoryIds,
+  });
+  const utterances = expanded.nodes
+    .filter((node) => node.kind === "utterance")
+    .sort((left, right) => (
+      Date.parse(left.event_start || left.recorded_at || "")
+      - Date.parse(right.event_start || right.recorded_at || "")
+      || left.id.localeCompare(right.id)
+    ));
+  if (!utterances.length) return null;
+  return {
+    contextText: utterances.filter(node => includeUtteranceOrigin || node.id !== memory.id).map((node) => {
+      const speaker = clean(node.metadata?.speaker)
+        || (node.subject_role === "agent" ? "Agent" : "User");
+      return `${speaker}：${clean(node.content)}`;
+    }).join("\n").slice(0, 2_000),
+    queryTerms: [],
+    sourceMemoryIds: [...new Set([...utterances.map(node => node.id), memory.id])],
+  };
 }

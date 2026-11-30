@@ -1,5 +1,6 @@
 import { memoryWorldScope } from './ontology.mjs';
 import { REPORTED_STATE_TERMINAL_PHASES } from './reported-state-policy.mjs';
+import { currentDisputeAnchorSql, isCurrentStateVersion } from './memory-disputes.mjs';
 
 const clean = value => String(value ?? '').trim();
 const TERMINAL_PHASES = new Set(REPORTED_STATE_TERMINAL_PHASES);
@@ -16,21 +17,43 @@ export function isStructuredStateMemory(node) {
     && !["", "not_applicable", "unspecified"].includes(clean(node?.state_family));
 }
 
-function reportedStateClosureReader(database, agentId, provisionalNodes) {
-  const eligiblePendingIds = new Set(provisionalNodes.map(node => node.metadata?.reportedStateProposalId).filter(Boolean));
+function reportedStateClosureReader(database, agentId, eligibleTransitions) {
   const reviews = new Map();
   return node => {
     if (node?.status !== "superseded" || node.representation_layer !== "reported" || !node.valid_to) return "";
     if (!TERMINAL_PHASES.has(node.state_phase)) return "";
     const transitionId = clean(node.metadata?.reportedStateTransitionId);
-    if (transitionId && !eligiblePendingIds.has(transitionId)) {
+    if (transitionId && !eligibleTransitions.has(transitionId)) {
       if (!reviews.has(transitionId)) reviews.set(transitionId, database.prepare(
-        "SELECT review_state FROM memory_reported_state_proposals WHERE agent_id = ? AND id = ?",
+        `SELECT review_state FROM memory_reported_state_proposals WHERE agent_id = ? AND id = ?
+          AND (review_state = 'accepted' OR (review_state = 'pending' AND result_memory_id = previous_memory_id))
+          AND json_type(metadata_json, '$.reportedStateTransitionSuspended') IS NULL`,
       ).get(agentId, transitionId)?.review_state);
-      if (reviews.get(transitionId) !== "accepted") return "";
+      if (!reviews.get(transitionId)) return "";
     }
     return node.state_phase;
   };
+}
+
+function stateSlot(primary, representationLayer = primary.representation_layer) {
+  return { ...memoryWorldScope(primary), agentId: primary.agent_id, subjectRole: primary.subject_role,
+    subjectKey: primary.subject_key, canonicalKey: primary.canonical_key, representationLayer,
+    stateFamily: primary.state_family, stateScopeKey: primary.state_scope_key };
+}
+
+function sourceScopedPromotion(repository, primary, sourceView, allows) {
+  if (!sourceView || primary.status !== 'superseded' || primary.state_family !== 'preference'
+    || !['inferred', 'established'].includes(primary.representation_layer)) return null;
+  const history = repository.listCanonicalStateHistory(stateSlot(primary, 'established'));
+  const latest = history.find(node => node.status === 'active');
+  if (!latest?.metadata?.automaticPreferencePromotionHash || sourceView.allows(latest)) return null;
+  const owner = repository.getStatePromotionProposal(primary.agent_id, latest.metadata.statePromotionProposalId);
+  const application = owner?.metadata?.preferencePromotionApplication;
+  if (owner?.resultMemoryId !== latest.id || !['pending', 'accepted'].includes(owner.review_state)
+    || !application || application.ended) return null;
+  const versions = new Set(application.versions.map(item => item.memoryId));
+  const visible = history.find(node => node.status === 'superseded' && versions.has(node.id) && allows(node));
+  return visible?.id === primary.id ? null : visible;
 }
 
 function resolveCurrentState(repository, primary, { includeClosed = false, closurePhase = null } = {}) {
@@ -48,38 +71,20 @@ function resolveCurrentState(repository, primary, { includeClosed = false, closu
     ].includes(primary.kind)
   ) return null;
   const current = repository.getCurrentCanonicalMemory({
-    ...memoryWorldScope(primary),
-    agentId: primary.agent_id,
-    subjectRole: primary.subject_role,
-    subjectKey: primary.subject_key,
-    canonicalKey: primary.canonical_key,
-    representationLayer: primary.representation_layer,
-    stateFamily: primary.state_family,
-    stateScopeKey: primary.state_scope_key,
-    worldId: primary.world_id,
-    worldFrame: primary.world_frame,
+    ...stateSlot(primary),
     includePending: true,
     includeHistorical: includeClosed,
+    includeDisputed: true,
   });
   const closed = Boolean(current && includeClosed && closurePhase?.(current));
   const pending = isProvisionalMemory(current) && current.status === "archived"
     && current.metadata?.epistemicStatus === "reported_state";
-  if (current && (current.status === "active" || pending || closed)
+  if (current && (isCurrentStateVersion(current) || pending || closed)
     && (current.id !== primary.id || closed)) return current;
   if (primary.representation_layer !== "inferred") return null;
-  const established = repository.getCurrentCanonicalMemory({
-    ...memoryWorldScope(primary),
-    agentId: primary.agent_id,
-    subjectRole: primary.subject_role,
-    subjectKey: primary.subject_key,
-    canonicalKey: primary.canonical_key,
-    representationLayer: "established",
-    stateFamily: primary.state_family,
-    stateScopeKey: primary.state_scope_key,
-    worldId: primary.world_id,
-    worldFrame: primary.world_frame,
-  });
+  const established = repository.getCurrentCanonicalMemory(stateSlot(primary, 'established'));
   if (!established || established.id === primary.id) return null;
+  if (primary.state_family === 'preference' && established.metadata?.automaticPreferencePromotionHash) return established;
   const promotionEdge = repository.findEdge({
     agentId: primary.agent_id,
     fromMemoryId: established.id,
@@ -122,7 +127,7 @@ function currentRepresentationCompletion(repository, primary) {
 }
 
 function stateScopeCompletion(database, primary, eligibleMemoryIds) {
-  if (!primary || primary.status !== "active" || !eligibleMemoryIds.has(primary.id)) return null;
+  if (!isCurrentStateVersion(primary) || !eligibleMemoryIds.has(primary.id)) return null;
   const scopeKey = clean(primary.state_scope_key);
   if (scopeKey === "root") {
     const rows = database.prepare(`
@@ -133,7 +138,7 @@ function stateScopeCompletion(database, primary, eligibleMemoryIds) {
       WHERE edge.agent_id = ?
         AND edge.to_memory_id = ?
         AND edge.relation = 'scoped_exception_to'
-        AND exception.status = 'active'
+        AND (exception.status = 'active' OR ${currentDisputeAnchorSql('exception')})
         AND exception.state_scope_key LIKE 'scope:%'
         AND exception.subject_role = ?
         AND exception.subject_key = ?
@@ -171,7 +176,7 @@ function stateScopeCompletion(database, primary, eligibleMemoryIds) {
     WHERE edge.agent_id = ?
       AND edge.from_memory_id = ?
       AND edge.relation = 'scoped_exception_to'
-      AND broad.status = 'active'
+      AND (broad.status = 'active' OR ${currentDisputeAnchorSql('broad')})
       AND broad.state_scope_key = 'root'
       AND broad.subject_role = ?
       AND broad.subject_key = ?
@@ -202,15 +207,16 @@ function stateScopeCompletion(database, primary, eligibleMemoryIds) {
 
 // State identity, review provenance and lifecycle are core read semantics.
 // The caller supplies the eligible nodes from its fixed read snapshot.
-export function createStateReadView({ repository, agentId, provisionalNodes = [], eligibleMemoryIds = null }) {
+export function createStateReadView({ repository, agentId, provisionalNodes = [], eligibleMemoryIds = null, sourceView = null }) {
   const eligible = eligibleMemoryIds || { has: () => true };
   const allows = node => Boolean(node && node.agent_id === agentId && eligible.has(node.id));
   const transitions = new Map(provisionalNodes.filter(allows)
     .filter(node => node.metadata?.reportedStateProposalId)
     .map(node => [node.metadata.reportedStateProposalId, node]));
-  const closure = reportedStateClosureReader(repository.database, agentId, provisionalNodes);
+  const closure = reportedStateClosureReader(repository.database, agentId, transitions);
   const closurePhase = node => allows(node) ? closure(node) : '';
   const currentById = new Map();
+  const scopesById = new Map();
   return {
     closurePhase,
     current(primary, options = {}) {
@@ -223,7 +229,8 @@ export function createStateReadView({ repository, agentId, provisionalNodes = []
           if (error.code !== 'EVENT_SOURCE_TASK_DEFERRED') throw error;
         }
         const transition = transitions.get((node || primary).metadata?.reportedStateTransitionId);
-        currentById.set(key, allows(transition) ? transition : allows(node) ? node : null);
+        currentById.set(key, allows(transition) ? transition : allows(node) ? node
+          : sourceScopedPromotion(repository, primary, sourceView, allows) || null);
       }
       return currentById.get(key);
     },
@@ -235,7 +242,9 @@ export function createStateReadView({ repository, agentId, provisionalNodes = []
       return nodes.length > 1 ? { ...result, nodes } : null;
     },
     scopes(primary) {
-      return allows(primary) ? stateScopeCompletion(repository.database, primary, eligible) : null;
+      if (!allows(primary)) return null;
+      if (!scopesById.has(primary.id)) scopesById.set(primary.id, stateScopeCompletion(repository.database, primary, eligible));
+      return scopesById.get(primary.id);
     },
   };
 }

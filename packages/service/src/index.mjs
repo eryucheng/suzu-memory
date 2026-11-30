@@ -1,16 +1,18 @@
-import { createExtractionEntityBinder, resolveExtractedCandidateStateTarget } from '@suzu-memory/extraction';
+import { createExtractionEntityBinder, resolveExtractedCandidateStateTarget, collectExtractionActors, createExtractionPersonModel, resolveExtractionSpeaker } from '@suzu-memory/extraction';
 import fs from "node:fs";
-export { createMemorySearchSession, MEMORY_SEARCH_TOOL } from './search-session.mjs';
+import { createMemoryAnswerProjection } from './search-session.mjs';
+export { createMemorySearchSession, createMemoryAnswerProjection, MEMORY_SEARCH_TOOL } from './search-session.mjs';
 import path from "node:path";
 import { appendMemoryEventSources } from './event-source-ingestion.mjs';
 import { adoptLegacySourceEvidence, adoptExperienceSourceEvidence } from './legacy-source-import.mjs';
-import { eraseMemoryEventSources, recoverMemoryEventSourceCleanups, clearReconciledPreferenceTargets } from './event-source-cleanup.mjs';
+import { eraseMemoryEventSources, recoverMemoryEventSourceCleanups } from './event-source-cleanup.mjs';
 export { validateMemoryExtractionOutput } from './event-source-ingestion.mjs';
 export { assertMemoryTaskRequest, validateMemoryTaskOutput, isMemoryStateAnalysisRequest } from './model-task-validation.mjs';
 
-import { processPendingStateAnalysisRequests } from "@suzu-memory/analysis";
+import { processPendingStateAnalysisRequests, DEFAULT_MAXIMUM_STATE_REQUESTS } from "@suzu-memory/analysis";
 import {
-  databaseInfo,
+  databaseInfo, personModelTable, PERSON_MODEL_TEXT_INSTRUCTION,
+  MODEL_TOKEN_BUDGETS,
   assertEventSourceScope,
   eventSourceState,
   getEventSourceCleanup,
@@ -37,12 +39,14 @@ import {
   resolveMemoryStructureProposal,
   resolveReportedStateProposal,
   resolvePreferenceStateProposal,
+  resolveStatePromotionProposal,
+  revokeStatePromotionProposal,
   revokeMemoryRelationProposal,
 } from "@suzu-memory/core";
 import { syncMemoryEmbeddings } from "@suzu-memory/embedding-indexer";
 import {
   appendCompanionEvents,
-  DEFAULT_LENGTH_ARCHIVE_POLICY,
+  archiveChunkPolicyDefaults,
   processPendingCompanionEvents,
   retryCompanionExtractionRepair,
   reviseCompanionEvent,
@@ -52,7 +56,6 @@ import {
   maintenanceWorkStatus,
   MAINTENANCE_TASK_TYPES,
   runEmbeddingMaintenance,
-  DEFAULT_MINIMUM_STRUCTURE_MEMORIES,
   runImmediateMemoryMaintenance,
   runSemanticMemoryMaintenance,
 } from "@suzu-memory/maintenance";
@@ -142,6 +145,7 @@ const HIGH_LEVEL_PROPOSAL_TYPES = Object.freeze([
   "ingestion",
   "reported-state",
   "preference-state",
+  "state-promotion",
   "structure",
   "relation",
   "event-continuity",
@@ -235,6 +239,8 @@ function closeDatabase(database) {
 }
 
 export class MemoryService {
+  #structurePlanObserver;
+
   constructor({
     dataRoot = "",
     projectRoot = "",
@@ -262,10 +268,11 @@ export class MemoryService {
       retrievalContextGenerator: providers.retrievalContextGenerator || null,
       embedding: providers.embedding || null,
     });
-    const maximumBatchCharacters = Math.max(
+    const maximumBatchCharacters = defaults.ingestion?.maximumBatchCharacters == null ? undefined : Math.max(
       1,
-      Math.trunc(Number(defaults.ingestion?.maximumBatchCharacters) || 48_000),
+      Math.trunc(Number(defaults.ingestion.maximumBatchCharacters) || 1),
     );
+    const maximumBatchTokens = defaults.ingestion?.maximumBatchTokens ?? (maximumBatchCharacters === undefined ? MODEL_TOKEN_BUDGETS.archive.coreTokens : undefined);
     const maximumEventCharacters = Math.max(
       1,
       Math.trunc(Number(defaults.ingestion?.maximumEventCharacters) || 12_000),
@@ -283,9 +290,11 @@ export class MemoryService {
       defaultWorldId: clean(defaults.defaultWorldId) || "relationship",
       defaultWorldFrame: clean(defaults.defaultWorldFrame) || "relational",
       ingestion: Object.freeze({
-        ...Object.fromEntries(Object.entries(DEFAULT_LENGTH_ARCHIVE_POLICY).map(([key, fallback]) => [key, defaults.ingestion?.[key] ?? fallback])),
+        ...Object.fromEntries(Object.entries(archiveChunkPolicyDefaults(defaults.ingestion)).map(([key, fallback]) => [key, defaults.ingestion?.[key] ?? fallback])),
         maximumEventCharacters,
-        maximumBatchCharacters,
+        ...(maximumBatchCharacters === undefined ? {} : { maximumBatchCharacters }),
+        ...(maximumBatchTokens === undefined ? {} : { maximumBatchTokens }),
+        ...(defaults.ingestion?.maximumRequestTokens == null ? {} : { maximumRequestTokens: defaults.ingestion.maximumRequestTokens }),
         leaseSeconds: Math.min(
           86_400,
           Math.max(60, Math.trunc(Number(defaults.ingestion?.leaseSeconds) || 1800)),
@@ -299,7 +308,16 @@ export class MemoryService {
     return this.paths.agentId;
   }
 
-  close() { return closeRetrievalWorker(this.paths.databasePath); }
+  #closeStructurePlanObserver() {
+    if (!this.#structurePlanObserver) return;
+    closeDatabase(this.#structurePlanObserver);
+    this.#structurePlanObserver = undefined;
+  }
+
+  close() {
+    this.#closeStructurePlanObserver();
+    return closeRetrievalWorker(this.paths.databasePath);
+  }
 
   initialize() {
     if (!this.readOnly) fs.mkdirSync(this.paths.memoryRoot, { recursive: true });
@@ -323,6 +341,7 @@ export class MemoryService {
         : materializePendingReportedStateProposals(repository, { agentId: this.agentId, stateFamily: 'preference' });
       let inferredPreferenceReconciliation = null;
       if (!this.readOnly && !this.initialized) {
+        materializePendingReportedStateProposals(repository, { agentId: this.agentId, action: 'dispute' });
         repository.recoverInvalidatedSourceDerivatives(this.agentId);
         repository.recoverInputExtractionRetries(this.agentId);
         recoverAutomaticallyReviewedStates(repository, this.agentId);
@@ -331,7 +350,6 @@ export class MemoryService {
         repository.normalizePreferenceAnalysisSources(this.agentId);
         const results = reconcileInferredPreferences({ repository, agentId: this.agentId });
         const failed = results.flatMap(result => result.failure ? [result.failure] : []);
-        clearReconciledPreferenceTargets(repository, this.agentId, failed);
         inferredPreferenceReconciliation = { failed };
       }
       if (!this.readOnly && !this.initialized) {
@@ -469,6 +487,7 @@ export class MemoryService {
       error.code = "RESTORE_CONFIRMATION_REQUIRED";
       throw error;
     }
+    this.#closeStructurePlanObserver();
     const result = restoreDatabaseBackup({
       databasePath: this.paths.databasePath,
       sourcePath,
@@ -493,6 +512,7 @@ export class MemoryService {
       error.code = "IMPORT_CONFIRMATION_REQUIRED";
       throw error;
     }
+    this.#closeStructurePlanObserver();
     const result = importDatabaseAsAgent({
       databasePath: this.paths.databasePath,
       sourcePath,
@@ -701,7 +721,8 @@ export class MemoryService {
   processPendingEvents({
     chunkPolicy = null,
     maximumEvents = 100,
-    maximumContentCharacters = this.defaults.ingestion.maximumBatchCharacters,
+    maximumContentCharacters,
+    maximumContentTokens,
     candidateEventIds = [],
     leaseSeconds = this.defaults.ingestion.leaseSeconds,
     generator = this.providers.generator,
@@ -720,7 +741,9 @@ export class MemoryService {
       identity: this.companionIdentity(),
       chunkPolicy,
       maximumEvents,
-      maximumContentCharacters,
+      maximumContentCharacters: maximumContentCharacters ?? this.defaults.ingestion.maximumBatchCharacters,
+      maximumContentTokens: maximumContentTokens ?? (maximumContentCharacters == null ? this.defaults.ingestion.maximumBatchTokens : undefined),
+      maximumRequestTokens: this.defaults.ingestion.maximumRequestTokens,
       candidateEventIds,
       leaseSeconds,
       generator,
@@ -735,13 +758,17 @@ export class MemoryService {
     }), { sourceScope, signal });
   }
 
-  maintenanceStatus({ limit = 100, minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES, lane = "all" } = {}) {
+  maintenanceStatus({ limit = 100, lane = "all", includeStructureReadiness = true } = {}) {
     return this.withRepository((repository) => {
       const maintenance = inspectMaintenance({
         repository,
         agentId: this.agentId,
         limit,
-        minimumStructureMemories,
+        structureGenerator: this.providers.structureGenerator,
+        embeddingProvider: this.providers.embedding,
+        includeStructureReadiness,
+        structurePlanObserver: () => this.#structurePlanObserver ??=
+          openMemoryDatabase(this.paths.databasePath, { readOnly: true }),
       });
       return {
         ...maintenance,
@@ -765,9 +792,11 @@ export class MemoryService {
   }
 
   runEmbeddingMaintenance({
-    maximumTasks = 10,
+    maximumTasks = 50,
     batchSize = 10,
+    embeddingConcurrency,
     embeddingProvider = this.providers.embedding,
+    structureGenerator = this.providers.structureGenerator,
     sourceScope = null,
     signal = null,
   } = {}) {
@@ -780,6 +809,8 @@ export class MemoryService {
         usageLedgerPath: this.paths.usageLedgerPath,
         maximumTasks,
         batchSize,
+        embeddingConcurrency,
+        deferAssociations: typeof structureGenerator === 'function',
       });
     }, { sourceScope, signal });
   }
@@ -790,11 +821,13 @@ export class MemoryService {
     processInputEvents = true,
     maximumInputBatches = 1,
     maximumEvents = 100,
-    maximumContentCharacters = this.defaults.ingestion.maximumBatchCharacters,
+    maximumContentCharacters,
+    maximumContentTokens,
     leaseSeconds = this.defaults.ingestion.leaseSeconds,
     maximumTasks = 10,
-    minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES,
-    maximumStateRequests = 10,
+    flushStructure = false,
+    maximumStateRequests = DEFAULT_MAXIMUM_STATE_REQUESTS,
+    firstStageBatchOptions,
     maximumConsolidationRuns = 3,
     generator = this.providers.generator,
     structureGenerator = this.providers.structureGenerator,
@@ -816,6 +849,7 @@ export class MemoryService {
               chunkPolicy,
               maximumEvents,
               maximumContentCharacters,
+              maximumContentTokens,
               leaseSeconds,
               generator,
               now,
@@ -832,7 +866,7 @@ export class MemoryService {
           if (!['processed', 'quarantined'].includes(result.status)) break;
         }
       }
-      const inputWaiting = chunkPolicy?.maximumCoreCharacters != null && inputBatches.at(-1)?.status === 'waiting'
+      const inputWaiting = chunkPolicy && inputBatches.at(-1)?.status === 'waiting'
         && !inputBatches.some(batch => ['processed', 'quarantined'].includes(batch.status));
       // Waiting for a new archive batch must not suspend durable work from
       // earlier batches. Empty queues already avoid generation at their owners.
@@ -847,10 +881,12 @@ export class MemoryService {
           retrievalContextGenerator,
           usageLedgerPath: this.paths.usageLedgerPath,
           maximumTasks,
-          minimumStructureMemories,
+          flushStructure: flushStructure && (inputBatches.length < maximumBatches
+            || !['processed', 'quarantined'].includes(inputBatches.at(-1)?.status)
+            || !repository.listInputEvents(this.agentId, { statuses: ['pending'], limit: 1 }).total),
           maximumStateRequests,
+          firstStageBatchOptions,
           maximumConsolidationRuns,
-          maximumRequestCharacters: this.defaults.ingestion.maximumRequestCharacters,
         }));
       } catch (error) {
         signal?.throwIfAborted();
@@ -918,7 +954,7 @@ export class MemoryService {
     return this.withRepository((repository) => {
       const items = [];
       for (const type of selectedTypes) {
-        const supportedStates = type === "relation"
+        const supportedStates = ['relation', 'state-promotion'].includes(type)
           ? states
           : states.filter((state) => state !== "revoked");
         if (!supportedStates.length) continue;
@@ -938,12 +974,15 @@ export class MemoryService {
             ? repository.listStructureProposals(this.agentId, {
               reviewStates: supportedStates,
               limit: maximum,
+              actionableOnly: true,
             })
             : type === "preference-state"
             ? repository.listPreferenceStateProposals(this.agentId, {
               reviewStates: supportedStates,
               limit: maximum,
             })
+            : type === 'state-promotion'
+            ? repository.listStatePromotionProposals(this.agentId, { reviewStates: supportedStates, limit: maximum })
             : type === "relation"
               ? repository.listRelationProposals(this.agentId, {
                 reviewStates: supportedStates,
@@ -987,6 +1026,8 @@ export class MemoryService {
           ? repository.getStructureProposal(this.agentId, id)
           : normalizedType === "preference-state"
           ? repository.getPreferenceStateProposal(this.agentId, id)
+          : normalizedType === 'state-promotion'
+          ? repository.getStatePromotionProposal(this.agentId, id)
           : normalizedType === "relation"
             ? repository.getRelationProposal(this.agentId, id)
             : repository.getMaintenanceTask(this.agentId, id)
@@ -1024,7 +1065,7 @@ export class MemoryService {
       });
       const pendingMaintenance = maintenance.tasks.filter((task) => task.status === "pending").length;
       const failedMaintenance = maintenance.tasks.filter((task) => task.status === "failed").length
-        + maintenance.consolidationRuns.failed;
+        + maintenance.consolidationRuns.failed + maintenance.consolidationRuns.incomplete;
       return {
         status: "ready",
         agentId: this.agentId,
@@ -1070,10 +1111,17 @@ export class MemoryService {
     const id = clean(proposalId);
     const normalizedAction = clean(action).toLowerCase();
     if (!id) throw new Error("resolveHighLevelProposal requires proposalId.");
-    if (!["accept", "dismiss"].includes(normalizedAction)) {
+    if (!["accept", "dismiss"].includes(normalizedAction) && !(normalizedType === 'state-promotion' && normalizedAction === 'revoke')) {
       throw new Error("High-level proposal action must be accept or dismiss.");
     }
     return this.withRepository((repository) => repository.transaction(() => {
+      if (normalizedType === 'state-promotion') {
+        const common = { agentId: this.agentId, proposalId: id, note: clean(reason) };
+        const resolution = normalizedAction === 'revoke'
+          ? revokeStatePromotionProposal(repository, { ...common, revokedBy: clean(actor) || 'human' })
+          : resolveStatePromotionProposal(repository, { ...common, action: normalizedAction, resolvedBy: clean(actor) || 'human' });
+        return { type: normalizedType, id, action: normalizedAction, resolution };
+      }
       if (normalizedType === 'event-continuity') {
         const resolution = resolveEventContinuityReview(repository, { agentId: this.agentId, taskId: id,
           action: normalizedAction, candidateMemoryId: clean(candidateMemoryId), actor: clean(actor) || 'human', reason: clean(reason) });
@@ -1339,7 +1387,7 @@ export class MemoryService {
       throw new Error("editMemory requires a patch object.");
     }
     return this.withRepository((repository) => repository.transaction(() => {
-      const preferenceTargets = repository.getInferredPreferenceTargets({ agentId: this.agentId, memoryIds: [id] });
+      const preferenceTargets = repository.getInferredPreferenceTargets({ agentId: this.agentId, memoryIds: [id], includeReported: true });
       const edited = repository.editMemoryManually({
         agentId: this.agentId,
         memoryId: id,
@@ -1367,7 +1415,7 @@ export class MemoryService {
     const id = clean(memoryId);
     if (!id) throw new Error("setMemoryDeleted requires memoryId.");
     return this.withRepository((repository) => repository.transaction(() => {
-      const preferenceTargets = repository.getInferredPreferenceTargets({ agentId: this.agentId, memoryIds: [id] });
+      const preferenceTargets = repository.getInferredPreferenceTargets({ agentId: this.agentId, memoryIds: [id], includeReported: true });
       const changed = repository.setMemoryDeleted({
         agentId: this.agentId,
         memoryId: id,
@@ -1385,7 +1433,7 @@ export class MemoryService {
           agentId: this.agentId,
           batchId: `manual-${deleted ? 'delete' : 'restore'}:${changed.id}:${changed.updated_at}`,
           memoryIds: [...new Set([id, ...(changed.eventContinuityInvalidatedMemoryIds || [])])],
-          ...(deleted ? { embeddingMemoryIds: [], followUpTaskTypes: ['event-continuity'], planConsolidation: false } : {}),
+          ...(deleted ? { embeddingMemoryIds: [], followUpTaskTypes: ['structure-proposal'], planConsolidation: false } : {}),
           requiredFollowUpEnqueue: true,
         }),
       };
@@ -1461,10 +1509,42 @@ export class MemoryService {
     }));
   }
 
+  prepareModelIntervention(userText, recentConversation, { sourceScope, signal } = {}) {
+    const prepare = query => this.withRepository(repository => {
+      const messages = [...recentConversation, { role: 'user', content: userText }]
+        .map(message => ({ ...message, text: message.content }));
+      const participants = collectExtractionActors(messages, this.companionIdentity());
+      const model = createExtractionPersonModel(repository, this.agentId, messages, participants);
+      const speaker = message => model.reference(resolveExtractionSpeaker(message, participants));
+      const codec = model.scope({ reality: 'real' }, messages);
+      return { material: { currentUserMessage: userText, currentSpeaker: speaker(messages.at(-1)),
+        recentConversation: recentConversation.map((message, index) => ({ ...message, speaker: speaker(messages[index]) })),
+        ...personModelTable(model) }, instruction: PERSON_MODEL_TEXT_INSTRUCTION,
+        decoded: query === undefined ? undefined : codec.renderText(codec.decodeText(query)) };
+    }, { readOnly: true, sourceScope, signal });
+    const prepared = prepare();
+    return { material: prepared.material, instruction: prepared.instruction, decode(query) {
+      const current = prepare(query);
+      if (JSON.stringify(current.material) !== JSON.stringify(prepared.material)) throw new Error('Intervention person evidence changed.');
+      return current.decoded;
+    } };
+  }
+
+  prepareModelReply(retrieval, { sourceScope, signal } = {}) {
+    const projection = createMemoryAnswerProjection({ memory: this, sourceScope, signal });
+    const maximum = retrieval.outputBudget?.maximumContextChars ?? this.defaults.retrieval.maximumContextChars;
+    const formatted = projection.project(retrieval.records || [], Math.max(0, maximum - (retrieval.guidance?.length || 0) - 2),
+      retrieval.personAt, retrieval.speakerEntityId);
+    const context = formatted.text ? [retrieval.guidance, formatted.text].filter(Boolean).join('\n\n') : retrieval.context || '';
+    return { context, instruction: Object.keys(formatted.people || {}).length ? projection.instruction : '',
+      decode: projection.decode, close: projection.close };
+  }
+
   async search(query, {
     now = new Date(),
+    time,
     anchors = [],
-    anchorSelection = {},
+    personEntityIds = [],
     queryPerspective = {},
     world = null,
     allowCrossWorld = false,
@@ -1510,22 +1590,26 @@ export class MemoryService {
       const resolvedQueryPerspective = {
         speakerRole: "user",
         speakerKey: this.defaults.primaryUserId,
-        speakerNames: [this.defaults.userName],
         addresseeRole: "agent",
         addresseeKey: this.defaults.companionId,
-        addresseeNames: [this.defaults.memoryOwner],
         ...providedQueryPerspective,
       };
+      for (const owner of ['speaker', 'addressee']) {
+        const role = resolvedQueryPerspective[owner + 'Role'];
+        const key = resolvedQueryPerspective[owner + 'Key'];
+        resolvedQueryPerspective[owner + 'Names'] ??= role === 'user' && key === this.defaults.primaryUserId
+          ? [this.defaults.userName] : role === 'agent' && key === this.defaults.companionId ? [this.defaults.memoryOwner] : [];
+      }
       const recallReactivationPolicy = normalizeRecallReactivationOptions(
         retrievalOptions.recallReactivation,
       );
-      if (sourceScope) sourceScope = this.withRepository(repository => assertEventSourceScope(repository, sourceScope, this.agentId), { readOnly: true });
       const result = await retrieveMemories({
         databasePath: this.paths.databasePath,
         agentId: this.agentId,
         query: text,
+        time,
         anchorMemoryIds: anchors,
-        anchorSelection,
+        personEntityIds,
         now: executionTime,
         embeddingProvider,
         usageLedgerPath: this.paths.usageLedgerPath,
@@ -1533,13 +1617,12 @@ export class MemoryService {
         world: worldScope,
         allowCrossWorld: Boolean(allowCrossWorld || requestedWorld.allowCrossWorld),
         options: retrievalOptions,
-        sourceScope,
+        sourceScope: sourceScope && currentEventSourceExecution().sourceScope,
         signal,
       });
       assertEventSourceExecutionCurrent();
       if ((!persistTrace && !reactivate) || !result.trace) return result;
       const persisted = this.withRepository((repository) => repository.transaction(() => {
-        if (sourceScope) assertEventSourceScope(repository, sourceScope, this.agentId);
         const storedTrace = persistTrace ? repository.recordRetrievalTrace(result.trace) : null;
         const reactivation = reactivate ? repository.applyRecallReactivation({
           agentId: this.agentId,
@@ -1593,7 +1676,7 @@ export class MemoryService {
   }
 
   analyzePendingState({
-    maxRequests = 10,
+    maxRequests = DEFAULT_MAXIMUM_STATE_REQUESTS,
     generator = this.providers.generator,
     embeddingProvider = this.providers.embedding,
     snapshotOptions = {},
@@ -1627,6 +1710,7 @@ export class MemoryService {
       repository,
       agentId: this.agentId,
       generator,
+      embeddingProvider: this.providers.embedding,
       maximumRuns,
       usageLedgerPath: this.paths.usageLedgerPath,
     }), { sourceScope, signal });

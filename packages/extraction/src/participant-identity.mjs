@@ -4,7 +4,7 @@ export const extractionParticipantNameKey = value => clean(value).normalize('NFK
 
 /** Host identities, not conversational guesses. Product inputs never add an
  * absent primary user; legacy two-party inputs retain their declared actors. */
-export function buildExtractionParticipants(messages, identity = {}) {
+export function collectExtractionActors(messages, identity = {}) {
   const records = new Map();
   const product = messages.some(message => message.eventSource);
   const ownerId = clean(identity.companionId || identity.agentId
@@ -38,13 +38,7 @@ export function buildExtractionParticipants(messages, identity = {}) {
     add('agent', ownerId, identity.companionName);
     add('user', clean(identity.primaryUserId), identity.primaryUserName);
   }
-  const participants = [...records.values()];
-  for (const [index, participant] of participants.entries()) {
-    participant.name ||= '未命名人物';
-    participant.ref = `P${index + 1}`;
-    participant.displayName = participant.name;
-  }
-  return participants;
+  return [...records.values()].map(participant => ({ ...participant, name: participant.name || '未命名人物' }));
 }
 
 export function resolveExtractionParticipant(name, participants = []) {
@@ -70,9 +64,8 @@ export function resolveExtractionSpeaker(message, participants) {
 export function resolveExtractionActor({ ref, role, key, name, status }, identity = {}) {
   const participants = identity.participants || [];
   if (ref) {
-    const person = participants.find(person => person.ref === ref);
-    if (!person) throw new Error(`未知人物引用：${ref}。`);
-    return { role: person.actorRole, key: person.actorKey, name: person.name, status: 'bound' };
+    if (!identity.personModel) throw new RangeError('未知人物引用。请使用该请求的 people 表。');
+    return identity.personModel.actor(ref);
   }
   if (role === 'world' || role === 'unknown') return { role, key: '', name: clean(name), status: 'scope' };
   if (role === 'shared') return { role, key: clean(key) || (!identity.eventSourceIdentity && identity.primaryUserId

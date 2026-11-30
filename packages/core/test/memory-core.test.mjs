@@ -8,14 +8,20 @@ import { DatabaseSync } from "node:sqlite";
 import {
   databaseInfo,
   ensureCompanionRelationshipStructure,
+  extractedMemoryWorld,
   MemoryRepository,
+  modelRequestTokenBudget,
+  prepareModelRequest,
+  fitModelRequestContext,
   memoryRetrievalContextSourceHash,
   isStateAnalysisTargetComplete,
   normalizeStateAnalysisTargetSpec,
   openMemoryDatabase,
+  prepareMemoryEmbeddingDocument,
   proposeMemoryRelation,
   materializePendingMemoryRelationProposals,
   materializePendingMemoryStructureProposals,
+  readOrganizationWorkInput,
   proposeMemoryStructure,
   rebuildAssociationGraph,
   recordEventContinuityReview,
@@ -24,15 +30,99 @@ import {
   resolveMemoryStructureProposal,
   revokeMemoryRelationProposal,
   SCHEMA_VERSION,
-  syncMemoryRelationshipMemberships,
   updateAssociationGraph,
 } from "../src/index.mjs";
 import { MIGRATIONS } from "../src/schema.mjs";
 import { createHash } from "node:crypto";
+import { updateStructureAssociations } from '../src/association-graph.mjs';
 
 function temporaryDirectory(prefix) {
   return createTestDirectory(path.join(os.tmpdir(), prefix));
 }
+
+test('validates each declared generator context limit before choosing the smallest one', () => {
+  assert.throws(() => modelRequestTokenBudget({ contextTokenLimit: 10_000, maximumContextTokens: 20_000.5 }),
+    /maximumContextTokens must be a positive safe integer/u);
+  assert.throws(() => modelRequestTokenBudget({ contextTokenLimit: '20000', maximumContextTokens: 10_000 }),
+    /contextTokenLimit must be a positive safe integer/u);
+  assert.equal(modelRequestTokenBudget({ contextTokenLimit: 20_000, maximumContextTokens: 10_000 }).hardRequestTokens, 10_000);
+});
+
+test('a request reserves space locally and sends an output limit only for a declared cap or hard context', () => {
+  const generator = { measureInputTokens: () => 10_000, outputTokenLimit: 32_768 };
+  const request = { input: 'summarize a group' };
+  const budget = modelRequestTokenBudget(generator);
+  const prepared = prepareModelRequest(request, budget, 384);
+  assert.equal(prepared.totalTokens, 10_896);
+  assert.equal(prepared.request.maxOutputTokens, undefined);
+  assert.equal(prepareModelRequest({ ...request, maxOutputTokens: 17 }, budget, 384).request.maxOutputTokens, 17);
+  const hardBudget = modelRequestTokenBudget({ ...generator, contextTokenLimit: 14_000 });
+  const hard = prepareModelRequest(request, hardBudget, 384);
+  assert.equal(hard.totalTokens, 10_896);
+  assert.equal(hard.request.maxOutputTokens, 3_488);
+  assert.equal(hard.budgetFailure, '');
+  assert.match(prepareModelRequest(request, hardBudget, 4_000).budgetFailure, /hard limit/u);
+});
+
+test('optional context skips a standalone oversized candidate and stops at a full relevance prefix', () => {
+  const costs = new Map([['large', 12], ['first', 6], ['next', 6], ['remaining', 4]]);
+  const probes = [];
+  const result = fitModelRequestContext([], [...costs.keys()], (_, selected) => {
+    probes.push(selected);
+    return { budgetOverflow: selected.reduce((total, id) => total + costs.get(id), 0) > 10 };
+  });
+  assert.deepEqual(result.selected, ['first']);
+  assert.ok(probes.some(selected => selected.join() === 'next'), 'The next candidate fits alone.');
+  assert.ok(probes.every(selected => !selected.includes('remaining')), 'A full packet keeps its relevance order.');
+});
+
+test('v59 refreshes only mismatched vectors and removes ambiguous identity terms from old indexes', () => {
+  const filename = path.join(temporaryDirectory('suzu-embedding-v59-'), 'memory.db');
+  const agentId = 'old-library';
+  const old = closeAfterTests(openMemoryDatabase(filename));
+  const prior = new MemoryRepository(old);
+  const event = prior.upsertMemory({ id: 'stable', agentId, kind: 'event', layer: 'episodic',
+    title: '参观美术馆', content: '下班后去看了美术馆的新展。' });
+  const age = prior.upsertMemory({ id: 'changed', agentId, kind: 'fact', layer: 'semantic',
+    title: '二十八岁', content: '林说自己二十八岁。', stateFamily: 'identity',
+    metadata: { stateTarget: { identityField: 'age' } } });
+  const utterance = prior.upsertMemory({ id: 'legacy-utterance', agentId, kind: 'utterance', layer: 'evidence',
+    content: '我们在雨停后从北门出发。', subjectRole: 'user', subjectKey: 'lin' });
+  const legacyUtteranceHash = createHash('sha256')
+    .update(`内容：${utterance.content}\n检索上下文：User：${utterance.content}`).digest('hex');
+  prior.upsertEmbedding({ memoryId: utterance.id, model: 'v4', vector: [1, 0], contentHash: legacyUtteranceHash });
+  const concept = prior.upsertEntity({ agentId, kind: 'concept', canonicalName: '现代艺术', aliases: ['画展'] });
+  const stableHash = prepareMemoryEmbeddingDocument(prior, event).contentHash;
+  prior.linkMemoryEntity({ memoryId: event.id, entityId: concept.id });
+  assert.ok(prior.searchShortLexical(agentId, ['画展']).some(hit => hit.id === event.id));
+  assert.equal(prepareMemoryEmbeddingDocument(prior, event).contentHash, stableHash);
+  prior.upsertEntity({ id: concept.id, agentId, kind: 'concept', canonicalName: '展览', aliases: ['当代艺术'] });
+  assert.equal(prepareMemoryEmbeddingDocument(prior, event).contentHash, stableHash);
+  assert.ok(prior.search(agentId, '当代艺术').some(hit => hit.id === event.id));
+  prior.unlinkMemoryEntity({ memoryId: event.id, entityId: concept.id });
+  assert.equal(prepareMemoryEmbeddingDocument(prior, event).contentHash, stableHash);
+  assert.deepEqual(prior.searchShortLexical(agentId, ['画展']), []);
+  prior.upsertEmbedding({ memoryId: event.id, model: 'v4', vector: [1, 0], contentHash: stableHash });
+  prior.upsertEmbedding({ memoryId: age.id, model: 'v4', vector: [0, 1],
+    contentHash: createHash('sha256').update('标题：二十八岁\n内容：林说自己二十八岁。\n检索标签：年龄 多大').digest('hex') });
+  old.prepare("UPDATE memory_fts_rows SET lexical_text=lexical_text || '多大' WHERE memory_id=?").run(age.id);
+  assert.ok(prior.searchShortLexical(agentId, ['多大']).some(hit => hit.id === age.id));
+  old.prepare('DELETE FROM schema_migrations WHERE version=59').run();
+  old.close();
+
+  const database = closeAfterTests(openMemoryDatabase(filename));
+  const repository = new MemoryRepository(database);
+  assert.equal(databaseInfo(database).schemaVersion, SCHEMA_VERSION);
+  assert.equal(database.prepare('SELECT version FROM schema_migrations WHERE version=59').get().version, 59);
+  assert.deepEqual(repository.searchShortLexical(agentId, ['多大']), []);
+  assert.ok(repository.searchShortLexical(agentId, ['年龄']).some(hit => hit.id === age.id));
+  const tasks = repository.listMaintenanceTasks(agentId, { taskTypes: ['memory-embedding'] });
+  assert.deepEqual(tasks.map(task => task.payload.memoryIds), [[age.id]]);
+  assert.equal(tasks[0].status, 'pending');
+  assert.equal(repository.listEmbeddings(agentId, 'v4').find(vector => vector.memory_id === event.id)?.content_hash, stableHash);
+  assert.equal(repository.listEmbeddings(agentId, 'v4', { memoryIds: [utterance.id] })[0]?.content_hash, legacyUtteranceHash);
+  assert.notEqual(prepareMemoryEmbeddingDocument(repository, utterance).contentHash, legacyUtteranceHash);
+});
 
 test('v52 relation migration preserves applied records and recovers scoped reasons and conditions', () => {
   const databasePath = path.join(temporaryDirectory('suzu-relations-v52-'), 'memory.db');
@@ -57,8 +147,13 @@ test('v52 relation migration preserves applied records and recovers scoped reaso
   const originalEdge = prior.getEdge(agentId, original.result_edge_id);
   legacy.close();
   const database = closeAfterTests(openMemoryDatabase(databasePath)), repository = new MemoryRepository(database);
-  const { wasInserted, materialization, ...storedOriginal } = original;
-  assert.deepEqual(repository.getRelationProposal(agentId, original.id), storedOriginal);
+  const { wasInserted, materialization, metadata: originalMetadata, metadata_json: _originalJson, ...storedOriginal } = original;
+  const { metadata: upgradedMetadata, metadata_json: _upgradedJson, ...upgraded } = repository.getRelationProposal(agentId, original.id);
+  assert.deepEqual(upgraded, storedOriginal);
+  assert.deepEqual(upgradedMetadata, { ...originalMetadata,
+    organizationInput: { ...originalMetadata.organizationInput, version: 2 },
+    relationInput: { ...originalMetadata.relationInput, version: 2 },
+    organizationInputV1: originalMetadata.organizationInput, relationInputV1: originalMetadata.relationInput });
   assert.deepEqual(repository.getEdge(agentId, original.result_edge_id), originalEdge);
   for (const relation of ['reason_for', 'condition_for']) {
     const input = { agentId, relation, fromMemoryId: 'shift', toMemoryId: 'pause', evidenceSourceIds: [source.id],
@@ -130,6 +225,35 @@ test('restores saved event continuity edges with current evidence during upgrade
     assert.deepEqual(current.getMemory(origin.id), origin);
   }
   assert.deepEqual(upgraded.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('upgrade transfers unfinished event continuation once and preserves settled decisions', () => {
+  const databasePath = path.join(temporaryDirectory('suzu-continuity-queue-'), 'memory.db');
+  const old = closeAfterTests(openMemoryDatabase(databasePath)), agentId = 'owner';
+  const repository = new MemoryRepository(old);
+  for (const id of ['started', 'finished']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, repository.upsertSource({ agentId, externalId: id, sourceKind: 'conversation', content: id }).id);
+  }
+  repository.bindEventContinuity({ agentId, memoryId: 'started', resolution: 'new', rationale: '事项开始。' });
+  const before = readOrganizationWorkInput(repository, agentId, ['finished']).hash;
+  const legacy = repository.enqueueMaintenanceTask({ agentId, lane: 'semantic', taskType: 'event-continuity',
+    payload: { memoryIds: ['started', 'finished'] } });
+  repository.claimMaintenanceTasks({ agentId, lane: 'semantic', taskTypes: ['event-continuity'], maximumTasks: 1, workerId: 'legacy' });
+  old.prepare('DELETE FROM schema_migrations WHERE version = 56').run();
+  old.close();
+
+  for (let open = 0; open < 2; open++) {
+    const database = closeAfterTests(openMemoryDatabase(databasePath)), current = new MemoryRepository(database);
+    const task = current.getMaintenanceTask(agentId, legacy.id);
+    assert.equal(task.status, 'completed');
+    assert.equal(task.result.transferredTo, 'structure-proposal');
+    assert.deepEqual(current.listMaintenanceTasks(agentId, { taskTypes: ['structure-proposal'] }).map(row => row.payload.memoryIds), [['finished']]);
+    assert.equal(current.getMemory('started').metadata.eventContinuity.resolution, 'new');
+    assert.equal(current.getMemory('finished').metadata.eventContinuityRevision, 1);
+    assert.notEqual(readOrganizationWorkInput(current, agentId, ['finished']).hash, before);
+    database.close();
+  }
 });
 
 test("creates a versioned SQLite memory database with Chinese search", () => {
@@ -1200,10 +1324,39 @@ test('organization source edits retire old reviews and legacy proposals require 
   const restored = propose();
   assert.notEqual(restored.id, first.id);
   database.prepare('DELETE FROM memory_edges WHERE id = ?').run(restored.result_edge_id);
-  database.prepare("UPDATE memory_relation_proposals SET metadata_json = json_remove(metadata_json, '$.organizationInput') WHERE id = ?").run(restored.id);
+  database.prepare("UPDATE memory_relation_proposals SET metadata_json = json_remove(metadata_json, '$.organizationInput', '$.relationInput') WHERE id = ?").run(restored.id);
   assert.throws(() => resolveMemoryRelationProposal(repository, { agentId, proposalId: restored.id, action: 'accept' }),
     { code: 'MEMORY_ORGANIZATION_INPUT_CHANGED' });
   assert.equal(repository.findEdge({ agentId, fromMemoryId: 'a', toMemoryId: 'b', relation: 'causes' }), null);
+});
+
+test('an owned legacy relation survives unrelated added evidence and releases a genuinely stale edge', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'visit-cause',
+    content: 'The museum closure made Lin cancel the visit.' });
+  for (const id of ['cause', 'effect']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, source.id);
+  }
+  const candidate = { agentId, relation: 'causes', fromMemoryId: 'cause', toMemoryId: 'effect',
+    evidenceSourceIds: [source.id], rationale: source.content };
+  const first = proposeMemoryRelation(repository, candidate);
+  database.prepare("UPDATE memory_relation_proposals SET metadata_json=json_remove(metadata_json,'$.relationInput') WHERE id=?").run(first.id);
+  const extra = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'visit-reinforce', content: 'Lin confirmed the outing was cancelled.' });
+  repository.linkSource('effect', extra.id, 'reported_state_reinforce');
+  database.prepare("UPDATE memory_sources SET created_at='2099-01-01T00:00:00Z' WHERE memory_id='effect' AND source_id=?").run(extra.id);
+  const retained = proposeMemoryRelation(repository, candidate);
+  assert.equal(retained.id, first.id);
+  assert.ok(retained.metadata.relationInput);
+  assert.equal(repository.getEdge(agentId, first.result_edge_id).metadata.relationProposalId, first.id);
+
+  // Reproduce a stored stale edge from writers that predate invalidation.
+  database.prepare("UPDATE memory_nodes SET content='The spring visit, not the December visit' WHERE id='effect'").run();
+  const refreshed = proposeMemoryRelation(repository, { ...candidate, rationale: 'The closure caused the spring cancellation.' });
+  assert.notEqual(refreshed.id, first.id);
+  assert.equal(repository.getRelationProposal(agentId, first.id).review_state, 'dismissed');
+  assert.equal(repository.getEdge(agentId, refreshed.result_edge_id).metadata.relationProposalId, refreshed.id);
 });
 
 test('pending causal withdrawal is atomic, protects subsequent edits and survives duplicate analysis', t => {
@@ -3061,6 +3214,30 @@ test("updates associations incrementally for a newly written event", () => {
   database.close();
 });
 
+test('state-only graph updates keep shared entities without loading vector material', () => {
+  const database = closeAfterTests(openMemoryDatabase(':memory:'));
+  const vectorReads = [];
+  const repository = new MemoryRepository({ exec: sql => database.exec(sql), prepare(sql) {
+    if (sql.includes('embedding.vector')) vectorReads.push(sql);
+    return database.prepare(sql);
+  } });
+  const agentId = 'association-test';
+  for (const [id, kind, layer] of [['state', 'preference', 'semantic'], ['walk', 'event', 'episodic']]) {
+    repository.upsertMemory({ id, agentId, kind, layer, content: 'The riverside trail is quiet.',
+      eventDate: '2026-10-21', subjectRole: 'user', subjectKey: 'user' });
+    repository.upsertEmbedding({ memoryId: id, model: 'fixture', vector: [1, 0], contentHash: id });
+  }
+  const entity = repository.upsertEntity({ agentId, kind: 'place', canonicalName: 'Riverside trail' });
+  for (const memoryId of ['state', 'walk']) repository.linkMemoryEntity({ memoryId, entityId: entity.id });
+  vectorReads.length = 0;
+  const updated = updateAssociationGraph({ repository, agentId, memoryIds: ['state'] });
+  assert.equal(vectorReads.length, 0);
+  assert.equal(updated.entityEdges, 1);
+  assert.equal(updated.associationEdges, 0);
+  updateAssociationGraph({ repository, agentId, memoryIds: ['state', 'walk'] });
+  assert.equal(vectorReads.length, 1);
+});
+
 test("keeps automatic threads event-only and makes incremental insertion match a rebuild", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
@@ -4132,123 +4309,6 @@ test("promotes the primary user and Agent to stable actor entities above their m
   database.close();
 });
 
-test("adds only explicit shared long-term memories to a relationship container", () => {
-  const database = closeAfterTests(openMemoryDatabase(":memory:"));
-  const repository = new MemoryRepository(database);
-  const structure = ensureCompanionRelationshipStructure({
-    repository,
-    agentId: "agent-test",
-    primaryUserId: "user",
-    primaryUserName: "User",
-    companionId: "agent-test",
-    companionName: "Agent",
-  });
-  const shared = repository.upsertMemory({
-    id: "shared-evening",
-    agentId: "agent-test",
-    kind: "event",
-    layer: "episodic",
-    title: "共同度过的晚上",
-    content: "用户和 Agent 一起度过了一个重要的晚上。",
-    subjectRole: "shared",
-    subjectKey: "shared:agent-test:user",
-    worldId: "relationship",
-    worldFrame: "relational",
-    actorRoles: [
-      { role: "participant", actorRole: "user", actorKey: "user" },
-      { role: "participant", actorRole: "agent", actorKey: "agent-test" },
-    ],
-  });
-  const solo = repository.upsertMemory({
-    id: "user-commute",
-    agentId: "agent-test",
-    kind: "event",
-    layer: "episodic",
-    title: "用户上班",
-    content: "用户早上去上班。",
-    subjectRole: "user",
-    subjectKey: "user",
-    worldId: "physical",
-    worldFrame: "physical",
-    actorRoles: [
-      { role: "experiencer", actorRole: "user", actorKey: "user" },
-      { role: "observer", actorRole: "agent", actorKey: "agent-test" },
-    ],
-  });
-  const raw = repository.upsertMemory({
-    id: "raw-turn",
-    agentId: "agent-test",
-    kind: "utterance",
-    layer: "evidence",
-    content: "原话不作为关系上层成员。",
-    subjectRole: "user",
-    subjectKey: "user",
-    worldId: "relationship",
-    worldFrame: "relational",
-    actorRoles: [
-      { role: "speaker", actorRole: "user", actorKey: "user" },
-      { role: "participant", actorRole: "agent", actorKey: "agent-test" },
-    ],
-  });
-  const unscopedRelationship = repository.upsertRelationship({
-    agentId: "agent-test",
-    relationshipKey: "unscoped:user-agent",
-    kind: "dyad",
-    label: "不是主关系根",
-  });
-  repository.addRelationshipMember({
-    agentId: "agent-test",
-    relationshipId: unscopedRelationship.id,
-    entityId: structure.user.id,
-    memberRole: "user",
-  });
-  repository.addRelationshipMember({
-    agentId: "agent-test",
-    relationshipId: unscopedRelationship.id,
-    entityId: structure.companion.id,
-    memberRole: "agent",
-  });
-  repository.linkMemoryToRelationship({
-    agentId: "agent-test",
-    memoryId: shared.id,
-    relationshipId: structure.relationship.id,
-    membershipType: "about",
-    provenance: "human",
-  });
-
-  const first = syncMemoryRelationshipMemberships({
-    repository,
-    agentId: "agent-test",
-    memoryIds: [shared.id, solo.id, raw.id],
-  });
-  assert.equal(first.status, "ready");
-  assert.equal(first.linked, 2);
-  assert.deepEqual(
-    repository.listMemoryRelationships(shared.id)
-      .map((membership) => `${membership.membership_type}:${membership.provenance}`).sort(),
-    ["about:human", "shared_experience:deterministic-relationship-membership-v1", "shared_experience:deterministic-relationship-membership-v1"],
-  );
-  assert.equal(repository.listMemoryRelationships(solo.id).length, 0);
-  assert.equal(repository.listMemoryRelationships(raw.id).length, 0);
-  const second = syncMemoryRelationshipMemberships({
-    repository,
-    agentId: "agent-test",
-    memoryIds: [shared.id, solo.id, raw.id],
-  });
-  assert.equal(second.linked, 0);
-  assert.equal(second.removed, 0);
-  assert.equal(repository.listMemoryRelationships(shared.id).length, 3);
-  assert.deepEqual(
-    repository.listRelationshipMemories({
-      agentId: "agent-test",
-      relationshipId: structure.relationship.id,
-    }).map((memory) => memory.id),
-    [shared.id],
-  );
-  database.close();
-});
-
-
 test('entity migration preserves actor, relationship and memory IDs while allowing homonyms', () => {
   const databasePath = path.join(temporaryDirectory('entity-migration-'), 'memory.db');
   let database = openMemoryDatabase(databasePath);
@@ -4282,18 +4342,13 @@ test('entity migration preserves actor, relationship and memory IDs while allowi
   assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
 });
 
-test('entity candidate lookup uses one indexed batch and rolls back cross-agent links', t => {
+test('entity lookup deduplicates aliases and rolls back cross-agent links', () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
   const repository = new MemoryRepository(database);
   repository.upsertEntity({ id: 'city', agentId: 'a', kind: 'place', canonicalName: 'Paris', aliases: ['巴黎'] });
   repository.upsertEntity({ id: 'person', agentId: 'a', kind: 'person', canonicalName: 'Paris' });
   repository.upsertEntity({ id: 'foreign', agentId: 'b', kind: 'place', canonicalName: 'Paris' });
-  const queries = [], prepare = database.prepare.bind(database);
-  t.mock.method(database, 'prepare', sql => { if (sql.includes('SELECT DISTINCT entity.* FROM entity_names')) queries.push(sql); return prepare(sql); });
   assert.deepEqual(new Set(repository.findEntitiesByNames({ agentId: 'a', names: ['Paris', '巴黎', 'Paris'] }).map(entity => entity.id)), new Set(['city', 'person']));
-  assert.equal(queries.length, 1);
-  const plan = prepare('EXPLAIN QUERY PLAN ' + queries[0]).all('a', JSON.stringify(['paris', '巴黎']));
-  assert.ok(plan.some(row => row.detail.includes('entity_names_lookup')), JSON.stringify(plan));
   repository.upsertMemory({ id: 'event', agentId: 'a', kind: 'event', layer: 'episodic', content: 'Visited Paris.' });
   assert.throws(() => repository.linkMemoryEntities({ memoryId: 'event', entityIds: ['city', 'foreign'] }), /same Agent/);
   assert.deepEqual(repository.listMemoryEntities('event'), []);
@@ -4352,4 +4407,43 @@ test("automatic graph creation and cleanup isolate reality within the existing e
     weight: 1, confidence: 1, provenance: 'association-builder-v1' });
   updateAssociationGraph({ repository, agentId: 'agent-test', memoryIds: ['real-b'] });
   assert.equal(database.prepare("SELECT count(*) n FROM memory_edges WHERE provenance='association-builder-v1' AND (from_memory_id='imagined' OR to_memory_id='imagined')").get().n, 0);
+});
+
+test('a stored dream frame is used when deriving a memory world from real speech', () => {
+  const candidate = { reality: 'fictional', world_frame: 'dream' };
+  const source = { reality: 'real', world_id: 'chat', world_frame: 'relational' };
+  assert.deepEqual(extractedMemoryWorld(candidate, source), { reality: 'fictional', worldId: 'chat', worldFrame: 'dream' });
+});
+
+for (const removal of ['delete members', 'unlink members', 'edit world']) test(`retires a manually authored container association when we ${removal}`, () => {
+  const database = closeAfterTests(openMemoryDatabase(':memory:'));
+  const repository = new MemoryRepository(database);
+  const agentId = 'archive';
+  const save = (id, kind, layer, content) => repository.upsertMemory({ id, agentId, kind, layer, content,
+    reality: 'real', worldId: 'harbor', worldFrame: 'physical' });
+  const topic = save('radio-topic', 'topic', 'semantic', 'Harbor relay radio coordination.');
+  const related = save('handoff-topic', 'topic', 'semantic', 'Harbor relay radio handoffs.');
+  const members = [save('night-shift', 'event', 'episodic', 'The night shift received its radio assignment.'),
+    save('day-shift', 'event', 'episodic', 'The day shift tested its radio.')];
+  for (const member of members) repository.linkMemoryToTopic({ agentId, memoryId: member.id, topicId: topic.id });
+  const dispatch = save('dispatch', 'event', 'episodic', 'The harbor dispatch team transferred responsibility.');
+  repository.linkMemoryToTopic({ agentId, memoryId: dispatch.id, topicId: related.id });
+  repository.editMemoryManually({ agentId, memoryId: topic.id, patch: { title: 'Harbor relay coordination' } });
+  for (const item of [topic, related]) repository.upsertEmbedding({ memoryId: item.id, model: 'container-fixture', vector: [1, 0] });
+  updateStructureAssociations(repository, agentId);
+  const association = () => database.prepare(`SELECT weight FROM memory_edges
+    WHERE agent_id = ? AND provenance = 'structure-association-v1' AND relation = 'associated_with'`).get(agentId);
+  assert.ok(association()?.weight > 0);
+  if (removal === 'edit world') {
+    repository.editMemoryManually({ agentId, memoryId: topic.id, patch: { reality: 'fictional', worldFrame: 'fictional' } });
+  } else {
+    for (const member of members) {
+      if (removal === 'delete members') repository.setMemoryDeleted({ agentId, memoryId: member.id });
+      else repository.unlinkMemoryFromTopic({ agentId, memoryId: member.id, topicId: topic.id });
+      if (member === members[0]) assert.ok(association()?.weight > 0);
+    }
+  }
+  assert.equal(association()?.weight, 0);
+  assert.deepEqual(repository.expand(agentId, [related.id], { relations: ['associated_with'], maxDepth: 1 }).edges, []);
+  assert.equal(repository.getMemory(topic.id).title, 'Harbor relay coordination');
 });

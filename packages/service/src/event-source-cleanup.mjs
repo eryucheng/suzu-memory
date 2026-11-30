@@ -104,12 +104,6 @@ function savePreferenceRecalculation(repository, job, failures) {
     { ...job.result, pendingPreferenceTargets });
 }
 
-export function clearReconciledPreferenceTargets(repository, agentId, failures) {
-  const rows = repository.database.prepare(`SELECT id FROM memory_event_source_cleanups
-    WHERE agent_id=? AND phase='complete' AND json_array_length(result_json, '$.pendingPreferenceTargets')>0`).all(agentId);
-  for (const { id } of rows) savePreferenceRecalculation(repository, getEventSourceCleanup(repository, agentId, id), failures);
-}
-
 function finishPreferenceRecalculation(memory, repository, job) {
   if (!job.result.pendingPreferenceTargets?.length) return job;
   const state = eventSourceState(repository, job.scope);
@@ -171,7 +165,8 @@ export function eraseMemoryEventSources(memory, { id, scope, onProgress = () => 
 }
 export function recoverMemoryEventSourceCleanups(memory, repository) {
   const rows = repository.database.prepare(`SELECT id,scope_json FROM memory_event_source_cleanups
-    WHERE agent_id=? AND phase<>'complete' ORDER BY created_at,id`).all(memory.agentId);
+    WHERE agent_id=? AND (phase<>'complete' OR json_array_length(result_json,'$.pendingPreferenceTargets')>0)
+    ORDER BY created_at,id`).all(memory.agentId);
   if (rows.length) ownedPath(memory, memory.paths.databasePath);
   return rows.map(row => finish(memory, repository,
     beginEventSourceCleanup(repository, { agentId: memory.agentId, id: row.id, scope: JSON.parse(row.scope_json) })));

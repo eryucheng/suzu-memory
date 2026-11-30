@@ -3,6 +3,27 @@ import test from "node:test";
 
 import { createOpenAiCompatibleStructuredGenerator } from "../src/index.mjs";
 
+test('cached token measurement is exact across schema and system changes', () => {
+  for (const type of ['openai-compatible', 'anthropic-compatible']) {
+    const generator = createOpenAiCompatibleStructuredGenerator({ connection: { type, model: 'fixture',
+      baseUrl: 'https://fixture.test', apiKey: 'fixture', structuredOutputMode: 'strict-tool' } });
+    const request = { systemPrompt: 'Read the evidence.', input: 'One item.',
+      schema: { type: 'object', properties: { answer: { type: 'string' } }, required: [] } };
+    const receipts = [];
+    const count = text => { receipts.push(text); return [...text].length; };
+    const measure = () => generator.measureInputTokens(request, count, { cacheStableText: true });
+    assert.equal(measure(), generator.measureInputTokens(request, text => [...text].length));
+    receipts.length = 0;
+    measure();
+    assert.deepEqual(receipts, [request.input]);
+    request.schema.properties.answer.description = 'Use the source wording.';
+    request.systemPrompt = 'Read the source before answering.';
+    assert.equal(measure(), generator.measureInputTokens(request, text => [...text].length));
+    assert.ok(receipts.some(text => text.includes(request.systemPrompt)));
+    assert.ok(receipts.some(text => text.includes(request.schema.properties.answer.description)));
+  }
+});
+
 function response(payload, { status = 200, headers = {} } = {}) {
   const body = typeof payload === "string" ? payload : JSON.stringify(payload);
   return {
@@ -13,6 +34,30 @@ function response(payload, { status = 200, headers = {} } = {}) {
     json: async () => payload,
   };
 }
+
+test('the provider reports interrupted success bodies as network errors and never retries 501', async () => {
+  let calls = 0;
+  const makeGenerator = fetchImpl => createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://api.example.test/v1', model: 'fixture', apiKey: 'fixture',
+      maximumTransportAttempts: 2, transportRetryDelayMs: 0 },
+    fetchImpl,
+  });
+  const interrupted = makeGenerator(async () => {
+    calls++;
+    return { ...response({}), text: async () => { throw new Error('Body stream closed.'); } };
+  });
+  await assert.rejects(interrupted({ input: 'evidence' }), error =>
+    error.diagnostics.kind === 'network' && error.diagnostics.status === 200 && error.transportAttempts === 2);
+  assert.equal(calls, 2);
+
+  calls = 0;
+  const unsupported = makeGenerator(async () => {
+    calls++;
+    return response({ error: { message: 'Endpoint unavailable.' } }, { status: 501 });
+  });
+  await assert.rejects(unsupported({ input: 'evidence' }), /501/u);
+  assert.equal(calls, 1);
+});
 
 test('generation timeout covers response bodies and retries with a fresh request deadline', async () => {
   for (const maximumTransportAttempts of [1, 2]) {
@@ -76,21 +121,22 @@ test('caller cancellation stops response reads and every transport retry wait', 
   }
 });
 
-test('output truncation is a typed failure with usage and is not repeated as a transport retry', async () => {
+for (const explicitLimit of [undefined, 17]) test(`output truncation is a typed failure without a transport retry at ${explicitLimit ?? 'the provider default'}`, async () => {
   let calls = 0;
+  const maximum = explicitLimit ?? 32_768;
   const generate = createOpenAiCompatibleStructuredGenerator({
     connection: { baseUrl: 'https://api.example.test/v1', model: 'fixture', apiKey: 'secret' },
     maxOutputTokens: 32768,
     fetchImpl: async (_url, options) => {
       calls++;
-      assert.equal(JSON.parse(options.body).max_tokens, 32768);
-      return response({ id: 'truncated', model: 'fixture', usage: { prompt_tokens: 20, completion_tokens: 32768 },
+      assert.equal(JSON.parse(options.body).max_tokens, maximum);
+      return response({ id: 'truncated', model: 'fixture', usage: { prompt_tokens: 20, completion_tokens: maximum },
         choices: [{ finish_reason: 'length', message: { content: '{"memories":[' } }] });
     },
   });
-  await assert.rejects(generate({ input: 'source' }), error => error.code === 'MAX_TOKENS'
-    && error.usage.completion_tokens === 32768 && error.requestId === 'truncated'
-    && error.diagnostics.maxOutputTokens === 32768);
+  await assert.rejects(generate({ input: 'source', maxOutputTokens: explicitLimit }), error => error.code === 'MAX_TOKENS'
+    && error.usage.completion_tokens === maximum && error.requestId === 'truncated'
+    && error.diagnostics.maxOutputTokens === maximum);
   assert.equal(calls, 1);
 });
 
@@ -104,6 +150,21 @@ test('a malformed completed output retains the provider usage for failure accoun
     && error.model === 'fixture' && /有效 JSON/u.test(error.message));
 });
 
+test('a truncated reply preserves complete results when the task opts in', async () => {
+  const entry = { id: 'valid', explanation: 'A quoted "value" and a closing bracket ] in a string' };
+  const content = '{"results":[' + JSON.stringify(entry) + ',{"id":';
+  const generate = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://api.example.test', model: 'fixture', apiKey: 'secret' },
+    fetchImpl: async () => response({ id: 'partial-results', usage: { total_tokens: 37 },
+      choices: [{ finish_reason: 'length', message: { content } }] }),
+  });
+  const request = { input: 'evidence', schema: { type: 'object' } };
+  await assert.rejects(generate(request), error => error.code === 'MAX_TOKENS' && error.usage.total_tokens === 37);
+  const result = await generate({ ...request, allowPartialOutput: true });
+  assert.deepEqual(result.output, { results: [entry] });
+  assert.equal(result.metadata.outputTruncated, true);
+});
+
 test("OpenAI-compatible generator requests JSON and returns the shared generator envelope", async () => {
   let request = null;
   const generate = createOpenAiCompatibleStructuredGenerator({
@@ -114,7 +175,10 @@ test("OpenAI-compatible generator requests JSON and returns the shared generator
       model: "deepseek-chat",
       apiKey: "secret",
       extraHeaders: { "X-Evaluation": "header-pass-through", Authorization: "must-not-override" },
+      structuredOutputMode: "strict-tool",
       extraBody: {
+        tools: [{ type: "function" }],
+        tool_choice: "required",
         thinking: { type: "disabled" },
         model: "must-not-override",
       },
@@ -141,13 +205,14 @@ test("OpenAI-compatible generator requests JSON and returns the shared generator
   assert.equal(request.body.model, "deepseek-chat");
   assert.deepEqual(request.body.thinking, { type: "disabled" });
   assert.deepEqual(request.body.response_format, { type: "json_object" });
-  assert.match(request.body.messages[0].content, /JSON Schema/u);
+  assert.equal(request.body.tools, undefined);
+  assert.equal(request.body.tool_choice, undefined);
+  assert.deepEqual(JSON.parse(request.body.messages[0].content.split('\n').at(-1)), { type: "object", required: ["analyses"] });
   assert.deepEqual(result.output, { analyses: [] });
   assert.deepEqual(result.usage, { prompt_tokens: 12, completion_tokens: 4 });
   assert.equal(result.model, "deepseek-chat");
   assert.equal(result.requestId, "request-1");
   assert.equal(result.metadata.provider, "DeepSeek");
-  assert.equal(generate.supportsCombinedStateAnalysis, true);
   assert.equal(generate.supportsCombinedConsolidation, true);
 });
 
@@ -169,63 +234,7 @@ test("DashScope saved base URL uses its OpenAI-compatible text endpoint", async 
   assert.equal(requestedUrl, "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
 });
 
-test("strict tool mode uses a fixed result tool across schema versions", async () => {
-  let request = null;
-  const schema = {
-    type: "object",
-    additionalProperties: false,
-    properties: { analyses: { type: "array", items: { type: "string" } } },
-    required: ["analyses"],
-  };
-  const generate = createOpenAiCompatibleStructuredGenerator({
-    connection: {
-      name: "DeepSeek",
-      baseUrl: "https://api.deepseek.com",
-      endpoint: "beta/chat/completions",
-      model: "deepseek-v4-flash",
-      apiKey: "secret",
-      structuredOutputMode: "strict-tool",
-      extraBody: { thinking: { type: "disabled" } },
-    },
-    fetchImpl: async (url, options) => {
-      request = { url, body: JSON.parse(options.body) };
-      return response({
-        id: "strict-request-1",
-        choices: [{
-          message: {
-            tool_calls: [{
-              type: "function",
-              function: {
-                name: "return_result",
-                arguments: '{"analyses":[]}',
-              },
-            }],
-          },
-        }],
-        usage: { prompt_tokens: 10, completion_tokens: 2 },
-      });
-    },
-  });
-  for (const schemaName of ["memory-goal-v1", "memory-goal-v2"]) {
-    const result = await generate({ input: "evidence", systemPrompt: "analyze", schemaName, schema });
-    assert.equal(request.url, "https://api.deepseek.com/beta/chat/completions");
-    assert.equal(request.body.response_format, undefined);
-    assert.deepEqual(request.body.thinking, { type: "disabled" });
-    assert.equal(request.body.messages[0].content, "analyze\n\n按提供的 JSON Schema 返回结果。");
-    assert.equal(request.body.tools[0].function.name, "return_result");
-    assert.equal(request.body.tools[0].function.strict, true);
-    assert.deepEqual(request.body.tools[0].function.parameters, schema);
-    assert.deepEqual(request.body.tool_choice, {
-      type: "function",
-      function: { name: "return_result" },
-    });
-    assert.deepEqual(result.output, { analyses: [] });
-    assert.equal(result.metadata.responseFormat, "strict-tool");
-    assert.equal(result.metadata.schemaName, schemaName);
-  }
-});
-
-test("Anthropic-compatible generation reads the fixed result tool input", async () => {
+test("Anthropic-compatible generation reads JSON across text blocks", async () => {
   let request;
   const schema = { type: "object", properties: { choice: { type: "string" } },
     required: ["choice"], additionalProperties: false };
@@ -233,91 +242,20 @@ test("Anthropic-compatible generation reads the fixed result tool input", async 
     connection: { type: "anthropic-compatible", baseUrl: "https://api.example.test", model: "fixture", apiKey: "secret" },
     fetchImpl: async (url, options) => {
       request = { url, body: JSON.parse(options.body) };
-      return response({ stop_reason: "tool_use", content: [
-        { type: "tool_use", name: "return_result", input: { choice: "A" } },
+      return response({ stop_reason: "end_turn", content: [
+        { type: "thinking", thinking: "Consider the evidence." },
+        { type: "text", text: '{"choice":' }, { type: "text", text: '"A"}' },
       ] });
     },
   });
   const result = await generate({ input: "option", systemPrompt: "choose", schemaName: "answer-v2", schema });
   assert.equal(request.url, "https://api.example.test/v1/messages");
-  assert.equal(request.body.system, "choose\n\n按提供的 JSON Schema 返回结果。");
-  assert.deepEqual(request.body.tool_choice, { type: "tool", name: "return_result" });
-  assert.equal(request.body.tools[0].name, "return_result");
-  assert.deepEqual(request.body.tools[0].input_schema, schema);
+  assert.ok(request.body.system.startsWith("choose\n\n"));
+  assert.equal(request.body.tools, undefined);
+  assert.equal(request.body.tool_choice, undefined);
+  assert.deepEqual(JSON.parse(request.body.system.split('\n').at(-1)), schema);
   assert.deepEqual(result.output, { choice: "A" });
   assert.equal(result.metadata.schemaName, "answer-v2");
-});
-
-test("strict tools expand conditional objects without requiring forbidden fields or mutating the owner schema", async () => {
-  const schema = { type: 'object', additionalProperties: false, required: ['memories'], properties: {
-    entities: { type: ['array', 'null'], description: 'Known entities.', items: { type: 'string' }, minItems: 1 },
-    time: { type: ['object', 'null'], anyOf: [{ type: 'null' }, {
-      type: 'object', additionalProperties: false, required: [],
-      properties: { date: { type: ['string', 'null'] } },
-    }] },
-    memories: { type: 'array', items: {
-      type: 'object', description: 'An extracted memory.', additionalProperties: false, required: ['family', 'content'],
-      properties: { family: { type: 'string', enum: ['identity', 'event'] },
-        content: { type: 'string', minLength: 1 }, target: { type: 'object', description: 'Conditional target.' } },
-      anyOf: [
-        { type: 'object', required: ['target'], properties: { family: { type: 'string', enum: ['identity'] },
-          target: { type: 'object', additionalProperties: false, required: ['field'], properties: { field: { type: 'string' } } } } },
-        { type: 'object', properties: { family: { type: 'string', enum: ['event'] }, target: false } },
-      ],
-    } },
-  } };
-  const original = structuredClone(schema);
-  const requests = [];
-  for (const structuredOutputMode of ['strict-tool', 'json-object']) {
-    const generate = createOpenAiCompatibleStructuredGenerator({
-      connection: { baseUrl: 'https://api.example.test', model: 'fixture', apiKey: 'secret', structuredOutputMode },
-      fetchImpl: async (_url, options) => {
-        requests.push(JSON.parse(options.body));
-        return response({ choices: [{ message: { content: '{"memories":[]}', tool_calls: [{
-          function: { name: 'return_result', arguments: '{"memories":[]}' },
-        }] } }] });
-      },
-    });
-    assert.deepEqual((await generate({ schema, schemaName: 'conditional' })).output, { memories: [] });
-  }
-  const [identity, event] = requests[0].tools[0].function.parameters.properties.memories.items.anyOf;
-  const parameters = requests[0].tools[0].function.parameters;
-  assert.ok(Array.isArray(parameters.properties.entities.anyOf), 'Strict providers require anyOf for nullable arrays.');
-  assert.equal(parameters.properties.entities.description, 'Known entities.');
-  assert.deepEqual(parameters.properties.entities.anyOf[0], { type: 'array', items: { type: 'string' }, minItems: 1 });
-  assert.deepEqual(parameters.properties.entities.anyOf[1], { type: 'null' });
-  assert.equal(parameters.properties.memories.items.description, 'An extracted memory.');
-  assert.equal(Object.hasOwn(identity, 'description') || Object.hasOwn(event, 'description'), false);
-  const time = parameters.properties.time.anyOf[0];
-  assert.equal(time.type, 'object');
-  assert.deepEqual(time.required, ['date']);
-  assert.deepEqual(time.properties.date, { type: ['string', 'null'] });
-  assert.deepEqual(parameters.properties.time.anyOf[1], { type: 'null' });
-  assert.deepEqual(identity.properties.family.enum, ['identity']);
-  assert.deepEqual(identity.required, ['family', 'content', 'target']);
-  assert.deepEqual(identity.properties.target, { ...original.properties.memories.items.properties.target,
-    additionalProperties: false, required: ['field'], properties: { field: { type: 'string' } } });
-  assert.equal(identity.additionalProperties, false);
-  assert.deepEqual(event.properties.family.enum, ['event']);
-  assert.deepEqual(event.required, ['family', 'content']);
-  assert.equal(Object.hasOwn(event.properties, 'target'), false);
-  assert.equal(event.additionalProperties, false);
-  assert.deepEqual(event.properties.content, { type: 'string', minLength: 1 });
-  assert.ok(requests[1].messages[0].content.includes(JSON.stringify(original)));
-  assert.deepEqual(schema, original);
-});
-
-test("strict conditional expansion rejects conflicting constraints before contacting a provider", async () => {
-  let calls = 0;
-  const generate = createOpenAiCompatibleStructuredGenerator({
-    connection: { baseUrl: 'https://api.example.test', model: 'fixture', apiKey: 'secret', structuredOutputMode: 'strict-tool' },
-    fetchImpl: async () => { calls += 1; throw new Error('Unexpected HTTP request'); },
-  });
-  await assert.rejects(() => generate({ schema: {
-    type: 'object', properties: { value: { type: 'string', minLength: 2 } }, required: ['value'],
-    anyOf: [{ properties: { value: { type: 'string', minLength: 3 } } }],
-  } }), /冲突约束：minLength/);
-  assert.equal(calls, 0);
 });
 
 test("configured provider errors do not expose credentials and invalid JSON is rejected", async () => {

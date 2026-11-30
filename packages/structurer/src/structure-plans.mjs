@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { readOrganizationInput, assertOrganizationInputCurrent, proposeMemoryStructure,
-  OrganizationInputChangedError, OrganizationCandidateError, eventSourceMaterial, modelCalendarFields,
-  validateStructureMembership } from '@suzu-memory/core';
+import { readOrganizationInput, selectOrganizationInput, assertOrganizationInputCurrent, proposeMemoryStructure,
+  OrganizationCandidateError, eventSourceMaterial,
+  validateStructureMembership, modelRequestFailureKind, readOrganizationWorkInput, enqueueMemoryMaintenanceTasks,
+  MAINTENANCE_TASK_TYPES, DIRECT_INGESTION_MEMORY_KINDS, createMemoryPersonModel, resolveModelOutput } from '@suzu-memory/core';
 import { buildStructureSnapshot } from './snapshot.mjs';
 import { canProposeStructure, enforceStructureCandidatePolicy, deriveEpisodeBoundary } from './policy.mjs';
 import { MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, parseStructureGeneration, proposalSchemaForLimit,
-  withStructureModelOutput, buildStructureGenerationInput, DEFAULT_MAXIMUM_PROPOSALS } from './prompt.mjs';
-import { withGenerationReferences, assertGenerationRequestBudget, STRUCTURE_REQUEST_CHARACTERS } from './generation-input.mjs';
+  withStructureModelOutput, buildStructureGenerationInput } from './prompt.mjs';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
 import { organizationRejection } from './rejection.mjs';
 import { recordUsage } from './service.mjs';
 import { generatePlannedStructureSummaries } from './summary-service.mjs';
@@ -18,7 +19,8 @@ const prompt = fs.readFileSync(new URL('../resources/membership-system-prompt.md
 
 function plannedContainer(repository, group) {
   const memory = repository.getMemory(group.memberIds[0]);
-  return { id: group.id, kind: group.kind, title: group.title, content: group.rationale,
+  return { id: group.id, kind: group.kind, title: group.summary?.title || group.title, content: group.summary?.content || (group.rationalePersonSpans
+      ? { text: group.rationale, personSpans: group.rationalePersonSpans } : group.rationale),
     subjectRole: group.subjectRole, subjectKey: group.subjectKey, actorRoles: group.actorRoles,
     reality: memory.reality, worldId: memory.world_id, worldFrame: memory.world_frame,
     eventDate: group.eventDate, eventStart: group.eventStart, eventEnd: group.eventEnd,
@@ -26,8 +28,8 @@ function plannedContainer(repository, group) {
 }
 
 export function prepareStructureMemberships({ repository, agentId, memoryIds, batchId, structurePlans,
-  nearbyContainerIds = [], snapshotOptions = {}, generator, maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
-  maximumRequestCharacters = STRUCTURE_REQUEST_CHARACTERS }) {
+  nearbyContainerIds = [], snapshotOptions = {}, generator, maximumProposals, sharedNewFirst = true,
+  maximumRequestCharacters }) {
   const snapshot = buildStructureSnapshot({ repository, agentId, memoryIds, batchId, nearbyContainerIds,
     maxSnapshotChars: Infinity, ...snapshotOptions });
   const originals = snapshot.candidateContainers;
@@ -40,34 +42,37 @@ export function prepareStructureMemberships({ repository, agentId, memoryIds, ba
     const memberIds = unique([...container.memberIds, ...group.memberIds]);
     return { ...container, memberIds, memberCount: memberIds.length };
   });
-  // Earlier decisions are available to later parts without materializing a
-  // temporary container or generating a summary of an unfinished member set.
+  // Later parts can match a new topic against its scope before it is published.
   snapshot.candidateContainers = [...virtual, ...expanded];
   const dependencies = unique([...snapshot.currentMemories.map(memory => memory.id),
     ...originals.flatMap(container => [container.id, ...container.memberIds]), ...plans.flatMap(group => group.memberIds)]);
   const inputVersion = readOrganizationInput(repository, agentId, dependencies);
   snapshot.sourceMaterial = eventSourceMaterial(repository, agentId, dependencies);
-  if (!maximumProposals || !canProposeStructure(snapshot)) return { snapshot, inputVersion, request: null };
+  const schema = maximumProposals === undefined ? MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA
+    : proposalSchemaForLimit(MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, maximumProposals);
+  if (maximumProposals === 0 || !canProposeStructure(snapshot)) return { snapshot, inputVersion, request: null };
+  const historicalPrefix = Boolean(snapshot.retrospectiveContext);
   const request = withGenerationReferences(withStructureModelOutput({ schemaName: 'memory-structure-memberships-v1',
-    schema: proposalSchemaForLimit(MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, maximumProposals), systemPrompt: prompt,
+    schema, systemPrompt: historicalPrefix ? `${SHARED_ORGANIZATION_MATERIAL}\n\n${prompt}` : prompt,
+    buildPersonModel: (records, sourceRows) => createMemoryPersonModel(repository, agentId, records, { sourceRows }),
     input: buildStructureGenerationInput(snapshot), ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}) }),
-    { selectionInBody: true });
-  assertGenerationRequestBudget(request, maximumRequestCharacters, generator);
-  return { snapshot, inputVersion, request };
+    { selectionInBody: true, historicalPrefix, sharedNewFirst });
+  return { snapshot, inputVersion, ...prepareGenerationRequest(request, maximumRequestCharacters, generator) };
 }
 
 export async function stageStructureMemberships({ repository, agentId, batchId, generator, preparedGeneration,
-  structurePlans, candidatePolicy, checkpoint, usageLedgerPath = '', maximumProposals = DEFAULT_MAXIMUM_PROPOSALS }) {
+  structurePlans, candidatePolicy, checkpoint, usageLedgerPath = '', settlePartial = false }) {
   const { snapshot, request, inputVersion } = preparedGeneration;
   const warnings = [], rejected = [], plannedIds = [];
   if (!request) return { status: 'skipped', plannedIds, proposed: [], duplicates: [], rejected, warnings };
-  assertOrganizationInputCurrent(repository, agentId, inputVersion);
+  if (!settlePartial) assertOrganizationInputCurrent(repository, agentId, inputVersion);
   const account = generation => recordUsage({ generation, usageLedgerPath, agentId, batchId, warnings, feature: 'memory-organization-membership' });
   let generation;
   try { generation = await generator(request); } catch (error) { await account(error); throw error; }
   const usageRecorded = await account(generation);
-  assertOrganizationInputCurrent(repository, agentId, inputVersion);
-  const parsed = parseStructureGeneration(generation.output, { maximumProposals, onRejected: ({ index, error }) => {
+  if (!settlePartial) assertOrganizationInputCurrent(repository, agentId, inputVersion);
+  const model = generation.personModel || request.personModel;
+  const parsed = parseStructureGeneration(resolveModelOutput(request, generation), { schema: request.schema, onRejected: ({ index, error }) => {
     rejected.push(organizationRejection(error instanceof OrganizationCandidateError ? error : new OrganizationCandidateError(error.message),
       { index, inputVersion, generation }));
   } });
@@ -76,15 +81,32 @@ export async function stageStructureMemberships({ repository, agentId, batchId, 
     try {
       const candidate = enforceStructureCandidatePolicy(item, snapshot, { timeZone: repository.timeZone,
         ...candidatePolicy, requireSummary: false });
+      if (settlePartial) {
+        const target = snapshot.candidateContainers.find(container => container.id === candidate.targetMemoryId);
+        const dependencies = unique([...candidate.memberIds, ...(target && !target.planned ? [target.id] : []), ...(target?.memberIds || [])]);
+        assertOrganizationInputCurrent(repository, agentId, selectOrganizationInput(inputVersion, dependencies));
+      }
       let group = candidate.operation === 'attach'
         ? structurePlans.find(group => group.id === candidate.targetMemoryId || group.targetMemoryId === candidate.targetMemoryId) : null;
+      const ids = [candidate.targetMemoryId, ...candidate.memberIds];
+      const rationale = decodeGenerationText(model, ids, candidate.rationale || '');
+      candidate.rationale = rationale.text ?? rationale;
+      if (rationale.personSpans?.length) candidate.rationalePersonSpans = rationale.personSpans;
       if (candidate.operation === 'create') {
+        candidate.title = decodeGenerationText(model, ids, candidate.title);
+        if (candidate.content) candidate.content = decodeGenerationText(model, ids, candidate.content);
         if (!candidate.title) throw new OrganizationCandidateError('A new membership group requires a descriptive title.');
         const id = `planned-structure-${fingerprint([batchId, candidate.kind, candidate.title, candidate.subjectRole,
           candidate.subjectKey, [...candidate.memberIds].sort()])}`;
-        group = structurePlans.find(group => group.id === id);
+        const episodeMembers = candidate.kind === 'episode' ? new Set(candidate.memberIds) : null;
+        group = structurePlans.find(group => group.id === id || (episodeMembers && !group.targetMemoryId
+          && group.kind === 'episode' && group.subjectRole === candidate.subjectRole && group.subjectKey === candidate.subjectKey
+          && group.memberIds.length === episodeMembers.size && group.memberIds.every(id => episodeMembers.has(id))));
         if (!group) {
           group = { ...candidate, id, targetMemoryId: '', memberIds: [], contributionIds: [] };
+          if (candidate.kind === 'topic' && candidate.content) {
+            group.summary = { title: candidate.title, content: candidate.content, sourceMemoryIds: candidate.memberIds };
+          }
         }
       } else if (!group) {
         const target = snapshot.candidateContainers.find(container => container.id === candidate.targetMemoryId);
@@ -93,18 +115,18 @@ export async function stageStructureMemberships({ repository, agentId, batchId, 
           memberIds: [], contributionIds: [] };
       }
       const next = unique([...group.memberIds, ...candidate.memberIds]);
-      const times = group.operation === 'create' && group.kind === 'episode' ? deriveEpisodeBoundary(next.map(id =>
-        modelCalendarFields(repository.getMemory(id), ['eventDate', 'eventStart', 'eventEnd'], repository.listMemorySources(id))), repository.timeZone) : {};
+      const times = group.operation === 'create' && group.kind === 'episode'
+        ? deriveEpisodeBoundary(next.map(id => repository.getMemory(id)), repository.timeZone) : {};
       validateStructureMembership(repository, { ...group, ...times, agentId, memberIds: next });
       if (!structurePlans.includes(group)) structurePlans.push(group);
       Object.assign(group, times);
-      if (next.length !== group.memberIds.length) delete group.summary;
+      if (next.length !== group.memberIds.length && !group.summary?.sourceMemoryIds) delete group.summary;
       group.memberIds = next;
       group.confidence = Math.min(Number(group.confidence ?? 0.5), Number(candidate.confidence ?? 0.5));
       group.contributionIds = unique([...group.contributionIds, batchId]);
       const target = group.targetMemoryId ? repository.getMemory(group.targetMemoryId) : null;
-      const existing = target ? repository.listContainerMembers({ agentId, containerId: target.id, containerKind: target.kind,
-        relation: target.kind === 'topic' ? 'supports_topic' : 'part_of_episode', statuses: ['active','superseded','disputed','archived'] }) : [];
+      const existing = target?.kind === 'episode' ? repository.listEpisodeMembers({ agentId, episodeId: target.id,
+        statuses: ['active','superseded','disputed','archived'] }) : [];
       group.inputVersion = readOrganizationInput(repository, agentId, unique([target?.id, ...next, ...existing.map(memory => memory.id)]));
       group.generatorModel = generation.model || '';
       group.generatorRequestId = generation.requestId || '';
@@ -113,54 +135,102 @@ export async function stageStructureMemberships({ repository, agentId, batchId, 
   }
   checkpoint();
   return { status: rejected.some(item => item.retryable) ? 'partial-failure'
-    : returnedCount === maximumProposals ? 'capacity-reached' : 'planned',
+    : returnedCount === request.schema.properties.proposals.maxItems ? 'capacity-reached' : 'planned',
     plannedIds: unique(plannedIds), proposed: [], duplicates: [], rejected, warnings, usageRecorded };
 }
 
 export async function finalizeStructurePlans({ repository, agentId, runId, structurePlans, generator,
-  checkpoint, usageLedgerPath = '', maximumRequestCharacters }) {
+  checkpoint, usageLedgerPath = '', summaryTokenBudget, settlePartial = false }) {
   const warnings = [], rejected = [], proposed = [], duplicates = [];
-  const pending = structurePlans.filter(group => !group.proposalId);
-  for (const group of pending) {
-    assertOrganizationInputCurrent(repository, agentId, group.inputVersion);
-    validateStructureMembership(repository, { ...group, agentId });
-  }
-  let summaryFailure;
-  try {
-    await generatePlannedStructureSummaries({ repository, agentId,
-      groups: pending.filter(group => !group.summary), generator, maximumRequestCharacters,
-      onGeneration: generation => recordUsage({ generation, usageLedgerPath, agentId, batchId: `${runId}:summaries`, warnings,
-        feature: 'memory-structure-summary' }),
-      onSummary(group, summary) {
-        assertOrganizationInputCurrent(repository, agentId, group.inputVersion);
-        group.summary = summary;
+  const pending = [];
+  let retryableFailure;
+  const isTopicAttachment = group => group.kind === 'topic' && group.operation === 'attach';
+  const recordFailure = (group, error) => {
+    const failure = organizationRejection(error, { candidate: group, inputVersion: group.inputVersion });
+    rejected.push(failure);
+    if (settlePartial && (['invalid-candidate', 'stale-input', 'dependency-pending'].includes(error.category)
+      || modelRequestFailureKind(error))) {
+      repository.transaction(() => {
+        group.failure = failure;
         checkpoint();
-      } });
-  } catch (error) { summaryFailure = error; }
-  // A successful summary can be committed even if another summary needs retry.
-  for (const group of pending.filter(group => group.summary)) {
+        if (error.category !== 'stale-input') return;
+        const members = group.memberIds.filter(id => {
+          const memory = repository.getMemory(id);
+          return memory?.status === 'active' && DIRECT_INGESTION_MEMORY_KINDS.includes(memory.kind);
+        });
+        if (members.length) enqueueMemoryMaintenanceTasks({ repository, agentId, memoryIds: members,
+          batchId: `organization-input:${readOrganizationWorkInput(repository, agentId, members).hash}`,
+          taskTypes: [MAINTENANCE_TASK_TYPES.structureProposal] });
+      });
+    } else retryableFailure ||= error;
+  };
+  for (const group of structurePlans.filter(group => !group.proposalId && !group.failure)) {
     try {
       assertOrganizationInputCurrent(repository, agentId, group.inputVersion);
-      const proposal = repository.transaction(() => {
-        const result = proposeMemoryStructure(repository, { ...group, ...group.summary,
-          id: `structure-proposal-${fingerprint([runId, group.id])}`,
-          expectedInput: group.inputVersion, agentId, batchId: `${runId}:final`, provenance: 'memory-structurer-v1',
+      validateStructureMembership(repository, { ...group, agentId, memberIds: group.summary?.sourceMemoryIds || group.memberIds,
+        ...(isTopicAttachment(group) ? { expectedTarget: undefined } : {}) });
+      pending.push(group);
+    } catch (error) {
+      if (!settlePartial) throw error;
+      recordFailure(group, error);
+    }
+  }
+  await generatePlannedStructureSummaries({ repository, agentId,
+      groups: pending.filter(group => !group.summary && !isTopicAttachment(group)), generator, tokenBudget: summaryTokenBudget,
+      onGeneration: generation => recordUsage({ generation, usageLedgerPath, agentId, batchId: `${runId}:summaries`, warnings,
+        feature: 'memory-structure-summary' }),
+      onSummary(group, summary, expectedTarget) {
+        assertOrganizationInputCurrent(repository, agentId, group.inputVersion);
+        group.summary = group.kind === 'topic' ? { ...summary, sourceMemoryIds: group.memberIds } : summary;
+        if (expectedTarget) group.expectedTarget = expectedTarget;
+        checkpoint();
+      },
+      onFailure(group, error) {
+        recordFailure(group, error);
+      },
+    });
+  // A successful summary can be committed even if another summary needs retry.
+  for (const group of pending.filter(group => group.summary || isTopicAttachment(group))) {
+    try {
+      assertOrganizationInputCurrent(repository, agentId, group.inputVersion);
+      const results = repository.transaction(() => {
+        const linkOnly = isTopicAttachment(group);
+        const scopeMembers = group.kind === 'topic' && group.operation === 'create' ? group.summary.sourceMemoryIds : null;
+        const common = { agentId, batchId: `${runId}:final`, provenance: 'memory-structurer-v1',
           metadata: { organizationPlanId: runId, groupingPlanId: group.id,
-            generatorModel: group.generatorModel, generatorRequestId: group.generatorRequestId } });
+            generatorModel: group.generatorModel, generatorRequestId: group.generatorRequestId,
+            ...(group.rationalePersonSpans?.length && { rationalePersonSpans: group.rationalePersonSpans }) } };
+        const result = proposeMemoryStructure(repository, { ...group, ...group.summary, ...common,
+          ...(linkOnly ? { title: '', content: '', expectedTarget: undefined } : {}),
+          summaryGenerated: group.kind === 'episode' && Boolean(group.summary),
+          memberIds: scopeMembers || group.memberIds, topicScope: Boolean(scopeMembers),
+          id: `structure-proposal-${fingerprint([runId, group.id])}`, expectedInput: group.inputVersion });
         group.proposalId = result.id;
         group.resultMemoryId = result.result_memory_id;
+        const proposals = [result];
+        // Later additions belong to their own proposal, with independent evidence and withdrawal.
+        const additions = scopeMembers ? group.memberIds.filter(id => !scopeMembers.includes(id)) : [];
+        if (additions.length && result.result_memory_id && result.review_state !== 'dismissed') {
+          const attachment = proposeMemoryStructure(repository, { ...common, kind: 'topic', operation: 'attach',
+            id: `structure-proposal-${fingerprint([runId, group.id, 'attach'])}`,
+            targetMemoryId: result.result_memory_id, memberIds: additions,
+            confidence: group.confidence, rationale: group.rationale,
+            expectedInput: selectOrganizationInput(group.inputVersion, additions) });
+          group.attachmentProposalId = attachment.id;
+          proposals.push(attachment);
+        }
         checkpoint();
-        return result;
+        return proposals;
       });
-      (proposal.wasInserted ? proposed : duplicates).push(proposal);
+      for (const proposal of results) (proposal.wasInserted ? proposed : duplicates).push(proposal);
     } catch (error) {
       delete group.proposalId;
       delete group.resultMemoryId;
-      if (error instanceof OrganizationInputChangedError) throw error;
-      rejected.push(organizationRejection(error, { candidate: group, inputVersion: group.inputVersion }));
-      throw error;
+      delete group.attachmentProposalId;
+      if (!settlePartial) throw error;
+      recordFailure(group, error);
     }
   }
-  if (summaryFailure) throw summaryFailure;
+  if (retryableFailure) throw retryableFailure;
   return { status: proposed.length ? 'proposed' : 'no-valid-proposals', proposed, duplicates, rejected, warnings };
 }

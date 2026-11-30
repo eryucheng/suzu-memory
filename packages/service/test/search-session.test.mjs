@@ -11,6 +11,21 @@ import { retrieveMemories, closeRetrievalWorker, DEFAULT_RETRIEVAL_OPTIONS } fro
 const record = (id, text = id) => ({ memoryId: id, text: `记忆编号：${id}\n${text}` });
 const reply = records => ({ status: records.length ? 'ready' : 'no-match', records });
 
+test('calendar arguments distinguish concurrent searches for the same topic', async t => {
+  const memory = { search(_query, { time }) { return reply([record(String(time.day))]); } };
+  const session = createMemorySearchSession({ memory });
+  t.after(() => session.close());
+  const query = '施工合同';
+  const results = await Promise.all([
+    session.execute({ query, time: { unit: 'month', offset: 1, day: 15, topic: query } }),
+    session.execute({ query, time: { unit: 'month', offset: 1, day: 16, topic: query } }),
+    session.execute({ query, time: { topic: query, day: 15, offset: 1, unit: 'month' } }),
+  ]);
+  assert.deepEqual(results.flatMap(result => result.memoryIds).sort(), ['15', '16']);
+  assert.equal(session.stats.searches, 2);
+  assert.equal(session.stats.duplicateQueries, 1);
+});
+
 test('search continuation delivers an explanation and its scope with a stable memory reference', async t => {
   const root = createTestDirectory(path.join(os.tmpdir(), 'memory-explanation-pages-'));
   const databasePath = path.join(root, 'memory.db');

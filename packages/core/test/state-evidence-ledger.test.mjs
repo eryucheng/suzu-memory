@@ -3,8 +3,6 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
-  MEMORY_STATE_FAMILIES,
-  MEMORY_STATE_FAMILY_DEFINITIONS,
   MemoryRepository,
   openMemoryDatabase,
 } from "../src/index.mjs";
@@ -13,25 +11,6 @@ function setup() {
   const database = openMemoryDatabase(":memory:");
   return { database, repository: new MemoryRepository(database) };
 }
-
-test("keeps disposition and current conditions distinct from preference and habit", () => {
-  assert.equal(MEMORY_STATE_FAMILIES.includes("disposition"), true);
-  assert.equal(MEMORY_STATE_FAMILIES.includes("condition"), true);
-  assert.match(MEMORY_STATE_FAMILY_DEFINITIONS.disposition.description, /跨情境/u);
-  assert.match(MEMORY_STATE_FAMILY_DEFINITIONS.condition.description, /约束/u);
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.preference.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.belief.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.habit.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.disposition.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.condition.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.goal.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.relationship.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.value.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.capability.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.self_concept.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.affective_association.status, "transitional");
-  assert.equal(MEMORY_STATE_FAMILY_DEFINITIONS.identity.status, "transitional");
-});
 
 function evidenceMemory(repository, {
   agentId = "agent-test",

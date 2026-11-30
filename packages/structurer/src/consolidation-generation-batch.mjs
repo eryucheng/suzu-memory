@@ -1,6 +1,11 @@
-import { mergeEventSourceMaterials } from '@suzu-memory/core';
-import { assertGenerationRequestBudget, mergeGenerationMaterials, withGenerationReferences } from './generation-input.mjs';
+import { readFileSync } from 'node:fs';
+import { mergeEventSourceMaterials, resolveModelOutput, markDecodedModelOutput } from '@suzu-memory/core';
+import { EVENT_CONTINUITY_SCHEMA, EVENT_CONTINUITY_MODEL_SCHEMA } from '@suzu-memory/analysis';
+import { prepareGenerationRequest, mergeGenerationMaterials, withGenerationReferences, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
 import { isMemoryBudgetError } from './budgeted-parts.mjs';
+import { MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, withStructureModelOutput } from './prompt.mjs';
+import { relationOutputSchema } from './relation-prompt.mjs';
+import { ORGANIZATION_SCHEMA_NAME } from './model-schema.mjs';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -16,14 +21,26 @@ function combinedSchema(calls, model = false) {
   };
 }
 
+const organizationCalls = [
+  { key: 'structure', request: withStructureModelOutput({ schema: MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA }) },
+  { key: 'relations', request: { schema: relationOutputSchema(null) } },
+  { key: 'continuity', request: { schema: EVENT_CONTINUITY_SCHEMA, modelSchema: EVENT_CONTINUITY_MODEL_SCHEMA } },
+];
+export const ORGANIZATION_DECISIONS_SCHEMA = combinedSchema(organizationCalls);
+const organizationModelSchema = combinedSchema(organizationCalls, true);
+const organizationPrompt = readFileSync(new URL('../resources/organization-system-prompt.md', import.meta.url), 'utf8').trim();
+
 function combinedPrompt(calls, historicalPrefix) {
   return [
     "使用共享材料，分别完成以下任务。",
-    ...(historicalPrefix ? ["将 historicalMaterial 和顶层的 memories、sourceRecords 按各自同名表合用。"] : []),
+    ...(historicalPrefix ? [SHARED_ORGANIZATION_MATERIAL] : []),
+    ...(calls.length === 3
+      ? ['事件延续判断同一事项的进展和明确更正。归组保留尚待核实的不同说法。因果记录原话支持的独立影响。'] : []),
     "",
     ...calls.map((call) => [
       `## ${call.key}`,
-      clean(call.request.systemPrompt),
+      clean(call.request.organizationPrompt ?? (historicalPrefix
+        ? call.request.systemPrompt.replace(`${SHARED_ORGANIZATION_MATERIAL}\n\n`, '') : call.request.systemPrompt)),
     ].join("\n")),
   ].join("\n\n");
 }
@@ -40,58 +57,97 @@ function splitGeneration(generation, calls) {
   if (!output || typeof output !== "object" || Array.isArray(output)) {
     throw new Error("Combined consolidation did not return an object.");
   }
-  return calls.map((call, index) => ({
+  return calls.map((call, index) => markDecodedModelOutput(call.request, {
       ...generation,
       output: output[call.key],
       ...outputUsage(generation, calls, index),
     }));
 }
 
-export function buildConsolidationRequest(calls, { sharedNewFirst = false } = {}) {
-  if (calls.length === 1) return calls[0].request;
-  const first = calls[0].request;
-  const material = mergeGenerationMaterials(calls.map(call => JSON.parse(call.request.input)));
+function sharedOrganizationMaterial(calls, baseMaterials) {
+  const material = mergeGenerationMaterials(baseMaterials);
+  const continuity = calls.find(call => call.key === 'continuity');
+  if (!continuity) return material;
+  const { memories: events, events: continuityEvents, memoryOwner } = continuity.request.rawMaterial || JSON.parse(continuity.request.input);
+  const memories = new Map(material.memories.map(memory => [memory.id, memory]));
+  const sources = new Map((material.sourceRecords || []).map(source => [source.id, source]));
+  for (const { sources: evidence, ...event } of events) {
+    for (const source of evidence) if (!sources.has(source.id)) sources.set(source.id, source);
+    const existing = memories.get(event.id);
+    const sourceIds = [...new Set([...(existing?.sourceIds || []), ...evidence.map(source => source.id)])];
+    memories.set(event.id, { ...(existing ? event : { ...event, kind: 'event', continuityOnly: true }), ...existing, sourceIds });
+  }
+  return { ...material, memories: [...memories.values()], sourceRecords: [...sources.values()], continuityEvents, memoryOwner };
+}
+
+function decodeConsolidationOutputs(output, calls, fixed) {
+  const decoded = {}, errors = {};
+  for (const { key, request } of calls) {
+    let value = output?.[key];
+    if (fixed && key === 'structure' && (Array.isArray(value?.creations) || Array.isArray(value?.attachments))) {
+      value = { creations: Array.isArray(value.creations) ? value.creations : [],
+        attachments: Array.isArray(value.attachments) ? value.attachments : [] };
+    }
+    try { decoded[key] = request.decodeModelOutput && value !== undefined ? request.decodeModelOutput(value) : value; }
+    catch (error) { errors[key] = error; }
+  }
+  if (Object.keys(errors).length) Object.defineProperty(decoded, 'decodeErrors', { value: errors });
+  return decoded;
+}
+
+export function buildConsolidationRequest(calls, { sharedNewFirst = false, retrospectiveContext,
+  fixed = false, timeZone: projectTimeZone, baseMaterials, buildPersonModel } = {}) {
+  const continuity = calls.find(call => call.key === 'continuity');
+  if (!fixed && calls.length === 1 && !continuity) return calls[0].request;
+  const first = calls[0]?.request;
+  const timeZone = projectTimeZone || calls.find(call => call.request.timeZone)?.request.timeZone;
+  const material = sharedOrganizationMaterial(calls,
+    baseMaterials ?? calls.filter(call => call !== continuity).map(call => call.request.rawMaterial || JSON.parse(call.request.input)));
+  if (continuity || fixed) material.retrospectiveContext ??= retrospectiveContext;
+  if (fixed) material.tasks = calls.map(call => call.key);
   const historicalPrefix = Boolean(material.retrospectiveContext);
   const planned = calls.some(call => call.request.schemaName === 'memory-structure-memberships-v1');
   return withGenerationReferences({
     ...first,
+    buildPersonModel: buildPersonModel || calls.find(call => call.request.buildPersonModel)?.request.buildPersonModel,
     input: JSON.stringify(material),
-    systemPrompt: combinedPrompt(calls, historicalPrefix),
-    schema: combinedSchema(calls),
-    modelSchema: combinedSchema(calls, true),
-    decodeModelOutput: output => Object.fromEntries(calls.map(call => {
-      const value = output?.[call.key];
-      // Each child owner diagnoses malformed output without discarding another
-      // child's valid, already-paid result.
-      try { return [call.key, call.request.decodeModelOutput && value !== undefined
-        ? call.request.decodeModelOutput(value) : value]; }
-      catch { return [call.key, value]; }
-    })),
-    schemaName: planned ? 'memory-organization-decisions-v2' : 'memory-consolidation-combined-v2',
+    ...(timeZone ? { timeZone } : {}),
+    systemPrompt: fixed ? organizationPrompt : combinedPrompt(calls, historicalPrefix),
+    schema: fixed ? ORGANIZATION_DECISIONS_SCHEMA : combinedSchema(calls),
+    modelSchema: fixed ? organizationModelSchema : combinedSchema(calls, true),
+    ...(fixed ? { allowPartialOutput: true } : {}),
+    decodeModelOutput: output => decodeConsolidationOutputs(output, calls, fixed),
+    schemaName: fixed ? ORGANIZATION_SCHEMA_NAME : continuity ? 'memory-organization-decisions-v3'
+      : planned ? 'memory-organization-decisions-v2' : 'memory-consolidation-combined-v2',
     analyzerRole: "memory-consolidation-combined",
     combinedOutputs: calls.map(call => call.key),
-    ...(first.sourceMaterial ? { sourceMaterial: mergeEventSourceMaterials(calls.map(call => call.request.sourceMaterial)) } : {}),
-  }, { historicalPrefix, sharedNewFirst, selectionInBody: planned });
+    ...(calls.some(call => call.request.sourceMaterial)
+      ? { sourceMaterial: mergeEventSourceMaterials(calls.map(call => call.request.sourceMaterial)) } : {}),
+  }, { historicalPrefix, sharedNewFirst, selectionInBody: fixed || planned || Boolean(continuity) });
+}
+
+function combinedCharacterBudget(calls, taskBudgets) {
+  const limits = calls.map(call => taskBudgets[call.key]);
+  return limits.includes(undefined) ? undefined : limits.reduce((total, limit) => total + limit, 0);
 }
 
 export function prepareConsolidationGeneration(calls, { generator, taskBudgets, sharedNewFirst, fullRelationRequest }) {
-  const maximumCharacters = calls.reduce((total, call) => total + taskBudgets[call.key], 0);
-  const budgeted = inputs => {
-    const request = buildConsolidationRequest(inputs, { sharedNewFirst });
-    assertGenerationRequestBudget(request, maximumCharacters, generator);
-    return request;
-  };
+  const maximumCharacters = combinedCharacterBudget(calls, taskBudgets);
+  const budgeted = inputs => prepareGenerationRequest(buildConsolidationRequest(inputs, { sharedNewFirst }), maximumCharacters, generator);
   if (fullRelationRequest && calls.length === 2) {
     const fullCalls = calls.map(call => call.key === 'relations' ? { ...call, request: fullRelationRequest } : call);
-    try { return { request: budgeted(fullCalls), fullRelationSelected: true }; }
+    try {
+      const packet = budgeted(fullCalls);
+      if (!packet.budgetOverflow) return { ...packet, fullRelationSelected: true };
+    }
     catch (error) {
       if (!isMemoryBudgetError(error)) throw error;
     }
   }
-  return { request: budgeted(calls), fullRelationSelected: false };
+  return { ...budgeted(calls), fullRelationSelected: false };
 }
 
-export function createConsolidationGenerationBatch(generator, combinedRequest, taskBudgets) {
+export function createConsolidationGenerationBatch(generator, combinedRequest, taskBudgets, materialOptions) {
   if (typeof generator !== "function") {
     throw new Error("Combined consolidation requires a generator.");
   }
@@ -108,18 +164,24 @@ export function createConsolidationGenerationBatch(generator, combinedRequest, t
         scheduled = false;
         let generation;
         try {
-          if (pending.length === 1) {
-            const call = pending[0];
-            // A sibling can fail its input check before joining the prepared batch.
-            if (combinedRequest.combinedOutputs?.length > 1) {
-              assertGenerationRequestBudget(call.request, taskBudgets[call.key], generator);
-            }
-            call.resolve(await generator(call.request));
+          // A sibling can fail its input check before joining the prepared batch.
+          const expected = combinedRequest.combinedOutputs;
+          const request = expected?.length !== pending.length || !pending.every(call => expected.includes(call.key))
+            ? prepareGenerationRequest(buildConsolidationRequest(pending, materialOptions),
+              combinedCharacterBudget(pending, taskBudgets), generator).request : combinedRequest;
+          generation = await generator(request);
+          if (!request.combinedOutputs) {
+            pending[0].resolve(generation);
             return;
           }
-          generation = await generator(combinedRequest);
-          const outputs = splitGeneration(generation, pending);
-          pending.forEach((call, index) => call.resolve(outputs[index]));
+          const output = resolveModelOutput(request, generation);
+          const outputs = splitGeneration({ ...generation, output, personModel: request.personModel }, pending);
+          pending.forEach((call, index) => {
+            const error = output.decodeErrors?.[call.key];
+            if (error) call.reject(Object.assign(new Error(error.message, { cause: error }), outputs[index],
+              { code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT' }));
+            else call.resolve(outputs[index]);
+          });
         } catch (error) {
           const response = generation || error;
           pending.forEach((call, index) => call.reject(Object.assign(new Error(error.message, { cause: error }), error, {
@@ -134,5 +196,6 @@ export function createConsolidationGenerationBatch(generator, combinedRequest, t
   return {
     structure: (request) => enqueue("structure", request),
     relations: (request) => enqueue("relations", request),
+    continuity: (request) => enqueue("continuity", request),
   };
 }

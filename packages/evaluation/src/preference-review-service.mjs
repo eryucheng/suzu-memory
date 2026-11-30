@@ -7,7 +7,6 @@ import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 
 import {
   buildCanonicalStateEvidenceSnapshot,
-  simulatePreferenceFormation,
 } from "@suzu-memory/analysis";
 import {
   buildPreferenceStateCriticInput,
@@ -16,6 +15,8 @@ import {
   parsePreferenceStateSynthesis,
   PREFERENCE_REVIEW_CONTRACTS,
 } from "./preference-review-contracts.mjs";
+
+import { previewPreferenceEvidence } from './preference-proof-preview.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_DIRECTORY = path.join(PACKAGE_ROOT, "resources");
@@ -169,7 +170,7 @@ export function buildPreferenceCanonicalReviewSnapshot({
   if (!effective.length) {
     return { status: "skipped", reason: "no-qualified-directional-evidence", snapshot: null };
   }
-  const preview = simulatePreferenceFormation({
+  const preview = previewPreferenceEvidence({
     timeZone: repository.timeZone,
     subjectRole: normalizedSubjectRole,
     subjectKey: normalizedSubjectKey,

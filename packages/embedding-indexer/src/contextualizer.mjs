@@ -9,6 +9,8 @@ import {
   executionEventSourceView,
   eventSourceMaterial,
   assertEventSourceExecutionCurrent,
+  hasLeadingDialogueReference, createMemoryPersonModel, personModelTable, PERSON_MODEL_TEXT_INSTRUCTION,
+  resolveModelOutput,
 } from "@suzu-memory/core";
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -20,17 +22,16 @@ const DEFAULT_SHORT_CONTENT_THRESHOLD_CHARS = 32;
 const MODEL_SOURCE_FIELDS = [
   "kind", "subjectRole", "perspective", "evidenceMode", "reality",
   "stateFamily", "statePhase", "representationLayer", "temporalState",
-  "eventDate", "eventStart", "eventEnd", "knownAt", "validFrom", "validTo",
+  "eventDate", "eventStart", "eventEnd", "eventTimeRange", "knownAt", "validFrom", "validTo",
 ];
 
-const LEADING_REFERENCE_PATTERN = /^(?:(?:对|嗯|啊|哦)[，,。\s]*)?(?:(?:这|那)(?:个|件|次|段|些|种|里|边|时候|句话|回事)|(?:他|她|它)(?:当时|后来|之前|之后|又|也|就|才|说|做|觉得))|^(?:(?:yes|well|right|oh)[,\s]+)?(?:this|that|these|those|it|he|she|they|there|then)\b/iu;
 
 const PROPOSAL_SCHEMA = Object.freeze({
   type: "object",
   additionalProperties: false,
   required: ["context", "queryTerms"],
   properties: {
-    context: { type: "string", minLength: 8, maxLength: 600 },
+    context: { type: "string", minLength: 8, maxLength: 600, description: '用 ⟦P1⟧ 指称 people 表内人物。' },
     queryTerms: {
       type: "array",
       maxItems: 12,
@@ -118,7 +119,7 @@ export function assessMemoryRetrievalContextNeed(memory = {}, {
       || DEFAULT_SHORT_CONTENT_THRESHOLD_CHARS)),
   );
   if (contentChars <= maximumChars) reasons.push("short-content");
-  if (LEADING_REFERENCE_PATTERN.test(content)) reasons.push("leading-reference");
+  if (hasLeadingDialogueReference(content)) reasons.push("leading-reference");
   return {
     needed: reasons.length > 0,
     reasons,
@@ -319,42 +320,50 @@ export async function generateMemoryRetrievalContexts({
     const sourceMaterial = eventSourceMaterial(repository, normalizedAgentId, [memory.id]);
     let proposalGeneration = null;
     let criticGeneration = null;
-    let proposal = null;
+    let proposal = null, decodedProposal;
     let failureStage = "proposal";
     try {
-      const proposalInput = JSON.stringify({
-        task: "为单条长期记忆生成仅用于检索的上下文，不改写记忆事实。",
-        source,
-      });
-      proposalGeneration = await proposer({
-        input: proposalInput,
-        systemPrompt: proposalPrompt,
+      const model = createMemoryPersonModel(repository, normalizedAgentId, [memory]);
+      const scope = model.scope([memory.id]);
+      const modelSource = use => {
+        const { title, content } = use.row(memory.id);
+        return { ...source, title, content };
+      };
+      const proposalRequest = {
+        input: JSON.stringify({ source: modelSource(model), ...personModelTable(scope) }),
+        systemPrompt: proposalPrompt + '\n\n' + PERSON_MODEL_TEXT_INSTRUCTION,
         schema: PROPOSAL_SCHEMA,
         schemaName: "memory_retrieval_context_proposal_v1",
         ...(sourceMaterial ? { sourceMaterial } : {}),
         analyzerRole: "memory-retrieval-context-proposer",
-      });
+      };
+      proposalGeneration = await proposer(proposalRequest);
       assertEventSourceExecutionCurrent();
-      proposal = normalizeProposal(proposalGeneration?.output);
+      if (!scope.isCurrent()) throw new Error('Retrieval context person evidence changed.');
+      const output = normalizeProposal(resolveModelOutput(proposalRequest, proposalGeneration));
+      decodedProposal = { context: scope.decodeText(output.context), queryTerms: output.queryTerms.map(term => scope.decodeText(term)) };
+      proposal = { context: decodedProposal.context.text, queryTerms: decodedProposal.queryTerms.map(term => term.text) };
       let critique;
       if (criticNeed.needed) {
         failureStage = "critic";
-        const criticInput = JSON.stringify({
-          task: "审查检索上下文是否完全受源记忆约束。",
-          source,
-          proposal,
-        });
-        report.criticCalls += 1;
-        criticGeneration = await critic({
-          input: criticInput,
-          systemPrompt: criticPrompt,
+        const criticModel = createMemoryPersonModel(repository, normalizedAgentId, [memory]);
+        const criticScope = criticModel.scope([memory.id]);
+        const criticRequest = {
+          input: JSON.stringify({ source: modelSource(criticModel), ...personModelTable(criticScope),
+            proposal: { context: criticScope.encodeText(decodedProposal.context),
+              queryTerms: decodedProposal.queryTerms.map(term => criticScope.encodeText(term)) } }),
+          systemPrompt: criticPrompt + '\n\n' + PERSON_MODEL_TEXT_INSTRUCTION,
           schema: CRITIC_SCHEMA,
           schemaName: "memory_retrieval_context_critic_v1",
           ...(sourceMaterial ? { sourceMaterial } : {}),
           analyzerRole: "memory-retrieval-context-critic",
-        });
+        };
+        report.criticCalls += 1;
+        criticGeneration = await critic(criticRequest);
         assertEventSourceExecutionCurrent();
-        critique = normalizeCritique(criticGeneration?.output);
+        if (!criticScope.isCurrent()) throw new Error('Retrieval context review person evidence changed.');
+        critique = normalizeCritique(resolveModelOutput(criticRequest, criticGeneration));
+        critique.issues = critique.issues.map(issue => criticScope.decodeText(issue).text);
       } else {
         report.locallyApproved += 1;
         critique = { approved: true, issues: [] };
@@ -371,6 +380,8 @@ export async function generateMemoryRetrievalContexts({
           sourceHash,
           contextText: proposal.context,
           queryTerms: proposal.queryTerms,
+          personSpans: { context: decodedProposal.context.personSpans,
+            queryTerms: decodedProposal.queryTerms.map(term => term.personSpans) },
           provider: clean(proposalGeneration?.metadata?.provider),
           model: clean(proposalGeneration?.model),
           promptVersion: normalizedPromptVersion,

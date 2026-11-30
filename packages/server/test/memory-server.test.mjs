@@ -94,10 +94,18 @@ test("local HTTP product surface reuses Service status, retrieval and editing", 
   const search = await json(await fetch(`${address.baseUrl}/v1/search`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ query: "记得周六一起吃晚饭吗", now: "2026-08-04T12:00:00.000Z" }),
+    body: JSON.stringify({ query: "记得周六一起吃晚饭吗", now: "2026-08-04T12:00:00.000Z", anchorSelection: { legacy: true } }),
   }));
   assert.equal(search.data.fragments[0].memoryId, "event-dinner");
   assert.equal(search.data.trace.persisted, true);
+  const calendarSearch = await json(await fetch(`${address.baseUrl}/v1/search`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ query: "那几天做了什么", time: { date: "2026-08-01", through: { date: "2026-08-02" }, topic: "" },
+      now: "2026-08-04T12:00:00.000Z", persistTrace: false }),
+  }));
+  assert.deepEqual(calendarSearch.data.temporal.coreWindow, { startDate: "2026-08-01", endDate: "2026-08-02" });
+  assert.ok(calendarSearch.data.records.some(record => record.memoryId === "event-dinner"));
   const sessionId = "server-host-session";
   const retrievalHead = await json(await fetch(
     `${address.baseUrl}/v1/runtime-sessions/${sessionId}/retrieval-head`,
@@ -450,4 +458,35 @@ test("HTTP server closes the Memory instance it owns and leaves injected Memory 
   await owned.close(); await borrowed.close();
   assert.equal(ownedCloses, 1);
   assert.equal(borrowedCloses, 0);
+});
+
+test("HTTP state promotion revocation requires a reason before calling the service", async (t) => {
+  const calls = [];
+  const controller = createMemoryHttpServer({ service: {
+    initialize() {},
+    getReviewConsoleProposal() { return { permissions: { canRevoke: true } }; },
+    resolveHighLevelProposal(type, id, options) {
+      calls.push({ type, id, ...options });
+      return { status: "revoked" };
+    },
+  } });
+  t.after(() => controller.close());
+  const { baseUrl } = await controller.listen({ port: 0 });
+  const post = body => fetch(`${baseUrl}/v1/high-level-proposals/state-promotion/promotion-test/revoke`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  for (const body of [{}, { reason: " " }]) {
+    const response = await post(body);
+    assert.equal(response.status, 400);
+    assert.match((await json(response)).error.message, /requires a reason/u);
+  }
+  assert.deepEqual(calls, []);
+  const valid = await post({ reason: "Withdraw the conclusion." });
+  assert.equal(valid.status, 200);
+  await json(valid);
+  assert.deepEqual(calls.map(({ type, id, action, reason }) => ({ type, id, action, reason })), [
+    { type: "state-promotion", id: "promotion-test", action: "revoke", reason: "Withdraw the conclusion." },
+  ]);
 });
