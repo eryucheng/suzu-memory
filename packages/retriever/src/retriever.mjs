@@ -349,16 +349,16 @@ function personQueryMentions(repository, agentId, query, perspective, view, expl
     for (const member of groupOf(id)) add(member, { label: person?.name || person?.role || '人物',
       start: -1, end: -1, referentId: person?.representative || id, selected: true });
   }
-  return { holderSpans, mentions, person: id => persons.get(id),
+  return { holderSpans, mentions, person: id => persons.get(id), hostBindings: Map.groupBy(hosts, host => host.entity_id),
     rows: [...mentions.keys()].map(id => ({ entity: entity(id), labels: [] })) };
 }
 
 function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds, nodeById, queryPerspective, view, personEntityIds }) {
   const normalizedQuery = query.normalize("NFKC").toLocaleLowerCase("zh-CN");
   const scores = new Map(), rankingScores = new Map(), topicalRankingScores = new Map();
-  const topicalIds = new Set(), sparsePersonMemoryIds = new Set();
+  const topicalIds = new Set(), sparsePersonMemoryIds = new Set(), namedSpeakerMemoryIds = new Set();
   const matches = [], named = [];
-  const { mentions: people, holderSpans, rows, person } = personQueryMentions(
+  const { mentions: people, holderSpans, rows, person, hostBindings } = personQueryMentions(
     repository, agentId, normalizedQuery, queryPerspective, view, personEntityIds);
   const roleLabels = [...new Set([...people.values()].flatMap(mentions => mentions.map(mention => mention.lexicalLabel).filter(Boolean)))];
   const lexicalQuery = holderSpans.reduce((text, { start, end }) =>
@@ -412,6 +412,7 @@ function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds
     const memoryIds = [...new Set([...directMemoryIds, ...actorMemoryIds])];
     if (!memoryIds.length) continue;
     const host = ['用户', '助手'].includes(person(entity.id)?.role);
+    const hostActors = hostBindings.get(entity.id) || [];
     const selectivity = isPersonEntity(entity)
       ? 1 - Math.log1p(memoryIds.length) / Math.log1p(eligibleMemoryIds.size + 1)
       : 1 / Math.sqrt(1 + Math.log2(1 + memoryIds.length));
@@ -424,7 +425,11 @@ function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds
         .map(mention => confidence(mention.label)));
       if (entity.kind !== 'concept') scores.set(memoryId, Math.max(scores.get(memoryId) || 0, score));
       if (ranking) {
+        const node = hostActors.length ? nodeById.get(memoryId) : null;
+        const namedSpeaker = node?.kind === 'utterance' && hostActors.some(actor =>
+          actor.actor_role === node.subject_role && actor.actor_key === node.subject_key);
         rankingScores.set(memoryId, Math.max(rankingScores.get(memoryId) || 0, ranking * selectivity));
+        if (namedSpeaker) namedSpeakerMemoryIds.add(memoryId);
         if (!host) topicalRankingScores.set(memoryId, Math.max(topicalRankingScores.get(memoryId) || 0, ranking * selectivity));
         if (!isPersonEntity(entity)) topicalIds.add(memoryId);
         else if (!host && memoryIds.length <= 12) sparsePersonMemoryIds.add(memoryId);
@@ -440,7 +445,8 @@ function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds
       actorMemoryIds,
     });
   }
-  return { scores, rankingScores, topicalRankingScores, matches, topicalIds, sparsePersonMemoryIds, roleLabels, lexicalQuery, entityLabels: [...entityLabels] };
+  return { scores, rankingScores, topicalRankingScores, matches, topicalIds, sparsePersonMemoryIds, namedSpeakerMemoryIds,
+    roleLabels, lexicalQuery, entityLabels: [...entityLabels] };
 }
 
 function vectorScores(input) {
@@ -653,7 +659,8 @@ export async function retrieveMemories({
         nodes: candidateNodes, query: route.query, preparedQuery, scoreLexical,
         bm25Scores: bm25.scores, vectorScores: scopedVectors, entityScores: entities.scores,
         entityRankingScores: preparedQuery.topicTerms.length && !preparedQuery.subjectOnly ? entities.topicalRankingScores : entities.rankingScores,
-        subjectOnlyEntityMemoryIds: personOnlyIds, sparsePersonMemoryIds: entities.sparsePersonMemoryIds, options, includeWeakLexical: true,
+        subjectOnlyEntityMemoryIds: personOnlyIds, sparsePersonMemoryIds: entities.sparsePersonMemoryIds,
+        namedSpeakerMemoryIds: entities.namedSpeakerMemoryIds, options, includeWeakLexical: true,
         accessibilityAdjustments: accessibility, recallReactivationAdjustments: reactivation,
         naturalDecayAdjustments: decay, naturalDecayBypassMemoryIds: new Set(specific.keys()),
         naturalDecaySpecificityByMemory: specific, affectiveAdjustments: affective.adjustments,

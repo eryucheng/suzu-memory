@@ -72,3 +72,27 @@ test('lexical recall binds names and kinship to indexed people at the query cuto
   assert.deepEqual(historical.trace.matchedEntityIds, []);
   assert.doesNotMatch(historical.context, /纸鹤/u);
 });
+
+test('a named speaker and matching topic admit their original statement', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'person-statement-'));
+  const databasePath = path.join(directory, 'memory.db');
+  const database = openMemoryDatabase(databasePath);
+  t.after(() => { database.close(); fs.rmSync(directory, { force: true, recursive: true }); });
+  const repository = new MemoryRepository(database), agentId = 'test-person-statement';
+  const actors = [
+    { actorRole: 'user', actorKey: 'rin', displayName: 'Rin' },
+    { actorRole: 'agent', actorKey: 'suzu', displayName: 'Suzu' },
+  ];
+  const entityIds = actors.map(actor => repository.ensureActorEntity({ agentId, ...actor }).entity.id);
+  const statements = ['I like hotpot.', 'I dislike hotpot.'];
+  for (const [index, actor] of actors.entries()) {
+    const id = 'statement-' + actor.actorKey;
+    repository.upsertMemory({ id, agentId, kind: 'utterance', layer: 'episodic', content: statements[index],
+      subjectRole: actor.actorRole, subjectKey: actor.actorKey });
+    repository.linkMemoryEntities({ memoryId: id, entityIds });
+  }
+  const result = await retrieveMemories({ databasePath, agentId, query: 'Suzu likes hotpot',
+    queryPerspective: { speakerRole: 'agent', speakerKey: 'suzu', speakerNames: ['Suzu'],
+      addresseeRole: 'user', addresseeKey: 'rin', addresseeNames: ['Rin'] } });
+  assert.match(result.context, /I dislike hotpot\./u);
+});

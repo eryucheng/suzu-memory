@@ -178,6 +178,7 @@ export function buildOrdinarySeedCandidates({
   entityRankingScores = entityScores,
   subjectOnlyEntityMemoryIds = new Set(),
   sparsePersonMemoryIds = new Set(),
+  namedSpeakerMemoryIds = new Set(),
   options,
   includeWeakLexical = false,
   accessibilityAdjustments = new Map(),
@@ -227,7 +228,9 @@ export function buildOrdinarySeedCandidates({
       || indexedSupport && (!bm25.shortOnly || semanticSupport || singletonText)
       || specificShort && (strongSupport || topicLift > supportBand / 2));
     const personWithSupport = subjectWithTopic && personRank > 0 && (sparsePerson && topicHit || strongSupport);
-    const admission = independent ? 'independent' : textWithVector || personWithSupport ? 'corroborated' : 'convergence-only';
+    const speakerWithTopic = subjectWithTopic && namedSpeakerMemoryIds.has(node.id) && topicHit;
+    const admission = independent ? 'independent'
+      : textWithVector || personWithSupport || speakerWithTopic ? 'corroborated' : 'convergence-only';
     if (admission === 'convergence-only' && !(includeWeakLexical && lexical.overlap)) continue;
     const prior = priorContribution(node);
     const baseScore = routeMatches.reduce((sum, route) => sum + route.contribution, 0) + prior;
