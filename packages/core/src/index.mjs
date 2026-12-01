@@ -27,7 +27,7 @@ export { buildMemorySearchDocument, conceptSearchText, hasLeadingDialogueReferen
 export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, memoryMaintenanceTaskPayload, enqueueMemoryMaintenanceTasks } from './maintenance-tasks.mjs';
 export { createStateReadView, isProvisionalMemory, isStructuredStateMemory, STATE_REPRESENTATION_LAYERS } from './state-read.mjs';
 export { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, calendarDateKey, isValidCalendarDate, timestampInTimeZone, instantForLocalClock, sourceCalendarTimeKnown,
-  eventCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel, legacyGoalCalendarDate } from './calendar-time.mjs';
+  eventSourceCalendarDate, eventCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel, legacyGoalCalendarDate } from './calendar-time.mjs';
 export { resolveCalendarExpression, CALENDAR_DATE_EXCLUSION, addCalendarDays, resolveRelativeCalendarDate,
   normalizeCalendarRange, calendarArgumentFields, resolveCalendarArguments, recentCalendarWindows } from './calendar-expression.mjs';
 export { EVENT_SOURCE_VERSION, EVENT_SOURCE_PROTOCOL_VERSION, eventSourceError, sourceSnapshot, sourceHash,

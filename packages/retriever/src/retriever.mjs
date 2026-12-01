@@ -6,7 +6,7 @@ export { fuseCandidateLanes } from './candidate-selection.mjs';
 import { formatRecallCandidate, closedStateLabel, renderRecallOutput, createRecallPersonProjection } from './context-renderer.mjs';
 import { createStateReadView, isProvisionalMemory as isProvisionalNode, reportedStateEvidenceAvailable,
   unavailableStructureSummaryIds, REAL_WORLD_COMPATIBLE_FRAMES, memoryWorldsCompatible,
-  readRetrievalCacheStamp,
+  readRetrievalCacheStamp, eventSourceCalendarDate,
   ENTITY_KINDS, listPersonFacts, listObservedPersonNames, createPersonFactView, personEntity, boundActorEntity, worldActorIdentity,
   searchPersonLexical, memoryPersonText, projectIndexedParticipantTexts } from '@suzu-memory/core';
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
@@ -198,26 +198,33 @@ function hasSourceAuthoritySchema(database) {
   return tables.count === 2 && database.prepare('PRAGMA table_info(memory_sources)').all().some(column => column.name === 'authority');
 }
 
-function loadSourceAuthorities(database, schemaKey, agentId, memoryIds, allowsSource) {
-  const result = new Map();
+function loadRecallSources(database, schemaKey, agentId, memoryIds, allowsSource, timeZone) {
+  const authorities = new Map(), sourceDates = new Map();
   const ids = [...new Set(memoryIds.map(clean).filter(Boolean))];
+  const result = { sourceAuthoritiesByMemoryId: authorities, sourceDatesByMemoryId: sourceDates };
   if (!ids.length) return result;
   const readSchemaVersion = () => database.prepare('PRAGMA schema_version').get().schema_version;
   if (!cachedRetrievalRead(sourceAuthoritySchemas, schemaKey, readSchemaVersion(), readSchemaVersion,
     () => hasSourceAuthoritySchema(database))) return result;
   const placeholders = ids.map(() => "?").join(", ");
   for (const row of database.prepare(`
-    SELECT link.memory_id, link.source_id, link.authority
+    SELECT link.memory_id, link.source_id, link.authority, anchor.occurred_at,
+           anchor.lifecycle, anchor.metadata_json
     FROM memory_sources AS link
     JOIN memory_nodes AS memory ON memory.id = link.memory_id
+    LEFT JOIN source_records AS anchor ON anchor.id = link.source_id AND anchor.agent_id = memory.agent_id
+      AND memory.kind = 'event' AND anchor.id = json_extract(memory.metadata_json, '$.eventTimeSourceId')
     WHERE memory.agent_id = ? AND link.memory_id IN (${placeholders}) AND ${reportedStateEvidenceAvailable('link')}
     ORDER BY link.memory_id ASC, link.source_id ASC
   `).all(agentId, ...ids)) {
     if (allowsSource && !allowsSource(row.memory_id, row.source_id)) continue;
-    if (!result.has(row.memory_id)) result.set(row.memory_id, []);
+    if (!authorities.has(row.memory_id)) authorities.set(row.memory_id, []);
+    const values = authorities.get(row.memory_id);
     const authority = clean(row.authority);
-    if (authority && !result.get(row.memory_id).includes(authority)) {
-      result.get(row.memory_id).push(authority);
+    if (authority && !values.includes(authority)) values.push(authority);
+    if (row.occurred_at) {
+      const date = eventSourceCalendarDate({ ...row, metadata: parseJson(row.metadata_json) }, timeZone);
+      if (date) sourceDates.set(row.memory_id, date);
     }
   }
   return result;
@@ -760,9 +767,9 @@ export async function retrieveMemories({
       : { nodes: [], paths: [], activation: null, selection: null, seeds: { enabled: false, candidates: [], connections: [] } };
     signal?.throwIfAborted();
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
-    const authorities = loadSourceAuthorities(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
+    const recallSources = loadRecallSources(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
       ...chain.nodes.map(node => node.id), ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
-    ], sourceView?.allowsSource);
+    ], sourceView?.allowsSource, options.timeZone);
     const actorNames = new Map([
       [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
       [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
@@ -777,8 +784,8 @@ export async function retrieveMemories({
     const personOptions = { laterReports, personText: (node, field) => memoryPersonText(repository, node, field),
       speakerEntity: node => boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id,
       projectPage };
-    const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, showRecallDate: true, actorNames,
-      sourceAuthoritiesByMemoryId: authorities });
+    const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, ...recallSources,
+      showRecallDate: true, actorNames });
     const displayedIds = output.records.map(record => record.memoryId), displayed = new Set(displayedIds);
     const selectedNodes = chain.nodes.filter(node => displayed.has(node.id));
     const relations = (chain.relations || []).filter(relation => displayed.has(relation.toMemoryId));
@@ -846,7 +853,7 @@ export async function retrieveMemories({
         ...(options.includeCandidateContext ? { recallContext: (options.language === 'en'
           ? `Memory status: ${candidate.node.status}; Reality: ${candidate.node.reality || 'unknown'}; Time status: ${candidate.node.temporal_state || 'unknown'}.\n`
           : `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n`) + formatRecallCandidate(candidate.node,
-          { ...options, ...personOptions, sourceAuthoritiesByMemoryId: authorities, maximumContextChars: 1000,
+          { ...options, ...personOptions, ...recallSources, maximumContextChars: 1000,
             showRecallDate: laterReports.has(candidate.node.id) }),
           ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id, laterReports.get(candidate.node.id)?.id].filter(Boolean)) } : {}) } : {}),
       })),

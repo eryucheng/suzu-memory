@@ -8,6 +8,11 @@ export function sourceCalendarTimeKnown(record) {
     && metadata.eventMetadata?.sourceTimeKnown !== false && metadata.eventMetadata?.timelineOrder !== 'synthetic-only';
 }
 
+export function eventSourceCalendarDate(source, timeZone) {
+  return source?.lifecycle === 'active' && sourceCalendarTimeKnown(source)
+    ? dateKeyInTimeZone(source.occurred_at, timeZone) : '';
+}
+
 export function eventCalendarRange(record) {
   const range = record?.metadata?.eventTimeRange;
   return range && sourceCalendarTimeKnown(record) && !record.event_date && !record.eventDate && !record.event_start && !record.eventStart

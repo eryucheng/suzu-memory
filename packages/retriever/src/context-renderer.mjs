@@ -17,7 +17,7 @@ const recallWording = {
     evidenceSeparator: '、', about: name => '关于' + name, namedLabel: (label, name) => label + '（关于' + name + '）',
     selfReport: name => name + '自述', date: '日期', superseded: '已取代（旧版本）', disputed: '存在争议',
     range: '事件期间', month: '事件月份', year: '事件年份', week: '事件周', dates: '事件日期范围',
-    eventDate: '事件日期', eventTime: '事件时间', knownAt: '获知时间', recordedAt: '记录时间',
+    eventDate: '事件日期', eventTime: '事件时间', sourceDate: '来源发言日', knownAt: '获知时间', recordedAt: '记录时间',
     stateDate: '状态记录日期', stateFrom: '状态生效时间', endedAt: '结束时间', status: '状态',
     exception: '适用范围：局部例外', evidence: '相关原话：', missing: '未找到与这条记忆直接关联的原话证据。',
     laterReport: '后续补充',
@@ -34,7 +34,7 @@ const recallWording = {
     evidenceSeparator: ', ', about: name => 'About ' + name, namedLabel: (label, name) => label + ' about ' + name,
     selfReport: name => name ? 'Self-report by ' + name : 'Self-report', date: 'Date', superseded: 'Superseded', disputed: 'Disputed',
     range: 'Event duration', month: 'Event month', year: 'Event year', week: 'Event week', dates: 'Possible event dates',
-    eventDate: 'Event date', eventTime: 'Event time', knownAt: 'Reported at', recordedAt: 'Recorded at',
+    eventDate: 'Event date', eventTime: 'Event time', sourceDate: 'Source message date', knownAt: 'Reported at', recordedAt: 'Recorded at',
     stateDate: 'State recorded on', stateFrom: 'State effective from', endedAt: 'Ended at', status: 'Status',
     exception: 'Scope: local exception', evidence: 'Related quotations:', missing: 'No directly linked quotation found.',
     laterReport: 'Later update',
@@ -249,15 +249,19 @@ export function formatPrimary(primary, evidence, options, {
   const closed = options.closureLabel?.(primary);
   const status = closed ? closed + copy.separator + tag(copy.endedAt, timestamp(primary.valid_to))
     : stateStatusLabel(primary, showsHistory, options.language);
+  const sourceDate = options.sourceDatesByMemoryId?.get(primary.id);
+  const sourceLine = sourceDate ? tag(copy.sourceDate, sourceDate) : '';
+  const timePrefix = time ? '[' + time + ']' + (sourceLine ? '\n' : ' ') : '';
+  const statementPrefix = timePrefix + (sourceLine ? sourceLine + '\n' : '');
   if (options.typed) {
     const prefix = [status ? tag(copy.status, status) + '\n' : '', options.scopedException ? copy.exception + '\n' : '',
-      time ? '[' + time + '] ' : ''].join('');
+      statementPrefix].join('');
     return joinPersonText([prefix, formatStatement(primary, options, Infinity)]);
   }
   const primarySection = [
     status ? tag(copy.status, status) : '',
     options.scopedException ? copy.exception : '',
-    `${time ? `[${time}] ` : ''}${formatStatement(primary, options, options.maximumContextChars)}`,
+    statementPrefix + formatStatement(primary, options, options.maximumContextChars),
   ].filter(Boolean).join("\n");
   const sections = [primarySection];
   if (evidence.length) {

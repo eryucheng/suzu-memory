@@ -25,6 +25,11 @@ const settingChanges = new Set(['start', 'update', 'narrow']);
 const ongoingSetting = (family, row) => row.time === 'future' && ['identity', 'relationship'].includes(family)
   && row.duration === 'ongoing' && settingChanges.has(row.change);
 
+function linkMatchesTarget(link, match) {
+  return (match.predecessorId && link.to.predecessorId === match.predecessorId)
+    || (link.to.candidate && link.to.candidate.anchor.id === match.candidate?.anchor.id);
+}
+
 function observationPriority(row) {
   if (row.verdict === 'protected') return 5;
   if (row.subjectMatch !== 'same' || !comparable.has(row.targetMatch)) return 0;
@@ -219,6 +224,14 @@ export function bindStateJudgment(result, scope, snapshot, inputHash, family) {
   } else if (modelTarget === 'ambiguous') match.reasonCode = 'model-target-ambiguous';
   else if (!returnedObservations) match.reasonCode = 'model-returned-no-observations';
   else if (modelTarget === 'unbound') match.reasonCode = 'model-target-reference-unbound';
+  const independentRelation = family === 'goal' ? 'complements' : family === 'habit' ? 'narrows' : '';
+  if (independentRelation && match.resolution === 'matched'
+    && observations.every(row => ['none', 'start', 'unknown'].includes(row.change))) {
+    const matchingLinks = links.filter(link => linkMatchesTarget(link, match));
+    if (matchingLinks.length && matchingLinks.every(link => link.relation === independentRelation && link.overlap === 'partial')) {
+      match = { resolution: 'new' };
+    }
+  }
   return {
     inputHash, observations, links, match, diagnostics,
     formation: formation && { ...formation,
@@ -399,8 +412,7 @@ function reportable(family, row, target, current, relationship) {
 
 function linkToCurrent(row, judgment, match) {
   return judgment.links.find(link => link.from === row.memoryId
-    && ((match.predecessorId && link.to.predecessorId === match.predecessorId)
-      || (link.to.candidate && link.to.candidate.anchor.id === match.candidate?.anchor.id))
+    && linkMatchesTarget(link, match)
     && !['none', 'unknown'].includes(link.overlap));
 }
 
@@ -439,7 +451,8 @@ function reportedAction(family, row, match, link, scopeKey, target) {
       : family === 'disposition' ? { present: 'affirm', absent: 'deny' }[prior.dispositionClaim?.presence] : undefined;
     if (polarity && polarity !== row.stance) return 'add_scoped_exception';
   }
-  if (link.relation === 'narrows' && link.overlap === 'partial' && isReportedStateActionAllowedForFamily('narrow_scope', family)) return 'narrow_scope';
+  if (link.relation === 'narrows' && link.overlap === 'partial' && row.change === 'narrow'
+    && isReportedStateActionAllowedForFamily('narrow_scope', family)) return 'narrow_scope';
   if (link.relation === 'broadens' && link.overlap === 'partial' && row.change === 'widen'
     && isReportedStateActionAllowedForFamily('supersede', family)) return 'supersede';
   if (link.relation === 'adds_value' && family === 'identity') return 'supersede';

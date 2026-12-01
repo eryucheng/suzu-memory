@@ -1,5 +1,5 @@
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSourceView, eventSourceMaterial, modelCalendarFields,
-  dateKeyInTimeZone, sourceCalendarTimeKnown,
+  eventSourceCalendarDate,
   readOrganizationInput, OrganizationInputChangedError, OrganizationCandidateError,
   expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
   prepareModelRequest, modelRequestTokenBudget, runModelRequestBatches, withModelReferences, updateAssociationGraph,
@@ -72,9 +72,7 @@ const summaryText = ({ title, content }) => ({ title, content });
 function summaryMember(repository, memory) {
   const sources = repository.listMemorySources(memory.id);
   const anchorId = memory.metadata?.eventTimeSourceId;
-  const anchor = anchorId && sources.find(source => source.id === anchorId && source.lifecycle === 'active');
-  const sourceDate = anchor && sourceCalendarTimeKnown(anchor)
-    ? dateKeyInTimeZone(anchor.occurred_at, repository.timeZone) : '';
+  const sourceDate = anchorId && eventSourceCalendarDate(sources.find(source => source.id === anchorId), repository.timeZone);
   return { kind: memory.kind,
     ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange'], sources),
     ...(memory.kind === 'event' && { temporalState: memory.temporal_state }),

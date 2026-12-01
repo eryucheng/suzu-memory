@@ -65,7 +65,8 @@ test('a dated event can be followed to its quotation from a different day', asyn
   const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'dinner',
     content: statement, occurredAt: reportedAt, worldId, worldFrame });
   repository.upsertMemory({ id: 'dinner', agentId, kind: 'event', layer: 'episodic', worldId, worldFrame, reality: 'fictional',
-    content: 'Maria and her mom cooked dinner together.', eventDate: '2023-05-03', knownAt: reportedAt });
+    content: 'Maria and her mom cooked dinner together last night.', eventDate: '2023-05-03',
+    knownAt: '2023-05-01T08:00:00Z', metadata: { eventTimeSourceId: source.id } });
   repository.upsertMemory({ id: 'quotation', agentId, kind: 'utterance', layer: 'evidence', worldId, worldFrame, reality: 'real',
     content: statement, eventStart: reportedAt, metadata: { speaker: 'Maria' } });
   repository.upsertMemory({ id: 'other', agentId, kind: 'utterance', layer: 'evidence', worldId, worldFrame,
@@ -85,7 +86,8 @@ test('a dated event can be followed to its quotation from a different day', asyn
   const first = await session.execute(args);
   assert.deepEqual(first.memoryIds, ['dinner']);
   assert.match(first.text, /\[Event date: 2023-05-03\]/u);
-  assert.doesNotMatch(first.text, /2023-05-04|Reported at/u);
+  assert.match(first.text, /Source message date: 2023-05-04\n.*last night/u);
+  assert.doesNotMatch(first.text, /2023-05-01|Reported at/u);
   const second = await session.execute({ ...args, anchors: ['m1'] });
   assert.deepEqual(second.memoryIds, ['quotation']);
   assert.ok(second.text.includes(statement));

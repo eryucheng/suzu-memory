@@ -1126,6 +1126,42 @@ for (const [dimension, content, value, expected] of [
   }
 });
 
+test('a related goal retains its own active plan and source', async t => {
+  const root = setupRequest({ stateFamily: 'goal', targetLabel: '在社区做志愿服务',
+    content: '我答应继续在社区做志愿服务。' });
+  t.after(() => root.database.close());
+  const initial = await judgeOne(root, () => ({ row: { intent: 'commitment' } }));
+  const next = add(root, { stateFamily: 'goal', targetLabel: '为社区志愿服务筹办义卖', suffix: '2',
+    content: '我打算为社区志愿服务筹办一场旧书义卖。' });
+  const result = await judgeOne(next, task => matchCurrent(task,
+    { value: '筹办一场旧书义卖', intent: 'plan' }, 'partial', 'complements'));
+  const volunteer = root.repository.getMemory(initial.proposal.resultMemoryId);
+  const sale = root.repository.getMemory(result.proposal.resultMemoryId);
+  assert.equal(volunteer.status, 'active');
+  assert.equal(sale.status, 'active');
+  assert.notEqual(sale.id, volunteer.id);
+  assert.match(sale.content, /旧书义卖/u);
+  assert.ok(root.repository.listMemorySources(sale.id).some(source => source.id === next.source.id));
+});
+
+for (const [change, report, expectedStatus] of [
+  ['none', '我最近每周跑三次，每次五公里。', 'active'],
+  ['narrow', '现在我每周只跑步，已经不练琴了。', 'superseded'],
+]) test('a narrower habit replaces the previous habit only when the speaker changes its scope (' + change + ')', async t => {
+  const root = setupRequest({ stateFamily: 'habit', targetLabel: '每周练琴和跑步', content: '我每周都会练琴和跑步。' });
+  t.after(() => root.database.close());
+  const initial = await judgeOne(root, () => ({ row: { value: '每周练琴和跑步' } }));
+  const next = add(root, { stateFamily: 'habit', targetLabel: '每周跑步', suffix: '2',
+    sourceAt: '2026-07-11T14:00:00Z', content: report });
+  const result = await judgeOne(next, task => matchCurrent(task, { value: report, targetMatch: 'narrower', change }, 'partial', 'narrows'));
+  const earlier = root.repository.getMemory(initial.proposal.resultMemoryId);
+  const later = root.repository.getMemory(result.proposal.resultMemoryId);
+  assert.equal(earlier.status, expectedStatus);
+  assert.match(earlier.content, /练琴/u);
+  assert.equal(later.status, 'active');
+  assert.equal(later.content, report);
+});
+
 test('goal progress versions the latest wording and restores the original on withdrawal after confirmation', async t => {
   const config = { stateFamily: 'goal', targetLabel: '讲完三件夜班见闻' };
   const root = setupRequest({ ...config, content: '我答应 7 月 12 日前讲完三件夜班见闻，还没开始。',
