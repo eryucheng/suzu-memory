@@ -18,15 +18,15 @@ function memorySearchTool(language) {
         query: { type: 'string', minLength: 1, maxLength: 2000,
           description: say('完整的检索问题，保留时间原意。', 'The complete search question, preserving its original timing.') },
         time: {
-          type: 'object', additionalProperties: false, required: ['topic'],
+          type: 'object', additionalProperties: false,
           description: say('明确日期或区间用 date，例如 2023-05..2023-07。相对自然周期用 offset。相对区间用 through 填结束，例如下周三到周五填 {"offset":"1week","weekday":3,"through":{"offset":"1week","weekday":5},"topic":""}。距今多久（如两个月前）保留在 query 中，省略 time。',
             'Use date for a stated period or range, such as 2023-05..2023-07. Use offset for relative calendar periods. For a relative range, set through to its end. For next Wednesday through Friday, use {"offset":"1week","weekday":3,"through":{"offset":"1week","weekday":5},"topic":""}. Keep elapsed-time expressions like two months ago in query and omit time.'),
           properties: {
             ...calendarArgumentFields(say('查询日', 'query date'), language, { compact: true }),
             order: { type: 'string', enum: ['latest', 'recent'], description: say('time.order 取 latest 查询上次，取 recent 查询最近。使用时省略日历参数。',
               'Set time.order to latest for the last occurrence or recent for recent occurrences. Omit calendar fields when using this field.') },
-            topic: { type: 'string', maxLength: 2000, description: say('time.topic 填去掉时间条件后要查的人或事。只按日期查时填空字符串。',
-              'Set time.topic to the person or matter without the time expression. Use an empty string for a date-only search.') },
+            topic: { type: 'string', maxLength: 2000, description: say('省略时沿用 query。只按日期查时填空字符串。',
+              'Defaults to query. Use an empty string for a date-only search.') },
           },
         },
         limit: { type: 'integer', minimum: 1, maximum: 10,
@@ -60,7 +60,7 @@ function searchToolTime(value, schema, anchor, say) {
   };
   checkFields(value, schema.properties, 'time');
   const { topic, order, ...calendar } = value;
-  if (typeof topic !== 'string' || topic.length > 2000) {
+  if (topic !== undefined && (typeof topic !== 'string' || topic.length > 2000)) {
     throw invalid(say('time.topic 应为最多 2000 字符的字符串，只按日期查时填空字符串。',
       'Use a string of up to 2,000 characters for time.topic. Use an empty string for a date-only search.'));
   }

@@ -8,12 +8,19 @@ export function createBenchmarkCompletion(config, { environment = process.env, f
   const key = connection.apiKey || environment[connection.apiKeyEnv];
   if (!key) throw new Error('Generation API key is not configured.');
   const endpoint = openAiCompatibleChatEndpoint(connection.baseUrl, connection.type, connection.endpoint);
-  return (messages, { tools, toolChoice, json = false, signal } = {}) => runQuestionOperation(async () => {
+  return (messages, { tools, toolChoice, json = false, signal, finalInstruction } = {}) => runQuestionOperation(async () => {
     signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(connection.timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let requestMessages = messages;
+    if (finalInstruction) {
+      const [first, ...rest] = messages;
+      requestMessages = first?.role === 'system'
+        ? [{ ...first, content: first.content + '\n\n' + finalInstruction }, ...rest]
+        : [{ role: 'system', content: finalInstruction }, ...messages];
+    }
     const payload = { ...connection.extraBody, model: connection.model,
-      max_tokens: connection.maxOutputTokens, temperature: connection.extraBody.temperature ?? 0, messages };
+      max_tokens: connection.maxOutputTokens, temperature: connection.extraBody.temperature ?? 0, messages: requestMessages };
     delete payload.tools;
     delete payload.tool_choice;
     delete payload.response_format;

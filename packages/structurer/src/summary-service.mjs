@@ -1,4 +1,5 @@
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSourceView, eventSourceMaterial, modelCalendarFields,
+  dateKeyInTimeZone, sourceCalendarTimeKnown,
   readOrganizationInput, OrganizationInputChangedError, OrganizationCandidateError,
   expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
   prepareModelRequest, modelRequestTokenBudget, runModelRequestBatches, withModelReferences, updateAssociationGraph,
@@ -68,8 +69,17 @@ function prepareSummary(repository, agentId, memoryId, extraMemberIds, kind) {
 }
 
 const summaryText = ({ title, content }) => ({ title, content });
-const summaryMember = (repository, memory) => ({ kind: memory.kind,
-  ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange'], repository.listMemorySources(memory.id)) });
+function summaryMember(repository, memory) {
+  const sources = repository.listMemorySources(memory.id);
+  const anchorId = memory.metadata?.eventTimeSourceId;
+  const anchor = anchorId && sources.find(source => source.id === anchorId && source.lifecycle === 'active');
+  const sourceDate = anchor && sourceCalendarTimeKnown(anchor)
+    ? dateKeyInTimeZone(anchor.occurred_at, repository.timeZone) : '';
+  return { kind: memory.kind,
+    ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange'], sources),
+    ...(memory.kind === 'event' && { temporalState: memory.temporal_state }),
+    ...(sourceDate && { source: { date: sourceDate } }) };
+}
 
 function summaryInput(job, model, project, shared = false) {
   const members = job.members.map(project);

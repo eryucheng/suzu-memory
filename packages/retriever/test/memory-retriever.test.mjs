@@ -108,7 +108,8 @@ test('default recall keeps long original statements and returns factual metadata
     const output=renderRecallOutput({nodes},DEFAULT_RETRIEVAL_OPTIONS);
     assert.ok(output.context.includes(content));
     assert.ok(output.context.includes('Lin did not attend the camp.'));
-    assert.match(output.context,/事件日期：2026-10-20；获知时间：2026-10-21/u);
+    assert.match(output.context,/\[事件日期：2026-10-20\]/u);
+    assert.doesNotMatch(output.records.find(record => record.memoryId === 'summary').text, /获知时间|2026-10-21/u);
     assert.match(output.context,/推断：Lin/u);
     assert.doesNotMatch(output.context,/你想起|我记得|已解析|来源性质|状态性质/u);
     assert.equal(output.records.length,2);
@@ -180,7 +181,7 @@ test('compact attribution keeps each statement intact and distinguishes its subj
     for (const [body, authority, mode, expected] of [
       [named,'subject_firsthand','explicit',`自述：${named}`],
       [`2026-10-20，${named}`,'subject_firsthand','explicit',`自述：2026-10-20，${named}`],
-      [firstPerson,'subject_firsthand','explicit',`${name}自述：${firstPerson}`],
+      [firstPerson,'subject_firsthand','explicit',`自述（关于${name}）：${firstPerson}`],
       [named,'hearsay','explicit',`转述：${named}`],
       [firstPerson,'model_inference','inferred',`推断（关于${name}）：${firstPerson}`],
       [firstPerson,'unknown','imported',`关于${name}：${firstPerson}`],

@@ -4,6 +4,7 @@ import { MemoryRepository, openMemoryDatabase, createPersonTextAccessor } from '
 import { fitRecallRecords } from '@suzu-memory/retriever';
 import { createMemorySearchSession } from '@suzu-memory/service';
 import { answerWithMemoryTools } from '../src/memory-tool-answer.mjs';
+import { createBenchmarkCompletion } from '../src/benchmark-completion.mjs';
 
 const toolCall = (id, query, anchors) => ({ id, type: 'function',
   function: { name: 'suzu_memory_search', arguments: JSON.stringify({ query, ...(anchors ? { anchors } : {}) }) } });
@@ -75,6 +76,38 @@ test('a batch of tool calls cannot exceed the search-call limit', async () => {
   assert.equal(reads, 2);
   assert.equal(result.search.calls, 2);
   assert.equal(result.messages.filter(message => message.role === 'tool').length, 3);
+});
+
+test('textual tool calls do not become answers when the reader has used its search budget', async t => {
+  const session = createMemorySearchSession({ maximumSearches: 1, language: 'en',
+    memory: { async search() {
+      return { status: 'ready', records: [{ memoryId: 'picnic', text: 'The picnic is on June 12.' }] };
+    } } });
+  t.after(() => session.close());
+  const toolText = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="suzu_memory_search">\n'
+    + '<｜｜DSML｜｜ parameter name="query" string="true">picnic date</｜｜DSML｜｜ parameter>\n'
+    + '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>';
+  const responses = [{ role: 'assistant', tool_calls: [toolCall('picnic-date', 'picnic')] },
+    { role: 'assistant', content: toolText }, { role: 'assistant', content: 'June 12.' }];
+  const requests = [];
+  const complete = createBenchmarkCompletion({ providers: { generation: {
+    model: 'fixture', apiKey: 'fixture', baseUrl: 'https://provider.test/v1', maxOutputTokens: 100, timeoutMs: 5000, extraBody: {},
+  } } }, { fetchImpl: async (_url, request) => {
+    requests.push(JSON.parse(request.body));
+    return new Response(JSON.stringify({ choices: [{ message: responses.shift() }] }));
+  } });
+  const result = await answerWithMemoryTools({ messages: [{ role: 'system', content: 'Search for evidence.' },
+    { role: 'user', content: 'When is the picnic?' }], searchSession: session, requireSearch: true, complete });
+  assert.equal(result.answer, 'June 12.');
+  assert.equal(result.search.searches, 1);
+  assert.equal(requests.length, 3);
+  assert.match(requests[1].messages[0].content, /Answer the question using the evidence available so far/u);
+  assert.match(requests[2].messages[0].content, /Give the final answer directly in plain language/u);
+  for (const request of requests.slice(1)) {
+    assert.equal(request.tools, undefined);
+    assert.ok(request.messages.some(message => message.role === 'tool' && message.content.includes('June 12')));
+    assert.ok(request.messages.every(message => message.content !== toolText));
+  }
 });
 
 function pagingFixture(t) {

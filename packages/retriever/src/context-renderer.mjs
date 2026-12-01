@@ -186,7 +186,7 @@ function formatStatement(node, options, maximum) {
   const namesSubject = name && new RegExp(`(?<![\\p{Script=Latin}\\p{N}_])${escapedName}(?![\\p{Script=Latin}\\p{N}_])`, 'u').test(content);
   const subject = namesSubject ? '' : name;
   const nature = copy.kinds[node.kind] || stateEvidenceNature(node, copy) || sourceEvidenceNature(node, options, copy);
-  const label = nature === copy.reported ? copy.selfReport(subject)
+  const label = nature === copy.reported && node.kind !== 'event' ? copy.selfReport(subject)
     : nature ? subject ? copy.namedLabel(nature, subject) : nature : subject ? copy.about(subject) : '';
   const prefix = realityLabel(node, copy) + (label ? label + copy.colon : '');
   if (options.typed) {
@@ -221,6 +221,7 @@ export function formatPrimary(primary, evidence, options, {
     );
   }
   const rangeLabel = calendarRangeLabel(primary, options.timeZone, copy);
+  const eventRecord = primary.kind === 'event' || primary.kind === 'episode';
   const showsHistory = primary.status !== 'superseded' || (options.historicalStatusVisible?.(primary) ?? true);
   const validTo = showsHistory ? primary.valid_to : null;
   const recordedDate = options.showRecallDate && structuredStateNode(primary)
@@ -235,12 +236,12 @@ export function formatPrimary(primary, evidence, options, {
     : primary.kind === 'episode' && rangeLabel
     ? rangeLabel
     : primary.event_date
-    ? tag(copy.eventDate, primary.event_date) + (primary.known_at ? copy.separator + tag(copy.knownAt, timestamp(primary.known_at)) : '')
+    ? tag(copy.eventDate, primary.event_date)
     : primary.event_start
     ? tag(copy.eventTime, timestamp(primary.event_start) + (primary.event_end ? copy.to + timestamp(primary.event_end) : ''))
     : rangeLabel
     ? rangeLabel
-    : primary.kind === "topic"
+    : eventRecord || primary.kind === 'topic'
     ? ""
     : primary.known_at
     ? tag(copy.knownAt, timestamp(primary.known_at))

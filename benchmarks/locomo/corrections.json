@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "sourceSha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+  "corrections": [
+    {
+      "sampleId": "conv-26",
+      "questionIndex": 94,
+      "before": { "question": "What is Melanie's hand-painted bowl a reminder of?" },
+      "after": { "question": "What is Caroline's hand-painted bowl a reminder of?" },
+      "reason": "D4:5 是 Caroline 的自述。她对 Melanie 说「my hand-painted bowl」，并说它让自己想起艺术和自我表达。"
+    },
+    {
+      "sampleId": "conv-30",
+      "questionIndex": 9,
+      "before": { "question": "Which city have both Jean and John visited?" },
+      "after": { "question": "Which city have both Gina and Jon visited?" },
+      "reason": "D2:5 中 Gina 说自己去过罗马。D15:1 中 Jon 对 Gina 说自己刚去过罗马。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 69,
+      "before": { "question": "What did Maria donate to a homeless shelter in December 2023?" },
+      "after": { "question": "What did Maria donate to a homeless shelter in December 2022?" },
+      "reason": "D2:1 的发言日期是 2022 年 12 月 22 日。Maria 说昨天捐了自己的旧车。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 60,
+      "before": { "answer": "December 11, 2023", "evidence": ["D23:2"] },
+      "after": { "answer": "December 8, 2023", "evidence": ["D23:3"] },
+      "reason": "John 在 2023 年 12 月 11 日的 D23:3 说他在上周五打破助攻纪录。D23:2 是 Tim 在说英国文学课。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 48,
+      "before": { "question": "When did James, Samantha and John go to the baseball game together?" },
+      "after": { "question": "What was the planned date for the baseball game with James, Samantha and John?" },
+      "reason": "D23:5–6 记录了 2022 年 9 月 4 日提出并接受的看球邀请。相约日期是 9 月 11 日，证据支持的是约定。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 21,
+      "before": { "question": "When do Jolene and her partner plan to complete the game \"Walking Dead\"?" },
+      "after": { "question": "What day were Jolene and her partner planning to play \"Walking Dead\"?" },
+      "reason": "D2:30 说的是下周六计划玩这款游戏。原话使用「play」。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 74,
+      "before": { "answer": "Thursday before December 17, 2023." },
+      "after": { "answer": "Tuesday, December 12, 2023" },
+      "reason": "2023 年 12 月 17 日是周日。Evan 在 D20:3 说儿子是上周二摔下自行车的。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 80,
+      "before": { "answer": "January 9, 2023" },
+      "after": { "answer": "January 9, 2024" },
+      "reason": "D24:3 的发言日期是 2024 年 1 月 10 日，Evan 说昨天与朋友出门喝多了。"
+    }
+  ]
+}

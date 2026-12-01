@@ -81,13 +81,15 @@ test('a dated event can be followed to its quotation from a different day', asyn
   } };
   const session = createMemorySearchSession({ memory, language: 'en' });
   t.after(() => session.close());
-  const args = { query: 'cooked dinner', time: { date: '2023-05-03', topic: 'cooked dinner' } };
+  const args = { query: 'cooked dinner', time: { date: '2023-05-03' } };
   const first = await session.execute(args);
   assert.deepEqual(first.memoryIds, ['dinner']);
+  assert.match(first.text, /\[Event date: 2023-05-03\]/u);
+  assert.doesNotMatch(first.text, /2023-05-04|Reported at/u);
   const second = await session.execute({ ...args, anchors: ['m1'] });
   assert.deepEqual(second.memoryIds, ['quotation']);
   assert.ok(second.text.includes(statement));
-  assert.match(second.text, /2023-05-04/u);
+  assert.match(second.text, /2023-05-04[^\n]*Maria/u);
 });
 
 test('native searches continue unread text with stable references and exclude only completed records', async t => {

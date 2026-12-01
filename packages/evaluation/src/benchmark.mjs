@@ -421,7 +421,7 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
               const messages = buildMemoryBenchmarkMessages({ sample, question, mode, recentTurns, requireSearch, language,
                 answerInstruction: dataset.answerInstruction, timeZone: (reader?.defaults || config.defaults).retrieval.timeZone });
               const result = await context.run({ sampleId: sample.id, questionId: question.id, mode, phase: 'answer' }, async () => {
-                if (searchSession) return answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch,
+                if (searchSession) return answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch, language,
                   onSearch: (query, page) => row.retrievals.push({ query, status: page.status, vector: page.result?.vector,
                     records: page.records, outputBudget: page.result?.outputBudget }) });
                 const completion = await complete(messages, { signal });

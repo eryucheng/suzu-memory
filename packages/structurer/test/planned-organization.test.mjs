@@ -779,6 +779,25 @@ for (const changed of ['edit', 'delete', 'source']) test(`episode append uses fu
   summary.assertCurrent();
 });
 
+test('an episode summary receives the plan date separately from the date of its cited message', async t => {
+  const f = fixture(t), episode = seedVisitEpisode(f);
+  const source = f.repository.upsertSource({ agentId: f.agentId, sourceKind: 'conversation', externalId: 'invite',
+    occurredAt: '2026-09-05T16:23:00Z', speaker: 'Lin', content: 'Would you like to join our museum visit next Sunday?' });
+  f.repository.upsertMemory({ id: 'invite', agentId: f.agentId, kind: 'event', layer: 'episodic', title: 'Museum visit',
+    content: 'Lin and Mira agreed to visit the museum next Sunday.', eventDate: '2026-09-13', temporalState: 'planned',
+    knownAt: '2026-09-07T01:00:00Z',
+    metadata: { eventTimeSourceId: source.id } });
+  f.repository.linkSource('invite', source.id);
+  const summary = await generateStructureSummary({ ...f, memoryId: episode.id, extraMemberIds: ['invite'], generator: async request => {
+    const { newMembers, members } = JSON.parse(request.modelInput ?? request.input);
+    const [invite] = (newMembers ?? members).filter(member => member.eventDate === '2026-09-13');
+    assert.equal(invite.temporalState, 'planned');
+    assert.deepEqual(invite.source, { date: '2026-09-06' });
+    return { output: { title: 'Museum visit', content: 'Lin and Mira agreed to visit the museum on September 13.' } };
+  } });
+  assert.match(summary.content, /on September 13/u);
+});
+
 test('typed episodes append only previousSummary and the new members on consecutive requests', async t => {
   const f = fixture(t), { repository, agentId } = f;
   const user = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'lin', displayName: '用户' }).entity;

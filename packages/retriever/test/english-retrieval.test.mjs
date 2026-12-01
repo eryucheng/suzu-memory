@@ -287,13 +287,14 @@ test('ordinary evidence slots retain independent matches instead of adding adjac
   }
 });
 
-test('resolved event dates retain their separate knowledge clock in either query language', async t => {
+test('event results show the event date without the source date in either query language', async t => {
   const recall = fixture(t, [{ id: 'museum', eventDate: '2026-10-20', knownAt: '2026-10-21T01:00:00Z',
-    content: 'Caroline said she visited the museum yesterday. 我昨天参观了博物馆。' }]);
+    content: 'Caroline visited the museum. Caroline 参观了博物馆。' }]);
   for (const query of ['When did Caroline visit the museum?', '我什么时候参观了博物馆？']) {
     const result = await recall(query);
-    assert.match(result.context, /事件日期：2026-10-20；获知时间：2026-10-21/u);
-    assert.ok(result.context.includes('Caroline said she visited the museum yesterday. 我昨天参观了博物馆。'));
+    assert.match(result.context, /\[事件日期：2026-10-20\]/u);
+    assert.doesNotMatch(result.context, /获知时间|2026-10-21/u);
+    assert.match(result.context, /Caroline visited the museum/u);
   }
 });
 

@@ -1,17 +1,37 @@
+// Some providers return their tool-call envelope as assistant text.
+const toolCallText = /^<[｜|]{2}DSML[｜|]{2} calls>\s*<[｜|]{2}DSML[｜|]{2} invoke\b/u;
+
 /** Drive the reader's normal tool calls; the memory service never calls a planner model. */
-export async function answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch = false, onSearch }) {
+export async function answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch = false,
+  language = 'en', onSearch }) {
   const history = structuredClone(messages), steps = [];
-  for (let step = 0; step <= searchSession.limits.maximumSearches; step++) {
+  const finalInstruction = language === 'zh' ? '根据已经获得的证据回答用户的问题。'
+    : 'Answer the question using the evidence available so far.';
+  async function read(options) {
     signal?.throwIfAborted();
+    const response = await complete(history, { signal, ...options });
+    const message = response.message;
+    if (message?.role !== 'assistant') throw new Error('Missing assistant message.');
+    steps.push({ ...response, message: structuredClone(message) });
+    return message;
+  }
+  for (let step = 0; step <= searchSession.limits.maximumSearches; step++) {
     const remaining = searchSession.remaining();
     const canSearch = remaining.searches > 0 && step < searchSession.limits.maximumSearches;
     const mustSearch = requireSearch && searchSession.stats.searches === 0;
-    const response = await complete(history, { signal,
+    let message = await read({
       tools: canSearch ? [{ type: 'function', function: searchSession.tool }] : undefined,
+      ...(canSearch ? {} : { finalInstruction }),
       ...(canSearch && mustSearch ? { toolChoice: { type: 'function', function: { name: searchSession.tool.name } } } : {}) });
-    const message = response.message;
-    if (!message || message.role !== 'assistant') throw new Error('Missing assistant message.');
-    steps.push({ ...response, message: structuredClone(message) });
+    if ((!canSearch && message.tool_calls?.length) || toolCallText.test(message.content?.trim())) {
+      if (mustSearch) throw Object.assign(new Error('The memory answer requires a search before a final answer.'), { code: 'MEMORY_SEARCH_REQUIRED' });
+      const recoveryInstruction = language === 'zh' ? '根据已经获得的证据，直接用自然语言给出最终答案。'
+        : 'Give the final answer directly in plain language, using the evidence already retrieved.';
+      message = await read({ finalInstruction: recoveryInstruction });
+      if (message.tool_calls?.length || toolCallText.test(message.content?.trim())) {
+        throw Object.assign(new Error('Reader returned a tool call in place of a final answer.'), { code: 'MEMORY_FINAL_ANSWER_INVALID' });
+      }
+    }
     history.push(message);
     const calls = message.tool_calls || [];
     if (!calls.length) {
@@ -23,7 +43,6 @@ export async function answerWithMemoryTools({ messages, complete, searchSession,
       history[history.length - 1] = final;
       return { answer, steps, messages: history, search: { ...searchSession.stats } };
     }
-    if (!canSearch) throw new Error('Reader requested tools after the tool-call limit was reached.');
     // Stable tool-result order also keeps the next model request's prefix stable.
     for (const call of calls) {
       signal?.throwIfAborted();
