@@ -18,14 +18,13 @@ import {
 import { buildRelationSnapshot } from "./relation-snapshot.mjs";
 import { DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit } from './prompt.mjs';
 import { measureModelInputTokens } from '@suzu-memory/core';
-import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText,
-  SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText } from './generation-input.mjs';
+import { organizationLanguage, organizationPromptResource, sharedOrganizationMaterialInstruction } from './organization-language.mjs';
 import { memoryBudgetError } from './budgeted-parts.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "relation-system-prompt.md");
-const EXCERPT_INSTRUCTIONS = 'excerpt 标记的来源是原话摘录。需要完整原话时填写 needsFullEvidence。';
-const SELECTION_INSTRUCTIONS = '从 selectionScope.relations 选择两端。至少一端在 currentMemoryIds，另一端可选 historicalMemoryIds。includeCurrentPairs 为 true 时也可连接两条本批记忆。';
+const defaultPrompt = organizationPromptResource('relation-system-prompt');
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -68,7 +67,7 @@ async function recordUsage({ generation, usageLedgerPath, agentId, batchId, warn
 export function prepareRelationGeneration({
   repository, agentId, batchId, memoryIds,
   snapshotOptions = {}, systemPromptPath = DEFAULT_PROMPT_PATH, generator, maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
-  maximumRequestCharacters,
+  maximumRequestCharacters, promptLanguage,
   useSourceExcerpts = true, selectionInBody = false, deferEvidenceChoice = false, sharedNewFirst = false,
 }) {
   const limit = maximumProposals === null ? null : proposalCountLimit(maximumProposals);
@@ -86,13 +85,20 @@ export function prepareRelationGeneration({
   if (scope && !scope.candidateMemoryIds.length && (!scope.includeAnchorPairs || scope.anchorMemoryIds.length < 2)) {
     return { snapshot, request: null, reason: 'no-selected-relation-pairs' };
   }
-  const systemPrompt = fs.readFileSync(path.resolve(systemPromptPath), "utf8").trim();
+  promptLanguage ??= organizationLanguage(snapshot.memories, snapshot.retrospectiveContext);
+  const english = promptLanguage === 'en';
+  const systemPrompt = systemPromptPath === DEFAULT_PROMPT_PATH ? defaultPrompt(promptLanguage) : fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim();
+  const excerptInstruction = english ? 'Sources marked excerpt contain partial quotations. Set needsFullEvidence when the full quotation is needed.'
+    : 'excerpt 标记的来源是原话摘录。需要完整原话时填写 needsFullEvidence。';
+  const selectionInstruction = english ? 'Select endpoints from selectionScope.relations. One endpoint must be in currentMemoryIds. The other may be in historicalMemoryIds, or in currentMemoryIds when includeCurrentPairs is true.'
+    : '从 selectionScope.relations 选择两端。至少一端在 currentMemoryIds，另一端可选 historicalMemoryIds。includeCurrentPairs 为 true 时也可连接两条本批记忆。';
   const buildRequest = excerpted => withGenerationReferences({
     input: buildRelationGenerationInput(snapshot, { excerpted }),
-    buildPersonModel: (rows, sourceRows) => createMemoryPersonModel(repository, agentId, rows, { sourceRows }),
-    systemPrompt: [...(sharedNewFirst ? [SHARED_ORGANIZATION_MATERIAL] : []), systemPrompt, ...(excerpted ? [EXCERPT_INSTRUCTIONS] : []),
-      ...(selectionInBody || scope ? [SELECTION_INSTRUCTIONS] : [])].join('\n\n'),
-    schema: relationOutputSchema(limit, { excerpted }),
+    buildPersonModel: (rows, sourceRows, language) => createMemoryPersonModel(repository, agentId, rows, { sourceRows, language }),
+    systemPrompt: [...(sharedNewFirst ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []), systemPrompt,
+      ...(excerpted ? [excerptInstruction] : []), ...(selectionInBody || scope ? [selectionInstruction] : [])].join('\n\n'),
+    promptLanguage, schema: relationOutputSchema(limit, { excerpted }),
+    ...(english && { modelSchema: relationOutputSchema(limit, { excerpted, language: promptLanguage }) }),
     schemaName: "memory-relation-proposals-v2",
     timeZone: repository.timeZone,
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),

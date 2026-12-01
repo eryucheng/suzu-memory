@@ -2,11 +2,10 @@ import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSo
   readOrganizationInput, OrganizationInputChangedError, OrganizationCandidateError,
   expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
   prepareModelRequest, modelRequestTokenBudget, runModelRequestBatches, withModelReferences, updateAssociationGraph,
-  structureSummaryMembersMatch, createMemoryPersonModel, personModelTable, storedPersonText, resolveModelOutput } from '@suzu-memory/core';
-import { STRUCTURE_SUMMARY_INSTRUCTIONS, MEMORY_STRUCTURE_SUMMARY_SCHEMA, structureSummaryModelSchema, parseStructureSummary } from './prompt.mjs';
+  structureSummaryMembersMatch, createMemoryPersonModel, personModelTable, storedPersonText, resolveModelOutput, memoryTextLanguage } from '@suzu-memory/core';
+import { structureSummaryInstructions, MEMORY_STRUCTURE_SUMMARY_SCHEMA, structureSummaryModelSchema, parseStructureSummary } from './prompt.mjs';
 import { memoryBudgetError } from './budgeted-parts.mjs';
 
-const systemPrompt = STRUCTURE_SUMMARY_INSTRUCTIONS;
 const SUMMARY_OUTPUT_RESERVE = 384;
 
 export { structureSummaryNeedsRefresh };
@@ -40,18 +39,20 @@ function summarySnapshot(repository, agentId, memoryId, extraMemberIds = [], kin
 function prepareSummary(repository, agentId, memoryId, extraMemberIds, kind) {
   const snapshot = summarySnapshot(repository, agentId, memoryId, extraMemberIds, kind);
   const { container, members, existingMemberIds, inputVersion } = snapshot;
+  const language = memoryTextLanguage(members);
   const existing = new Set(existingMemberIds);
   const expectedTarget = memoryId ? { ...expectedStructureSummary(container), memberIds: existingMemberIds } : undefined;
   const additions = members.filter(memory => !existing.has(memory.id));
   let previousSummary;
   if (memoryId && container.kind === 'episode' && existing.size && additions.length
+    && (language !== 'en' || memoryTextLanguage([container]) === 'en')
     && !structureSummaryNeedsRefresh(repository, agentId, memoryId)) {
     if (structureSummaryMembersMatch(readStructureSummaryMaterial(repository, container), memoryId, existingMemberIds, inputVersion)) {
       previousSummary = container;
     }
   }
   const projected = previousSummary ? additions : members;
-  return { kind: container.kind, expectedTarget, previousSummary, members: projected,
+  return { kind: container.kind, language, expectedTarget, previousSummary, members: projected,
     recordIds: [...(previousSummary ? [previousSummary.id] : []), ...projected.map(memory => memory.id)],
     dependencyIds: members.map(memory => memory.id),
     assertCurrent() {
@@ -79,15 +80,17 @@ function summaryInput(job, model, project, shared = false) {
 
 export const STRUCTURE_SUMMARY_BATCH_NAME = 'memory-structure-summary-batch-v1';
 const summaryKeys = count => Array.from({ length: count }, (_, index) => `group${index + 1}`);
-export function structureSummaryBatchSchema(items) {
+export function structureSummaryBatchSchema(items, promptLanguage) {
   const model = Array.isArray(items);
   const count = model ? items.length : items;
   const keys = summaryKeys(count);
   return { type: 'object', additionalProperties: false, required: keys,
     properties: Object.fromEntries(keys.map((key, index) => [key,
-      model ? structureSummaryModelSchema(items[index].kind) : MEMORY_STRUCTURE_SUMMARY_SCHEMA])) };
+      model ? structureSummaryModelSchema(items[index].kind, promptLanguage) : MEMORY_STRUCTURE_SUMMARY_SCHEMA])) };
 }
-const batchPrompt = `${systemPrompt}\n分别为 groups 中每组生成概述，以该组的 key 作为结果字段。每组用 memberIds 对应的记忆，或用 previousSummary 与 newMemberIds 对应的新记忆。`;
+const batchInstructions = language => language === 'en'
+  ? 'For each group, return its summary under the group’s key and use its language for the prose. Use the memories listed by memberIds, or previousSummary with the new memories listed by newMemberIds. Use the member language when language is mixed or unknown.'
+  : '分别为 groups 中每组生成概述，以该组的 key 作为结果字段。每组用 memberIds 对应的记忆，或用 previousSummary 与 newMemberIds 对应的新记忆。';
 
 function decodeSummary(scope, output) {
   const parsed = parseStructureSummary(output);
@@ -102,9 +105,11 @@ function decodeSummary(scope, output) {
   }
 }
 
-function singleSummaryRequest(input, sourceMaterial) {
+function singleSummaryRequest(input, sourceMaterial, promptLanguage) {
   return { schemaName: 'memory-structure-summary-v1', schema: MEMORY_STRUCTURE_SUMMARY_SCHEMA,
-    modelSchema: structureSummaryModelSchema(input.kind), systemPrompt, input: JSON.stringify(input),
+    modelSchema: structureSummaryModelSchema(input.kind, promptLanguage), promptLanguage,
+    systemPrompt: structureSummaryInstructions(promptLanguage) + (promptLanguage === 'en' ? '\nWrite the title and content in English.' : ''),
+    input: JSON.stringify(input),
     ...(sourceMaterial ? { sourceMaterial } : {}) };
 }
 
@@ -125,28 +130,31 @@ export async function generatePlannedStructureSummaries({ repository, agentId, g
     return { ...projectedMembers.get(memory.id), ...summaryText(model.row(memory.id)) };
   };
   const prepare = items => {
+    const promptLanguage = items.some(job => job.language === 'en') ? 'en' : 'zh';
     const dependencyIds = [...new Set(items.flatMap(job => job.dependencyIds))];
     const members = new Map(items.flatMap(job => job.members.map(memory => [memory.id, memory])));
     const previous = new Map(items.filter(job => job.previousSummary).map(job => [job.previousSummary.id, job.previousSummary]));
-    const model = createMemoryPersonModel(repository, agentId, [...new Map([...previous, ...members]).values()]);
+    const model = createMemoryPersonModel(repository, agentId, [...new Map([...previous, ...members]).values()], { language: promptLanguage });
     const sourceMaterial = eventSourceMaterial(repository, agentId, dependencyIds);
-    const scopes = items.map(job => model.scope(job.recordIds));
+    const scopes = items.map(job => model.scope(job.recordIds, job.language));
     const previousProblem = job => job.problem ? { previousResultProblem: job.problem } : {};
     if (items.length === 1) {
       const [job] = items;
       const request = singleSummaryRequest({ ...summaryInput(job, model, memory => project(memory, model)),
-        ...personModelTable(scopes[0]), ...previousProblem(job) }, sourceMaterial);
+        ...personModelTable(scopes[0]), ...previousProblem(job) }, sourceMaterial, promptLanguage);
       return { request, scopes, estimatedOutputTokens: SUMMARY_OUTPUT_RESERVE };
     }
     const keys = summaryKeys(items.length);
     const input = {
-      groups: items.map((job, i) => ({ key: keys[i], ...summaryInput(job, model, memory => memory.id, true),
+      groups: items.map((job, i) => ({ key: keys[i], ...(promptLanguage === 'en' && { language: job.language }),
+        ...summaryInput(job, model, memory => memory.id, true),
         ...personModelTable(scopes[i]), ...previousProblem(job) })),
       memories: [...members.values()].map(memory => ({ id: memory.id, ...project(memory, model) })),
     };
     const request = withModelReferences({ schemaName: STRUCTURE_SUMMARY_BATCH_NAME,
-      schema: structureSummaryBatchSchema(items.length), modelSchema: structureSummaryBatchSchema(items),
-      systemPrompt: batchPrompt, input: JSON.stringify(input),
+      schema: structureSummaryBatchSchema(items.length), modelSchema: structureSummaryBatchSchema(items, promptLanguage),
+      systemPrompt: [structureSummaryInstructions(promptLanguage), batchInstructions(promptLanguage)].join('\n'),
+      promptLanguage, input: JSON.stringify(input),
       allowPartialOutput: true,
       ...(sourceMaterial ? { sourceMaterial } : {}),
     }, { material: input, fields: new Set(['id', 'memberIds', 'newMemberIds']) });
@@ -206,12 +214,13 @@ export async function generatePlannedStructureSummaries({ repository, agentId, g
 export async function generateStructureSummary({ repository, agentId, memoryId, extraMemberIds = [], generator,
   onGeneration = async () => {} }) {
   const summary = prepareSummary(repository, agentId, memoryId, extraMemberIds);
-  const model = createMemoryPersonModel(repository, agentId, [...(summary.previousSummary ? [summary.previousSummary] : []), ...summary.members]);
+  const model = createMemoryPersonModel(repository, agentId, [...(summary.previousSummary ? [summary.previousSummary] : []), ...summary.members],
+    { language: summary.language });
   const scope = model.scope(summary.recordIds);
   const sourceMaterial = eventSourceMaterial(repository, agentId, summary.dependencyIds);
   const request = singleSummaryRequest({ ...summaryInput(summary, model, memory => ({
     ...summaryMember(repository, memory), ...summaryText(model.row(memory.id)),
-  })), ...personModelTable(scope) }, sourceMaterial);
+  })), ...personModelTable(scope) }, sourceMaterial, summary.language);
   const { budgetFailure, request: packet } = prepareModelRequest(request, modelRequestTokenBudget(generator), SUMMARY_OUTPUT_RESERVE);
   if (budgetFailure) throw memoryBudgetError(budgetFailure);
   generator.assertRequestBudget?.(packet);

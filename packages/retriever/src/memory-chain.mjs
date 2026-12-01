@@ -232,12 +232,15 @@ export function followMemoryChain({
   eligibleMemoryIds = null,
   plasticityPolicy,
   revisionEvidenceAvailable = () => true,
+  readAnchorQuotation,
   options,
 }) {
   if (!primary) return { nodes: [], paths: [], activation: null };
   const seeds = seedCandidates.length
     ? seedCandidates
     : [{ node: primary, score: 1 }];
+  const anchorIds = readAnchorQuotation && new Set(seeds.filter(candidate => candidate.continuationAnchor)
+    .map(candidate => candidate.node.id));
   const relationView = 'associative';
   const maximumWork = Math.max(1, Math.trunc(Number(options.maximumActivationWork) || 100));
   const edgeLimit = ` LIMIT ${Math.trunc(maximumWork)}`;
@@ -314,7 +317,8 @@ export function followMemoryChain({
           const neighborId = edge.from_memory_id === current.id
             ? edge.to_memory_id
             : edge.from_memory_id;
-          const node = readNode(neighborId);
+          const node = readNode(neighborId) || (edge.relation === 'supported_by' && anchorIds?.has(current.id)
+            ? readAnchorQuotation(neighborId, current.node) : null);
           if (!nodeAllowedForTraversal(node)) return null;
           if (edge.provenance === STRUCTURE_ASSOCIATION_PROVENANCE && (current.node.status !== 'active'
             || node.status !== 'active' || !memoryWorldsCompatible(current.node, node, { allowRealSpaces: true }))) return null;

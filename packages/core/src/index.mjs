@@ -3,9 +3,11 @@ export { ENTITY_KINDS, personNameTerms, normalizedEntityName, entityNameKey, ent
 export { KINSHIP_ROLE_ALIASES } from './kinship-roles.mjs';
 export { normalizePersonText, createPersonTextAccessor, slicePersonText, personTextEntityIds,
   joinPersonText, renderPersonText, encodePersonText, decodePersonText } from './person-text.mjs';
-export { createPersonModelCodec, createMemoryPersonModel, memoryPersonText, boundActorEntity, personModelTable,
-  mergePersonModelTables, PERSON_MODEL_TEXT_INSTRUCTION } from './person-model-codec.mjs';
-export { personWorldKey, personEntity, storedPersonText, actorEntityId } from './person-storage.mjs';
+export { createPersonModelCodec, createMemoryPersonModel, memoryPersonText, personModelTable,
+  mergePersonModelTables, personModelRoleLabel, personModelTextInstruction, PERSON_MODEL_TEXT_INSTRUCTION } from './person-model-codec.mjs';
+export { detectTextLanguage, memoryTextLanguage } from './text-language.mjs';
+export { personWorldKey, personEntity, storedPersonText, actorEntityId, boundActorEntity, worldActorIdentity } from './person-storage.mjs';
+export { projectIndexedParticipantTexts } from './person-storage.mjs';
 export { listPersonFacts, personRoleCode } from './person-facts.mjs';
 export { createPersonFactView, listObservedPersonNames, visiblePersonRoleLabels } from './person-view.mjs';
 export { searchPersonLexical } from './person-search.mjs';
@@ -25,7 +27,7 @@ export { buildMemorySearchDocument, conceptSearchText, hasLeadingDialogueReferen
 export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, memoryMaintenanceTaskPayload, enqueueMemoryMaintenanceTasks } from './maintenance-tasks.mjs';
 export { createStateReadView, isProvisionalMemory, isStructuredStateMemory, STATE_REPRESENTATION_LAYERS } from './state-read.mjs';
 export { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, calendarDateKey, isValidCalendarDate, timestampInTimeZone, instantForLocalClock, sourceCalendarTimeKnown,
-  eventCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel } from './calendar-time.mjs';
+  eventCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel, legacyGoalCalendarDate } from './calendar-time.mjs';
 export { resolveCalendarExpression, CALENDAR_DATE_EXCLUSION, addCalendarDays, resolveRelativeCalendarDate,
   normalizeCalendarRange, calendarArgumentFields, resolveCalendarArguments, recentCalendarWindows } from './calendar-expression.mjs';
 export { EVENT_SOURCE_VERSION, EVENT_SOURCE_PROTOCOL_VERSION, eventSourceError, sourceSnapshot, sourceHash,
@@ -146,7 +148,7 @@ export { materializePendingMemoryRelationProposals } from './relation-recovery.m
 export { expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
   unavailableStructureSummaryIds, structureSummaryMembersMatch } from './structure-provenance.mjs';
 export { isCurrentDisputeAnchor, readVisibleMemoryDisputes, MEMORY_DISPUTE_PROVENANCE } from './memory-disputes.mjs';
-export { preferenceEvidenceContext, currentPreferenceBehavior, preferenceObservationProof,
+export { preferenceEvidenceContext, isPreferenceBehaviorObservation, currentPreferenceBehavior, preferenceObservationProof,
   preferenceProofCounts, satisfiesPreferenceProof } from './preference-behavior-proof.mjs';
 
 export {

@@ -73,7 +73,7 @@ function resolveTaskParser(request) {
       const children = request.stateAnalysisTasks;
       const taskIds = Array.isArray(children) ? children.map(task => task?.taskId) : [];
       if (!schema || !isDeepStrictEqual(request.schema, schema) || !taskIds.length
-        || (request.modelSchema && !isDeepStrictEqual(request.modelSchema, schema))
+        || (request.modelSchema && !isDeepStrictEqual(request.modelSchema, analysis.stateJudgmentSchema(request.stateFamily, request.promptLanguage)))
         || new Set(taskIds).size !== taskIds.length || taskIds.some((taskId, index) => taskId !== 't'+(index+1))
         || children.some(task => !task?.stateAnalysisRequestId)
         || new Set(children.map(task => task.stateAnalysisRequestId)).size !== children.length) {

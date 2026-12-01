@@ -1,5 +1,5 @@
-import { isCurrentDisputeAnchor, MEMORY_DISPUTE_PROVENANCE, memoryWorldsCompatible } from '@suzu-memory/core';
-import { memoryKnownBy, memoryWithinCalendarWindow } from './temporal-ranking.mjs';
+import { addCalendarDays, isCurrentDisputeAnchor, MEMORY_DISPUTE_PROVENANCE, memoryWorldsCompatible } from '@suzu-memory/core';
+import { memoryKnownBy, memoryRecordedCalendarDate, memoryWithinCalendarWindow } from './temporal-ranking.mjs';
 
 const parse = value => { try { return JSON.parse(value); } catch { return {}; } };
 const ELIGIBILITY_FIELDS = new Set(['id', 'agent_id', 'status', 'kind', 'layer', 'subject_role', 'subject_key',
@@ -75,7 +75,7 @@ function calendarNode(kind, state_family, event_date, event_start, event_end, kn
 }
 
 export function createRecallEligibility(database, agentId, { reader, provisional, unavailable, sourceView,
-  world, cutoffDate, anchors, timeZone }) {
+  world, cutoffDate, anchors, timeZone, calendarWindow }) {
   const pending = new Map(provisional.map(node => [node.id, node]));
   const conditions = [`node.agent_id=?`, `(node.status IN ('active','superseded','disputed')
     OR node.id IN (SELECT value FROM json_each(?)))`];
@@ -123,26 +123,42 @@ export function createRecallEligibility(database, agentId, { reader, provisional
     return neighborIds.get(id);
   } };
   const getRaw = id => pending.get(id) || reader.get(id);
+  let calendarRegistered = false;
+  const calendarWindows = new Map();
+  const calendarCandidates = calendarWindow && calendarIds(calendarWindow);
+  const laterReports = new Map();
   const reportSlots = database.prepare(`${sql} AND node.state_family='preference' AND node.representation_layer='reported'
     AND node.status IN ('active','disputed') AND node.subject_role=? AND node.subject_key=?
-    AND node.canonical_key=? AND node.state_scope_key=?`);
-  const specialIds = database.prepare(`${sql} AND (
+    AND node.canonical_key=? AND node.state_scope_key=?
+    ORDER BY COALESCE(node.known_at, node.valid_from, node.recorded_at) DESC, node.id`);
+  const specialSelection = calendarCandidates
+    ? `SELECT node.id FROM json_each(?) candidate CROSS JOIN memory_nodes node ON node.id=candidate.value WHERE ${base}` : sql;
+  const specialParameters = calendarCandidates ? [JSON.stringify([...calendarCandidates]), ...parameters] : parameters;
+  const specialIds = calendarCandidates?.size === 0 ? [] : database.prepare(`${specialSelection} AND (
     json_extract(node.metadata_json, '$.memoryDisputeSide')=1
     OR (node.state_family='preference' AND node.representation_layer<>'reported'
       AND (json_type(node.metadata_json, '$.accumulatedPreference') IS NOT NULL
-        OR json_type(node.metadata_json, '$.automaticPreferencePromotionHash') IS NOT NULL)))`).all(...parameters).map(row => row.id);
+        OR json_type(node.metadata_json, '$.automaticPreferencePromotionHash') IS NOT NULL)))`)
+    .all(...specialParameters).map(row => row.id);
   const excluded = specialIds.filter(id => {
     const node = getRaw(id);
+    if (node.metadata?.memoryDisputeSide && !node.metadata.manuallyEdited && !disputes.get(id).length) return true;
     if (node.state_family === 'preference' && node.representation_layer !== 'reported'
       && (node.metadata?.accumulatedPreference || node.metadata?.automaticPreferencePromotionHash)) {
-      const reports = reportSlots.all(...parameters, node.subject_role, node.subject_key, node.canonical_key, node.state_scope_key);
-      if (reports.some(({ id }) => {
-        const report = getRaw(id);
-        return !report.metadata?.memoryDisputeSide && (report.status === 'active' || isCurrentDisputeAnchor(report))
-          && memoryWorldsCompatible(node, report, { allowRealSpaces: true });
-      })) return true;
+      const match = reportSlots.all(...parameters, node.subject_role, node.subject_key, node.canonical_key, node.state_scope_key)
+        .find(({ id }) => {
+          const report = getRaw(id);
+          return !report.metadata?.memoryDisputeSide
+            && (report.status === 'active' || isCurrentDisputeAnchor(report))
+            && memoryWorldsCompatible(node, report, { allowRealSpaces: true });
+        });
+      if (match) {
+        const report = getRaw(match.id);
+        if (!calendarWindow || memoryRecordedCalendarDate(report, timeZone) <= calendarWindow.endDate) return true;
+        laterReports.set(id, report);
+      }
     }
-    return node.metadata?.memoryDisputeSide && !node.metadata.manuallyEdited && !disputes.get(id).length;
+    return false;
   });
   const eligibleWhere = excluded.length ? `${base} AND node.id NOT IN (SELECT value FROM json_each(?))` : base;
   const eligibleParameters = excluded.length ? [...parameters, JSON.stringify(excluded)] : parameters;
@@ -164,38 +180,64 @@ export function createRecallEligibility(database, agentId, { reader, provisional
     }
     return visibleNodes.get(id);
   } };
-  let calendarRegistered = false;
-  function selection({ ids, window } = {}) {
-    const filters = [], args = [...eligibleParameters];
-    if (ids) { filters.push('node.id IN (SELECT value FROM json_each(?))'); args.push(JSON.stringify([...ids])); }
-    if (window) {
+  function calendarIds(window) {
+    const { startDate, endDate } = window;
+    const key = startDate + '/' + endDate;
+    if (!calendarWindows.has(key)) {
       if (!calendarRegistered) {
-        database.function('memory_recall_in_window', { varargs: true }, (startDate, endDate, ...fields) => Number(
-          memoryWithinCalendarWindow(calendarNode(...fields), { startDate, endDate }, timeZone)));
+        database.function('memory_recall_in_window', { varargs: true }, (start, end, ...fields) => Number(
+          memoryWithinCalendarWindow(calendarNode(...fields), { startDate: start, endDate: end }, timeZone)));
         calendarRegistered = true;
       }
-      filters.push(`memory_recall_in_window(?, ?, ${dateColumns})`);
-      args.push(window.startDate, window.endDate);
+      // Stored ISO offsets and the query time zone can be on opposite sides of the date line.
+      const first = addCalendarDays(startDate, -2), after = addCalendarDays(endDate, 3);
+      const rows = database.prepare(`
+        WITH bounds(agent, first_date, last_date, first_stamp, after_stamp) AS (VALUES (?, ?, ?, ?, ?)),
+        candidates AS (
+          SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date BETWEEN first_date AND last_date
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date IS NULL
+            AND event_start>=first_stamp AND event_start<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND known_at>=first_stamp AND known_at<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND known_at IS NULL
+            AND ((valid_from>=first_stamp AND valid_from<after_stamp) OR (recorded_at>=first_stamp AND recorded_at<after_stamp))
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND kind='episode'
+            AND event_start<after_stamp AND event_end>=first_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND kind='utterance'
+            AND event_date IS NOT NULL AND event_start>=first_stamp AND event_start<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND kind='utterance'
+            AND event_start IS NULL AND recorded_at>=first_stamp AND recorded_at<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date IS NULL AND event_start IS NULL
+            AND json_extract(metadata_json, '$.eventTimeRange.startDate')<=last_date
+            AND json_extract(metadata_json, '$.eventTimeRange.endDate')>=first_date
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND state_family='goal'
+            AND event_date IS NULL AND event_start IS NULL AND COALESCE(json_extract(metadata_json, '$.reportedStateDraft.goalClaim.deadlineDate'),
+              json_extract(metadata_json, '$.goalClaim.deadlineDate')) BETWEEN first_date AND last_date
+        )
+        SELECT node.id FROM candidates CROSS JOIN memory_nodes node ON node.id=candidates.id CROSS JOIN bounds WHERE ${base}
+          AND memory_recall_in_window(first_date, last_date, ${dateColumns})
+      `).all(agentId, startDate, endDate, first, after, ...parameters);
+      calendarWindows.set(key, new Set(rows.map(row => row.id)));
     }
+    return calendarWindows.get(key);
+  }
+  function selection({ ids, window } = {}) {
+    const filters = [], args = [...eligibleParameters];
+    const calendar = window && calendarIds(window);
+    const match = ids && calendar ? new Set([...ids].filter(id => calendar.has(id))) : ids ? new Set(ids) : calendar;
+    if (match) { filters.push('node.id IN (SELECT value FROM json_each(?))'); args.push(JSON.stringify([...match])); }
     const where = [eligibleWhere, ...filters].join(' AND ');
     const select = `${selectIds} WHERE ${where}`;
-    const match = ids && new Set(ids);
-    const byId = window && database.prepare(`${select} AND node.id=?`);
-    const calendarIds = new Map();
     let count;
     return { where, parameters: args,
       has(id) {
-        if (!has(id) || match && !match.has(id)) return false;
-        if (!window) return true;
-        if (!calendarIds.has(id)) calendarIds.set(id, Boolean(byId.get(...args, id)));
-        return calendarIds.get(id);
+        return (!match || match.has(id)) && has(id);
       },
       get size() { return count ??= database.prepare(`SELECT COUNT(*) AS total FROM (${select})`).get(...args).total; },
       ids: subset => database.prepare(subset ? `${select} AND node.id IN (SELECT value FROM json_each(?))` : select)
         .all(...args, ...(subset ? [JSON.stringify(subset)] : [])).map(row => row.id),
     };
   }
-  return { selection, nodeById, disputes, load(scope, ids) {
+  return { selection, nodeById, disputes, laterReports, load(scope, ids) {
     const idsInScope = scope.ids(ids);
     for (const id of idsInScope) rawVisibility.set(id, true);
     reader.load(idsInScope.filter(id => !pending.has(id)));

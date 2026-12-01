@@ -7,6 +7,22 @@ import { MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
 import { retrieveMemories } from '../src/index.mjs';
 import { createMemorySearchSession } from '../../service/src/search-session.mjs';
 
+test('lexical evidence recognizes an exact phrase containing a host participant name', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'person-exact-phrase-'));
+  const databasePath = path.join(directory, 'memory.db');
+  const database = openMemoryDatabase(databasePath);
+  t.after(() => { database.close(); fs.rmSync(directory, { force: true, recursive: true }); });
+  const repository = new MemoryRepository(database), agentId = 'test-participant-phrase';
+  const actor = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'mira', displayName: 'Mira' }).entity;
+  repository.upsertMemory({ id: 'tent-repair', agentId, kind: 'event', layer: 'episodic', content: {
+    text: 'User repaired a canvas tent.', personSpans: [{ start_utf16: 0, end_utf16: 4, entity_id: actor.id }],
+  } });
+  const result = await retrieveMemories({ databasePath, agentId, query: 'Mira repaired a canvas tent',
+    options: { execution: 'inline', language: 'en' } });
+  assert.equal(result.candidates.find(item => item.memoryId === 'tent-repair')?.exactPhrase, true);
+  assert.match(result.context, /Mira repaired a canvas tent/u);
+});
+
 test('lexical recall binds names and kinship to indexed people at the query cutoff', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'person-recall-'));
   const databasePath = path.join(directory, 'memory.db');

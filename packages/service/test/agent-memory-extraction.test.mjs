@@ -43,11 +43,15 @@ function requestPeople(input) {
   return JSON.parse(table[1]).people;
 }
 
-async function process(memory, memories, entities) {
+async function process(memory, memories, entities, times) {
   let request;
   const result = await memory.processPendingEvents({ sourceScope: scope, generator: async value => {
     request = value;
-    return { output: extractionModelFixture({ memories, ...(entities ? { entities } : {}) }), usage: {} };
+    const output = extractionModelFixture({ memories, ...(entities ? { entities } : {}) });
+    if (times) output.memories = output.memories.map(({ sourceRefs, ...draft }, index) => ({
+      ...draft, evidence: sourceRefs, time: times[index] || null,
+    }));
+    return { output: times ? value.decodeOutput(output) : output, usage: {} };
   } });
   return { result, request };
 }
@@ -144,12 +148,14 @@ test('relative event dates and ranges flow from the model response through archi
       return { ...response.result, context: response.text, records: response.records };
     } finally { session.close(); }
   };
-  const interval = await search({ query: '下周三到周五有哪些安排', time: { ...weekRange, topic: '' } });
+  const intervalQuery = { query: '下周三到周五有哪些安排',
+    time: { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 5 }, topic: '' } };
+  const interval = await search(intervalQuery);
   assert.deepEqual(interval.temporal.coreWindow, expectedRange);
   assert.equal(interval.temporal.source, 'tool-arguments');
   assert.match(interval.context, /事件期间：2026-09-30 至 2026-10-02/u);
   assert.ok(interval.candidates.some(item => item.memoryId === acceptance.id && item.temporalRanking.timeScore === 1));
-  const thursday = await search({ query: '下周四有哪些安排', time: { unit: 'week', offset: 1, weekday: 4, topic: '' } });
+  const thursday = await search({ query: '下周四有哪些安排', time: { offset: '1week', weekday: 4, topic: '' } });
   assert.ok(thursday.records.some(record => record.memoryId === training.id));
   assert.ok(!thursday.records.some(record => record.memoryId === acceptance.id));
 
@@ -158,39 +164,53 @@ test('relative event dates and ranges flow from the model response through archi
     embeddingInputs.push(text);
     return { vector: [1, 0], model: 'fixture' };
   };
-  const day = await search({ query: '下个月15号有哪些安排', time: { unit: 'month', offset: 1, day: 15, topic: '' } }, { embeddingProvider });
+  const day = await search({ query: '下个月15号有哪些安排', time: { offset: '1month', day: 15, topic: '' } }, { embeddingProvider });
   assert.deepEqual(day.temporal.coreWindow, { startDate: '2026-10-15', endDate: '2026-10-15' });
   assert.ok(day.records.some(record => record.memoryId === contract.id));
   assert.ok(!day.records.some(record => record.memoryId === month.id));
   assert.deepEqual(embeddingInputs, []);
 
   const topicSearch = await search({ query: '下个月15号楼要签什么合同',
-    time: { unit: 'month', offset: 1, topic: '15号楼施工合同' } }, { embeddingProvider });
-  assert.deepEqual(embeddingInputs, ['下个月15号楼要签什么合同', '15号楼施工合同']);
+    time: { offset: '1month', topic: '15号楼施工合同' } }, { embeddingProvider });
+  assert.deepEqual(embeddingInputs, ['15号楼施工合同']);
   assert.deepEqual(topicSearch.temporal.coreWindow, { startDate: '2026-10-01', endDate: '2026-10-31' });
-  assert.deepEqual(topicSearch.queryRoutes.map(({ name, query }) => [name, query]), [
-    ['original', '下个月15号楼要签什么合同'], ['calendar-topic', '15号楼施工合同'],
-  ]);
-  assert.deepEqual(topicSearch.queryRoutes[1].window, topicSearch.temporal.coreWindow);
-  assert.ok(topicSearch.queryRoutes[1].eligibleMemories < topicSearch.queryRoutes[0].eligibleMemories);
   assert.ok(topicSearch.records.some(record => record.memoryId === contract.id));
 
   embeddingInputs.length = 0;
   const sameText = await search({ query: '15号楼施工合同',
-    time: { unit: 'month', offset: 1, day: 15, topic: '15号楼施工合同' } }, { embeddingProvider });
-  assert.deepEqual(sameText.queryRoutes.map(({ name }) => name), ['original', 'calendar-topic']);
+    time: { date: '2026-10-15', topic: '15号楼施工合同' } }, { embeddingProvider });
+  assert.ok(sameText.records.some(record => record.memoryId === contract.id));
+  assert.ok(!sameText.records.some(record => record.memoryId === training.id));
   assert.deepEqual(embeddingInputs, ['15号楼施工合同']);
 
-  for (const time of [undefined, null, { unit: 'month', offset: 1, day: 32, topic: '' },
-    { ...weekRange, through: { unit: 'week', offset: 1, weekday: 2 }, topic: '' }]) {
-    const fallback = await search({ query: '下个月15号楼的施工合同', time });
+  for (const [query, time, startDate, endDate] of [
+    ['2026年10月有哪些安排', { date: '2026-10' }, '2026-10-01', '2026-10-31'],
+    ['2027年有哪些安排', { date: '2027' }, '2027-01-01', '2027-12-31'],
+    ['2026年9月到10月有哪些安排', { date: '2026-09..2026-10' }, '2026-09-01', '2026-10-31'],
+  ]) {
+    const result = await search({ query, time: { ...time, topic: '' } });
+    assert.deepEqual(result.temporal.coreWindow, { startDate, endDate });
+  }
+
+  for (const time of [{ offset: '1month', day: 32 }, { date: '2026-02-29' },
+    { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 2 } }]) {
+    await assert.rejects(search({ query: '施工合同', time: { ...time, topic: '施工合同' } }, { embeddingProvider }),
+      { code: 'INVALID_MEMORY_QUERY' });
+  }
+  assert.deepEqual(embeddingInputs, ['15号楼施工合同']);
+
+  for (const time of [undefined, null]) {
+    const fallback = await search({ query: '15号楼的施工合同', time });
     assert.equal(fallback.temporal.matched, false);
     assert.ok(fallback.records.some(record => record.memoryId === contract.id));
   }
+  const elapsed = await search({ query: '两个月前有什么施工合同' }, { now: '2026-12-22T10:00:00Z' });
+  assert.equal(elapsed.temporal.precision, 'approximate');
+  assert.deepEqual(elapsed.temporal.coreWindow, { startDate: '2026-10-07', endDate: '2026-11-06' });
 
   const input = memory.listEventSourceInputs({ owner: scope.owner, spaceId: 'group-only', commitSequence: 6 }).items[0];
   memory.reviseEvent(input.external_id, { action: 'retract', revisionId: 'retract-training-source' });
-  const after = await search({ query: '下周三到周五有哪些安排', time: { ...weekRange, topic: '' } });
+  const after = await search(intervalQuery);
   assert.ok(!after.records.some(record => record.memoryId === training.id));
   assert.ok(after.records.some(record => record.memoryId === acceptance.id));
 });
@@ -681,16 +701,14 @@ test('a commitment and its progress from one message become one sourced current 
   const { result: extracted } = await process(memory, [
     goal('commitment', '寄木刻画册给老贺', 'Mio 答应下周三之前寄出木刻画册。'),
     goal('open_loop', '木刻画册尚未寄出', '木刻画册还在书桌上，尚未寄出。'),
-  ]);
+  ], undefined, [{ ref: 'M0001', unit: 'week', offset: 1, weekday: 3 }]);
   assert.equal(extracted.stateAnalysisRequestsQueued, 2);
 
   const generator = async call => stateJudgmentFixture(call,(task,data)=>{
     const source = taskEvidence(task,data)[0];
     assert.ok([raw,later].includes(source.content));
-    assert.ok(JSON.stringify(call.schema).includes('deadline'));
     const same=task.earlierTaskIds.at(-1)||task.candidateIds[0]||'';
-    return {matchRef:same, row:{value:'寄木刻画册给老贺',intent:'commitment',phase:'in_progress',change:same?'progress':'start',
-      deadline:source.content===raw ? [{sourceId:source.id,relation:'before',unit:'week',offset:1,weekday:3,month:null,day:null,date:null,boundary:'none'}] : [] },
+    return {matchRef:same, row:{value:'下周三之前寄木刻画册给老贺',intent:'commitment',phase:'in_progress',change:same?'progress':'start' },
       links:same ? [{from:task.memoryIds[0],to:same,relation:'supports',overlap:'exact'}] : []};
   });
 
@@ -707,12 +725,12 @@ test('a commitment and its progress from one message become one sourced current 
   const [state, duplicate] = memory.listMemories({ kinds: ['commitment', 'open_loop'] }).items;
   assert.equal(duplicate, undefined);
   assert.equal(state.temporal_state, 'in_progress');
-  assert.equal(state.metadata.reportedStateDraft.goalClaim.deadlineDate, '2026-07-01');
-  assert.equal(state.metadata.reportedStateDraft.goalClaim.deadlineRelation, 'before');
+  assert.equal(state.event_date, '2026-07-01');
   assert.ok(memory.getMemory(state.id).sources.some(source => source.content === raw));
   const recalled = await memory.search('答应老贺哪天之前寄木刻画册，当时寄了吗？', { sourceScope: scope,
     now: '2026-06-30T12:00:00Z', persistTrace: false });
-  assert.match(recalled.context, /2026-07-01之前/u);
+  assert.match(recalled.context, /2026-07-01/u);
+  assert.match(recalled.context, /下周三之前/u);
   assert.match(recalled.context, /没寄呢/u);
   const beforeConfirmation = memory.getMemory(state.id);
   const confirmed = memory.resolveHighLevelProposal('reported-state', creation.id, { action: 'accept' });
@@ -731,6 +749,39 @@ test('a commitment and its progress from one message become one sourced current 
   assert.equal(memory.listMemories({ kinds: ['commitment'] }).items[0].id, state.id);
   memory.resolveHighLevelProposal('reported-state', creation.id, { action: 'dismiss' });
   assert.equal(memory.getMemory(state.id).memory.status, 'deleted');
+});
+
+test('a plan for this month keeps the month while an explicit month-end boundary keeps the day', async t => {
+  const memory = fixture(t);
+  t.after(() => memory.close());
+  const occurredAt = '2023-07-03T10:00:00Z';
+  const plans = [
+    ['Transgender conference', "I'm going to a transgender conference this month.", { ref: 'M0001', unit: 'month', offset: 0 }],
+    ['Submit the paperwork', "I'll submit the paperwork by the end of this month.", { ref: 'M0002', unit: 'month', offset: 0, boundary: 'end' }],
+  ];
+  memory.appendEventSources({ scope, events: plans.map(([, content], index) => ({
+    ...event(index + 1, 'agent-b', 'Mio', content), occurredAt,
+  })) });
+  await process(memory, plans.map(([title, content], index) => candidate({
+    kind: 'plan', stateFamily: 'goal', stateLabel: title, canonicalKey: title, title, content,
+    temporalState: 'planned', eventDate: '', sourceRefs: ['M000' + (index + 1)],
+  })), undefined, plans.map(([, , time]) => time));
+  await memory.runSemanticMaintenance({ processInputEvents: false, sourceScope: scope, structureGenerator: null,
+    generator: async call => stateJudgmentFixture(call, (task, data) => ({
+      row: { value: taskEvidence(task, data)[0].content },
+    })),
+  });
+  const stored = memory.listMemories({ kinds: ['plan'] }).items;
+  const conference = stored.find(node => node.title === plans[0][0]);
+  const paperwork = stored.find(node => node.title === plans[1][0]);
+  assert.equal(conference.event_date, null);
+  assert.deepEqual(conference.metadata.eventTimeRange, { startDate: '2023-07-01', endDate: '2023-07-31', precision: 'month' });
+  assert.equal(paperwork.event_date, '2023-07-31');
+  const recalled = await memory.search('What conference is Mio going to in July 2023?', {
+    sourceScope: scope, now: occurredAt, persistTrace: false,
+  });
+  assert.match(recalled.context, /going to a transgender conference this month/u);
+  assert.match(recalled.context, /Event month: 2023-07/u);
 });
 
 test('a reported preference change and its scoped exception are usable before confirmation', async t => {

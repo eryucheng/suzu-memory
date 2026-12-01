@@ -64,7 +64,8 @@ export function resolveExtractionSpeaker(message, participants) {
 export function resolveExtractionActor({ ref, role, key, name, status }, identity = {}) {
   const participants = identity.participants || [];
   if (ref) {
-    if (!identity.personModel) throw new RangeError('未知人物引用。请使用该请求的 people 表。');
+    if (!identity.personModel) throw new RangeError(identity.promptLanguage === 'en'
+      ? 'Unknown person reference. Use this request’s people table.' : '未知人物引用。请使用该请求的 people 表。');
     return identity.personModel.actor(ref);
   }
   if (role === 'world' || role === 'unknown') return { role, key: '', name: clean(name), status: 'scope' };

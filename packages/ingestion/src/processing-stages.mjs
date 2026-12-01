@@ -5,7 +5,6 @@ import {
   archiveValidatedLongTermEvidence,
   buildLongTermExtractionRequest,
   DIRECT_USER_AGENT_DM_TOPOLOGY,
-  loadLongTermExtractionSystemPrompt,
   inspectGeneratedLongTermExtraction, mapExtractionDraft,
   normalizeGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor,
 } from "@suzu-memory/extraction";
@@ -281,13 +280,13 @@ export function buildCompanionExtractionRequest({
     identity,
     timeZone,
     readEntityHints,
-    systemPrompt: clean(systemPrompt) || loadLongTermExtractionSystemPrompt(),
+    systemPrompt,
   });
 }
 
 export function measureCompanionExtractionRequest({ budget, useCharacters = false, ...options }) {
   if (!useCharacters) return prepareCompanionExtractionPacket({ budget, ...options }).totalTokens;
-  const { request } = buildCompanionExtractionRequest({ ...options, outputLanguage: 'en' });
+  const { request } = buildCompanionExtractionRequest(options);
   return (request.modelInput ?? request.input).length + request.systemPrompt.length
     + JSON.stringify(request.modelSchema ?? request.schema).length + 100;
 }

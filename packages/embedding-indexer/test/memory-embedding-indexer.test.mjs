@@ -212,16 +212,16 @@ test("builds deterministic text from semantic fields without metadata noise", ()
 test('English identity and goal anchors follow the document language and deduplicate terms', () => {
   const identity = { state_family: 'identity', content: 'Avery turned thirty and is a manager.',
     metadata: { stateTarget: { identityField: 'age' } } };
-  assert.match(buildMemoryEmbeddingDocument(identity), /Identity field：age/u);
+  assert.match(buildMemoryEmbeddingDocument(identity), /^Identity field: age$/mu);
   assert.doesNotMatch(buildMemoryEmbeddingDocument({ ...identity, title: 'AGE', content: 'Avery turned thirty.' }), /Identity field/u);
   const occupation = { ...identity, content: 'Avery repaired theatre lights.',
     metadata: { stateTarget: { identityField: 'occupation' } } };
-  assert.match(buildMemoryEmbeddingDocument(occupation), /Identity field：occupation/u);
-  assert.doesNotMatch(buildMemoryEmbeddingDocument(occupation), /身份类别|职业/u);
+  assert.match(buildMemoryEmbeddingDocument(occupation), /^Identity field: occupation$/mu);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument(occupation), /\p{Script=Han}/u);
   const goal = { state_family: 'goal', content: 'Submit the application next week.',
     metadata: { goalClaim: { deadlineDate: '2026-07-24' } } };
-  assert.match(buildMemoryEmbeddingDocument(goal), /Deadline：2026-07-24/u);
-  assert.doesNotMatch(buildMemoryEmbeddingDocument(goal), /截止日期/u);
+  assert.match(buildMemoryEmbeddingDocument(goal), /^Deadline: 2026-07-24$/mu);
+  assert.doesNotMatch(buildMemoryEmbeddingDocument(goal), /\p{Script=Han}/u);
   assert.doesNotMatch(buildMemoryEmbeddingDocument({ ...goal, content: 'Submit by 2026-07-24.' }), /Deadline/u);
 });
 

@@ -12,8 +12,8 @@ const candidate = (content, overrides = {}) => ({ kind: 'event', title: 'Applica
   canonicalKey: '', stateFamily: 'not_applicable', stateLabel: '', reality: 'real', evidenceMode: 'explicit',
   temporalState: 'historical', revisionAction: 'add', eventDate: '', eventStart: '', eventEnd: '', confidence: 1, importance: 0.6, sourceRefs: ['M0001'], ...overrides });
 
-function extractWithTime(built, time, evidence = ['M0001']) {
-  const [{ sourceRefs, ...draft }] = extractionModelFixture([candidate('User completed the application.')]);
+function extractWithTime(built, time, evidence = ['M0001'], temporalState = 'historical') {
+  const [{ sourceRefs, ...draft }] = extractionModelFixture([candidate('User submitted the application.', { temporalState })]);
   return normalizeGeneratedLongTermExtraction({ memories: [{ ...draft, evidence, time }] }, built).memories[0];
 }
 
@@ -21,6 +21,14 @@ test('a date mentioned in original evidence never fills an unknown event date', 
   const built = buildLongTermExtractionInput({ messages: [message('我上周提交了申请，明天查申请进度。')] });
   assert.equal(extractWithTime(built, null).eventDate, '');
   assert.throws(() => extractWithTime(built, null, ['M9999']), /\.evidence/u);
+});
+
+test('English sentences expose separate evidence references without splitting a decimal', () => {
+  const text = 'The reserve tank had 3.5 litres left. water is still running normally.';
+  const built = buildLongTermExtractionInput({ messages: [message(text)] });
+  assert.ok(built.modelInput.includes('〔1〕The reserve tank had 3.5 litres left.〔2〕 water is still running normally.'));
+  assert.deepEqual(extractWithTime(built, null, ['M0001.2']).sourceRefs, ['M0001']);
+  assert.throws(() => extractWithTime(built, null, ['M0001.3']), /\.evidence/u);
 });
 
 test('a date resolved by the model from broader context remains a usable old-style date', () => {
@@ -33,14 +41,14 @@ test('calendar arguments use the selected source day and preserve the supplied p
   const built = buildLongTermExtractionInput({ messages: [message('和吴越说好了，改到下周三下午两点。', {
     timestamp: '2026-07-06T13:10:00Z',
   }), message('下一年开工，具体月份待定。', { timestamp: '2026-12-20T13:00:00Z', id: 'year' })] });
-  const meeting = extractWithTime(built, { ref: 'M0001.2', unit: 'week', offset: 1, weekday: 3, clock: '14:00' }, ['M0001.2']);
+  const meeting = extractWithTime(built, { ref: 'M0001.2', unit: 'week', offset: 1, weekday: 3, clock: '14:00' }, ['M0001.2'], 'planned');
   assert.equal(meeting.eventDate, '2026-07-15');
   assert.equal(meeting.eventStart, '2026-07-15T06:00:00.000Z');
   assert.equal(meeting.eventTimeSourceRef, 'M0001');
-  const nextYear = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 }, ['M0002']);
+  const nextYear = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 }, ['M0002'], 'planned');
   assert.deepEqual(nextYear.eventTimeRange, { startDate: '2027-01-01', endDate: '2027-12-31', precision: 'year' });
   assert.equal(nextYear.eventDate, '');
-  const badAnchor = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 });
+  const badAnchor = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 }, ['M0001'], 'planned');
   assert.equal(badAnchor.eventDate, '');
   assert.equal(badAnchor.eventTimeRange, undefined);
   const invalidDay = extractWithTime(built, { ref: 'M0001', unit: 'month', offset: 7, day: 30 });
@@ -53,12 +61,25 @@ test('local clock resolution uses the event day’s offset and keeps the date fo
     message('明天上午十点在博物馆碰面。', { timestamp: '2026-03-08T03:00:00Z' }),
   ] });
   const argumentsForDay = { ref: 'M0001', unit: 'day', offset: 1 };
-  const valid = extractWithTime(built, { ...argumentsForDay, clock: '10:00' });
+  const valid = extractWithTime(built, { ...argumentsForDay, clock: '10:00' }, ['M0001'], 'planned');
   assert.equal(valid.eventDate, '2026-03-08');
   assert.equal(valid.eventStart, '2026-03-08T17:00:00.000Z');
-  const gap = extractWithTime(built, { ...argumentsForDay, clock: '02:30' });
+  const gap = extractWithTime(built, { ...argumentsForDay, clock: '02:30' }, ['M0001'], 'planned');
   assert.equal(gap.eventDate, valid.eventDate);
   assert.equal(gap.eventStart, '');
+});
+
+test('a completed event can keep its evidence when the model supplies an impossible future date', () => {
+  for (const quote of ['I sent the application last Saturday.', '我上周六提交了申请。']) {
+    const built = buildLongTermExtractionInput({ messages: [message(quote, { timestamp: '2023-08-15T08:20:00Z' })] });
+    const time = { ref: 'M0001', unit: 'week', weekday: 6 };
+    const past = extractWithTime(built, { ...time, offset: -1 }, ['M0001'], 'completed');
+    const contradicted = extractWithTime(built, { ...time, offset: 0 }, ['M0001'], 'completed');
+    assert.equal(past.eventDate, '2023-08-12');
+    assert.equal(contradicted.eventDate, '');
+    assert.equal(contradicted.content, past.content);
+    assert.deepEqual(contradicted.sourceRefs, past.sourceRefs);
+  }
 });
 
 test('a previous repair quote mentioning the date of an object cannot change the date of the action', () => {

@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMaterials,
-  memoryWorldsCompatible, timestampInTimeZone, PERSON_MODEL_TEXT_INSTRUCTION,
+  memoryWorldsCompatible, timestampInTimeZone, personModelTextInstruction,
   createPersonModelCodec, personModelTable, boundActorEntity, memoryPersonText, personEntity, storedPersonText } from '@suzu-memory/core';
-import { extractionContextLanguage, extractionOutputLanguage } from '@suzu-memory/extraction';
+import { detectExtractionLanguage, extractionContextLanguage, extractionOutputLanguage } from '@suzu-memory/extraction';
 import { appendUsageEvent } from '@suzu-memory/usage-ledger';
-import { STATE_JUDGMENT_SCHEMA_NAME, STATE_JUDGMENT_SCHEMAS, readStateJudgmentResults } from './state-judgment-contract.mjs';
+import { STATE_JUDGMENT_SCHEMA_NAME, STATE_JUDGMENT_SCHEMAS, stateJudgmentSchema, readStateJudgmentResults } from './state-judgment-contract.mjs';
 import { previousIdentityValues } from './state-judgment-storage.mjs';
 import { analysisEvidenceOutputLanguage, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 import { stateTargetsCompatible } from './state-memory-candidates.mjs';
@@ -15,17 +15,21 @@ import { stateAnalysisBudgetError } from './request-budget.mjs';
 const resource = name => readFileSync(new URL('../resources/'+name, import.meta.url), 'utf8').trim();
 const common = resource('state-judgment-system-prompt.md');
 const guidance = JSON.parse(resource('state-judgment-family-guidance.json'));
+const englishCommon = resource('state-judgment-system-prompt.en.md');
+const englishGuidance = JSON.parse(resource('state-judgment-family-guidance.en.json'));
 const times = ['occurredAt', 'knownAt', 'recordedAt', 'eventStart', 'eventEnd', 'validFrom', 'validTo'];
 const currencyFields = ['requestId', 'model', 'metadata', 'usage', 'durationMs', 'costAmount', 'costCurrency'];
 const known = job => job.snapshot.memories.map(memory => memory.knownAt).filter(Boolean).sort().at(-1) || job.request.created_at;
 
-export function stateJudgmentLanguage(snapshot) {
-  const language = extractionContextLanguage(snapshot.sourceRecords, source => source.content, analysisEvidenceOutputLanguage);
+export function stateJudgmentLanguage(snapshot, family) {
+  const language = family === 'preference' ? detectExtractionLanguage(snapshot.sourceRecords.map(source => source.content).join('\n'))
+    : extractionContextLanguage(snapshot.sourceRecords, source => source.content, analysisEvidenceOutputLanguage);
   return ['zh', 'en'].includes(language) ? language : 'mixed';
 }
 
 export function stateJudgmentPrompt(family, language) {
-  return ['【输出语言：'+extractionOutputLanguage(language)+'】', common, guidance[family], PERSON_MODEL_TEXT_INSTRUCTION].join('\n\n');
+  return (language === 'en' ? [englishCommon, englishGuidance[family], personModelTextInstruction(language)]
+    : ['【输出语言：'+extractionOutputLanguage(language)+'】', common, guidance[family], personModelTextInstruction(language)]).join('\n\n');
 }
 
 function localTimes(value, timeZone) {
@@ -39,7 +43,7 @@ function localTimes(value, timeZone) {
 export function stateJudgmentBatchKey(job) {
   const { request, snapshot } = job;
   return JSON.stringify([request.batch_id, request.state_family,
-    snapshot.world, stateJudgmentLanguage(snapshot), snapshot[STATE_ANALYSIS_TIME_ZONE]]);
+    snapshot.world, job.language, snapshot[STATE_ANALYSIS_TIME_ZONE]]);
 }
 
 function stateJudgmentIsolationKey({ request, snapshot }) {
@@ -77,7 +81,13 @@ function statePersonMaterial(job, id) {
     ...(context.draft ? [context.draft] : [])];
   const text = row => Object.fromEntries(['title', 'content'].filter(field => row[field] != null)
     .map(field => [field, memoryPersonText(repository, row, field)]));
+  const preferenceScope = row => {
+    const scope = row.preferenceClaim?.scope;
+    return scope && { label: storedPersonText(scope.label, scope.labelPersonSpans),
+      context: storedPersonText(scope.context, scope.contextPersonSpans) };
+  };
   const material = new Map(rows.map(row => [row, { text: text(row),
+    preferenceScope: preferenceScope(row),
     subject: actor(row.subjectRole ?? row.subject_role, row.subjectKey ?? row.subject_key),
     actors: (row.actorRoles || row.roles || []).map(item => actor(item.actorRole, item.actorKey)),
     counterpart: endpoint(row.targetSpec || {}, 'counterpart') }]));
@@ -93,7 +103,8 @@ function statePersonMaterial(job, id) {
       })));
     }
   }
-  return { group: { id, world, entityIds, texts: [...material.values()].flatMap(item => Object.values(item.text))
+  return { group: { id, world, entityIds, texts: [...material.values()].flatMap(item =>
+    [...Object.values(item.text), ...Object.values(item.preferenceScope || {})])
     .concat([...identityValues.values()].flatMap(entries => entries.flatMap(({ value, scope }) => [value, scope]))) },
     targetPeople, sources, material, identityValues };
 }
@@ -101,6 +112,7 @@ function statePersonMaterial(job, id) {
 export function buildStateJudgmentBatch(jobs) {
   const first = jobs[0];
   const family = first.request.state_family;
+  const language = first.language;
   const zone = first.snapshot[STATE_ANALYSIS_TIME_ZONE];
   const pools = { source: new Map(), memory: new Map(), candidate: new Map(), value: new Map() };
   const rows = [];
@@ -108,7 +120,7 @@ export function buildStateJudgmentBatch(jobs) {
   const materialSources = jobs.map(job => job.material).filter(Boolean);
   const material = jobs.map((job, index) => statePersonMaterial(job, 't' + (index + 1)));
   const personModel = createPersonModelCodec({ repository: first.repository, agentId: first.request.agent_id,
-    groups: material.map(item => item.group) });
+    groups: material.map(item => item.group), language });
   function reference(pool, prefix, id, value) {
     const key = JSON.stringify([id, value]);
     if (!pool.has(key)) pool.set(key, { id: prefix+(pool.size+1), ...value });
@@ -123,8 +135,8 @@ export function buildStateJudgmentBatch(jobs) {
     const encode = id => id && codec.encodeEntity(id);
     const encodedPeople = value => Object.fromEntries(Object.entries(value).filter(([, id]) => id).map(([key, id]) => [key, encode(id)]));
     const personRow = (row, value) => {
-      const { text, subject, actors, counterpart } = personMaterial.material.get(row);
-      const { subjectKey, storedSubjectKey, actorRoles, roles, targetSpec, ...rest } = value;
+      const { text, subject, actors, counterpart, preferenceScope } = personMaterial.material.get(row);
+      const { subjectKey, storedSubjectKey, actorRoles, roles, targetSpec, preferenceClaim, ...rest } = value;
       const target = targetSpec && { ...targetSpec };
       if (target && counterpart) {
         delete target.counterpartEntityId;
@@ -133,6 +145,8 @@ export function buildStateJudgmentBatch(jobs) {
         target.counterpart = encode(counterpart);
       }
       return { ...rest, ...Object.fromEntries(Object.entries(text).map(([key, value]) => [key, codec.encodeText(value)])),
+        ...(preferenceClaim && { preferenceClaim: { ...preferenceClaim, scope: { kind: preferenceClaim.scope.kind,
+          label: codec.encodeText(preferenceScope.label), context: codec.encodeText(preferenceScope.context) } } }),
         ...(subject ? { subject: encode(subject) } : subjectKey ? { subjectKey } : {}),
         ...(target && { targetSpec: target }),
         ...((actorRoles || roles) && { actorRoles: (actorRoles || roles).map((item, i) => actors[i]
@@ -207,8 +221,9 @@ export function buildStateJudgmentBatch(jobs) {
   const schema = STATE_JUDGMENT_SCHEMAS[family];
   const request = {
     schemaName: STATE_JUDGMENT_SCHEMA_NAME, schema, stateFamily: family, allowPartialOutput: true,
+    ...(language === 'en' && { modelSchema: stateJudgmentSchema(family, language) }),
     stateAnalysisTasks: jobs.map((job, index) => ({ taskId: rows[index].taskId, stateAnalysisRequestId: job.request.id })),
-    systemPrompt: stateJudgmentPrompt(family, stateJudgmentLanguage(first.snapshot)),
+    systemPrompt: stateJudgmentPrompt(family, language), promptLanguage: language,
     input: JSON.stringify({ world: first.snapshot.world, sourceRecords: [...pools.source.values()],
       memories: [...pools.memory.values()], candidates: [...pools.candidate.values()], tasks: rows }),
     ...(materialSources.length && { sourceMaterial: mergeEventSourceMaterials(materialSources) }),

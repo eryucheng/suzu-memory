@@ -7,8 +7,8 @@ import { formatRecallCandidate, closedStateLabel, renderRecallOutput, createReca
 import { createStateReadView, isProvisionalMemory as isProvisionalNode, reportedStateEvidenceAvailable,
   unavailableStructureSummaryIds, REAL_WORLD_COMPATIBLE_FRAMES, memoryWorldsCompatible,
   readRetrievalCacheStamp,
-  ENTITY_KINDS, listPersonFacts, listObservedPersonNames, createPersonFactView, personEntity, boundActorEntity,
-  searchPersonLexical, memoryPersonText } from '@suzu-memory/core';
+  ENTITY_KINDS, listPersonFacts, listObservedPersonNames, createPersonFactView, personEntity, boundActorEntity, worldActorIdentity,
+  searchPersonLexical, memoryPersonText, projectIndexedParticipantTexts } from '@suzu-memory/core';
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 import { createEventSourceView, DEFAULT_MEMORY_TIME_ZONE, withEventSourceExecution, MemoryRepository, openMemoryDatabase } from "@suzu-memory/core";
 
@@ -278,7 +278,11 @@ function personQueryMentions(repository, agentId, query, perspective, view, expl
   };
   for (const fact of nameFacts) addName(fact.holder_entity_id, fact.name_text, repository.getMemory(fact.source_memory_id));
   for (const host of hosts) addName(host.entity_id, host.display_name);
-  const namedEntities = repository.findEntitiesByNames({ agentId, names });
+  const namedEntities = repository.findEntitiesByNames({ agentId, names }).filter(entity => {
+    if (!worldActorIdentity(entity)) return true;
+    addName(entity.id, entity.canonical_name);
+    return false;
+  });
   for (const { entityId, label, memory } of listObservedPersonNames(repository, agentId, namedEntities, { ...view, names })) {
     addName(entityId, label, memory);
   }
@@ -401,10 +405,15 @@ function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds
     const match = explicit || visibleNames[0];
     if (!match) continue;
     const matchedLabel = match.label, score = confidence(matchedLabel);
+    const scopedActor = worldActorIdentity(entity);
     const inWorld = (mention, id) => {
       const scope = mention.relationship || mention.nameEvidence;
       const world = scope || (isPersonEntity(entity) && (entity.metadata?.world || {}));
-      return !world || memoryWorldsCompatible(world, nodeById.get(id), { allowRealSpaces: true });
+      const node = nodeById.get(id);
+      if (!scope && scopedActor && node?.kind === 'utterance'
+        && node.world_id === world.worldId && node.world_frame === world.worldFrame
+        && node.subject_role === scopedActor.role && node.subject_key === scopedActor.key) return true;
+      return !world || memoryWorldsCompatible(world, node, { allowRealSpaces: true });
     };
     const allowed = id => explicit && inWorld(explicit, id) || visibleNames.some(mention => inWorld(mention, id));
     const links = byEntity.get(entity.id);
@@ -412,7 +421,8 @@ function entitySeedScores(repository, agentId, query, index, { eligibleMemoryIds
     const memoryIds = [...new Set([...directMemoryIds, ...actorMemoryIds])];
     if (!memoryIds.length) continue;
     const host = ['用户', '助手'].includes(person(entity.id)?.role);
-    const hostActors = hostBindings.get(entity.id) || [];
+    const hostActors = scopedActor
+      ? [{ actor_role: scopedActor.role, actor_key: scopedActor.key }] : hostBindings.get(entity.id) || [];
     const selectivity = isPersonEntity(entity)
       ? 1 - Math.log1p(memoryIds.length) / Math.log1p(eligibleMemoryIds.size + 1)
       : 1 / Math.sqrt(1 + Math.log2(1 + memoryIds.length));
@@ -456,7 +466,7 @@ function vectorScores(input) {
 async function vectorScoresInExecution({
   repository,
   agentId,
-  queries,
+  routes,
   embeddingProvider,
   usageLedgerPath,
   now,
@@ -466,12 +476,34 @@ async function vectorScoresInExecution({
   embeddingCacheMaxBytes,
   signal = null,
 }) {
-  const plans = queries.map((query, index) => ({ ...planVectorQuery(query),
-    ...(index ? { source: 'calendar-topic' } : {}) }));
+  const plans = routes.map(({ query, name, eligibleMemoryIds }) => ({ ...planVectorQuery(query), eligibleMemoryIds,
+    ...(name === 'calendar-topic' ? { source: name } : {}) }));
   if (typeof embeddingProvider !== "function") {
     return plans.map(() => ({ status: "disabled", scores: new Map(), usageRecorded: false }));
   }
+  const configuredModel = clean(embeddingProvider.model);
+  const dimensions = Number(embeddingProvider.dimensions) || 0;
+  const loaded = new Map();
+  const vectorsByDimensions = model => {
+    if (!loaded.has(model)) {
+      const rows = repository.listEmbeddings(agentId, model, {
+        includeArchived: true, excludeStateAnalysisDrafts: true, cache: embeddingCache, copy: false, cacheMaxBytes: embeddingCacheMaxBytes,
+        memoryIds: scopedEmbeddingIds,
+      });
+      const allowed = eligibleMemoryIds && !scopedEmbeddingIds
+        ? new Set(eligibleMemoryIds.ids(rows.map(row => row.memory_id))) : null;
+      const scopedRows = allowed ? rows.filter(row => allowed.has(row.memory_id)) : rows;
+      loaded.set(model, new Map([...Map.groupBy(scopedRows, row => row.dimensions)].map(([size, entries]) =>
+        [size, new Map(entries.map(row => [row.memory_id, row.vector]))])));
+    }
+    return loaded.get(model);
+  };
   const pending = [...new Map(plans.filter(plan => plan.text).map(plan => [plan.text, plan])).values()];
+  const available = pending.length && scopedEmbeddingIds && configuredModel ? vectorsByDimensions(configuredModel) : null;
+  if (available && !(dimensions ? available.has(dimensions) : available.size)) {
+    return plans.map(plan => ({ status: plan.text ? 'missing-index' : 'not-run', scores: new Map(), usageRecorded: false,
+      ...(plan.text && { queryText: plan.text, querySource: plan.source, indexedMemories: 0, model: configuredModel, dimensions }) }));
+  }
   const received = new Map();
   async function request(group, batched) {
     let response, failure, usageRecorded = false, warning = '';
@@ -506,28 +538,19 @@ async function vectorScoresInExecution({
   if (pending.length > 1 && typeof embeddingProvider.embedMany === 'function') await request(pending, true);
   else await Promise.all(pending.map(plan => request([plan], false)));
   signal?.throwIfAborted();
-  const loaded = new Map();
   return plans.map(plan => {
     if (!plan.text) return { status: 'not-run', scores: new Map(), usageRecorded: false };
     const { response, failure, vector, usageRecorded, warning } = received.get(plan.text);
     const metadata = { queryText: plan.text, querySource: plan.source, usageRecorded };
     if (failure) return { ...metadata, status: 'error', scores: new Map(),
       warning: [`Embedding 不可用，已退回文本检索：${failure.message}`, warning].filter(Boolean).join('；') };
-    const key = JSON.stringify([response.model, vector.length]);
-    if (!loaded.has(key)) {
-      const rows = repository.listEmbeddings(agentId, response.model, {
-        includeArchived: true, excludeStateAnalysisDrafts: true, cache: embeddingCache, copy: false, cacheMaxBytes: embeddingCacheMaxBytes,
-        memoryIds: scopedEmbeddingIds, dimensions: vector.length,
-      });
-      const allowed = eligibleMemoryIds ? new Set(eligibleMemoryIds.ids(rows.map(row => row.memory_id))) : null;
-      const embeddings = allowed ? rows.filter(row => allowed.has(row.memory_id)) : rows;
-      loaded.set(key, { embeddings,
-        vectors: new Map(embeddings.map(embedding => [embedding.memory_id, embedding.vector])) });
-    }
-    const { embeddings, vectors } = loaded.get(key);
-    return { ...metadata, status: embeddings.length ? 'ready' : 'missing-index',
-      scores: new Map(embeddings.map(embedding => [embedding.memory_id, dot(vector, embedding.vector)])),
-      vectors, model: response.model, indexedMemories: embeddings.length, dimensions: vector.length, warning };
+    const model = available ? configuredModel : response.model;
+    const vectors = vectorsByDimensions(model).get(vector.length) ?? new Map();
+    const scoped = plan.eligibleMemoryIds === eligibleMemoryIds ? vectors
+      : new Map(plan.eligibleMemoryIds.ids().filter(id => vectors.has(id)).map(id => [id, vectors.get(id)]));
+    return { ...metadata, status: scoped.size ? 'ready' : 'missing-index',
+      scores: new Map([...scoped].map(([id, embedding]) => [id, dot(vector, embedding)])),
+      vectors: scoped, model: response.model, indexedMemories: scoped.size, dimensions: vector.length, warning };
   });
 }
 
@@ -548,8 +571,8 @@ export async function retrieveMemories({
   const recallPolicy = normalizeRecallReactivationOptions(options.recallReactivation);
   const decayPolicy = normalizeNaturalDecayOptions(options.naturalDecay);
   const affectivePolicy = normalizeAffectiveBiasOptions(options.affectiveBias);
-  const { retrievalQuery, temporal, calendarQuery, calendarOverview } = createRetrievalQueryPlan({
-    query: normalizedQuery, time, now: executionTime, timeZone: options.timeZone });
+  const { retrievalQuery, temporal, calendarQuery, calendarWindow, calendarOverview } = createRetrievalQueryPlan({
+    query: normalizedQuery, time, now: executionTime, timeZone: options.timeZone, strictCalendar: options.strictCalendar });
   const requestedAnchors = [...new Set((Array.isArray(anchorMemoryIds) ? anchorMemoryIds : [])
     .map(clean).filter(Boolean))].slice(0, 3);
   const resolvedDatabasePath = databasePath === ':memory:' ? databasePath : path.resolve(databasePath);
@@ -578,8 +601,8 @@ export async function retrieveMemories({
     const provisional = loadPendingProvisionalNodes(repository, normalizedAgentId);
     const eligible = createRecallEligibility(database, normalizedAgentId, { reader, provisional,
       unavailable: unavailableSummaries, sourceView, world: worldScope, cutoffDate: temporal.cutoffDate,
-      anchors: requestedAnchors, timeZone: options.timeZone });
-    const { nodeById, disputes } = eligible;
+      anchors: requestedAnchors, timeZone: options.timeZone, calendarWindow });
+    const { nodeById, disputes, laterReports } = eligible;
     const personWorld = !worldScope.allowCrossWorld && worldScope.reality
       ? { reality: worldScope.reality, ...(worldScope.id && { worldId: worldScope.id }),
         ...(worldScope.frame && { worldFrame: worldScope.frame }) } : undefined;
@@ -593,14 +616,15 @@ export async function retrieveMemories({
         statuses: ['active', 'superseded', 'disputed', 'archived'] }).map(ref => ref.memoryId));
       for (const fact of facts) personIds.add(fact.source_memory_id);
     }
-    const eligibleMemoryIds = eligible.selection({ ids: personIds });
+    const eligibleMemoryIds = eligible.selection({ ids: personIds, window: calendarWindow });
     const affective = buildAffectiveCandidateAdjustments({ repository, agentId: normalizedAgentId, policy: affectivePolicy, eligibleMemoryIds });
-    const routes = [{ name: 'original', query: retrievalQuery, eligibleMemoryIds }];
+    const routes = [{ name: calendarWindow ? 'calendar-topic' : 'original',
+      query: calendarWindow && !eligibleMemoryIds.size ? '' : retrievalQuery, eligibleMemoryIds }];
     const calendar = calendarQuery && eligible.selection({ ids: personIds, window: calendarQuery });
     if (calendar?.size) routes.push({ name: 'calendar-topic', query: calendarQuery.text, eligibleMemoryIds: calendar });
-    const vectors = await vectorScores({ repository, agentId: normalizedAgentId, queries: routes.map(route => route.query),
+    const vectors = await vectorScores({ repository, agentId: normalizedAgentId, routes,
       embeddingProvider, usageLedgerPath, now: executionTime, eligibleMemoryIds,
-      scopedEmbeddingIds: sourceView && eligibleMemoryIds.size <= 256 ? eligibleMemoryIds.ids() : null,
+      scopedEmbeddingIds: (calendarWindow && routes[0].query) || (sourceView && eligibleMemoryIds.size <= 256) ? eligibleMemoryIds.ids() : null,
       embeddingCache: options.embeddingCache !== false, embeddingCacheMaxBytes: options.embeddingCacheMaxBytes, signal });
     signal?.throwIfAborted();
     const readEntityStamp = () => readRetrievalCacheStamp(database, 'retrieval-entity-revision');
@@ -608,6 +632,7 @@ export async function retrieveMemories({
     const databaseKey = entityStamp?.identity ? [resolvedDatabasePath, entityStamp.identity] : null;
     const entityIndex = cachedRetrievalRead(entitySearchIndexes, databaseKey && JSON.stringify([...databaseKey, normalizedAgentId]),
       entityStamp?.revision, () => readEntityStamp()?.revision, () => prepareEntitySearchIndex(repository, normalizedAgentId));
+    const participantText = new Map();
     // Both queries use identical admission rules. The date branch changes
     // only its query and eligible records; scores are fused after admission.
     const searched = routes.map((route, index) => {
@@ -631,8 +656,7 @@ export async function retrieveMemories({
         }
       }
       const vector = vectors[index];
-      const scopedVectors = route.eligibleMemoryIds === eligibleMemoryIds ? vector.scores
-        : new Map(route.eligibleMemoryIds.ids([...vector.scores.keys()]).map(id => [id, vector.scores.get(id)]));
+      const scopedVectors = vector.scores;
       const coarse = prefilterCandidateIds(database, normalizedAgentId, preparedQuery,
         { bm25Scores: bm25.scores, vectorScores: scopedVectors, entityScores: entities.scores },
         { ...options, sqlPrefilterThreshold: options.sqlPrefilterThreshold ?? 0 }, route.eligibleMemoryIds.size, route.eligibleMemoryIds);
@@ -642,7 +666,8 @@ export async function retrieveMemories({
       const decay = buildNaturalDecayAdjustments(candidateNodes.filter(node => !isProvisionalNode(node)), executionTime, decayPolicy);
       const conceptLabels = repository.listMemoryConceptLabels({ agentId: normalizedAgentId,
         memoryIds: candidateNodes.map(node => node.id) });
-      const scoreLexical = createSeedLexicalScorer(preparedQuery, { includeQuestions: true, conceptLabels });
+      projectIndexedParticipantTexts(repository, normalizedAgentId, candidateNodes, participantText);
+      const scoreLexical = createSeedLexicalScorer(preparedQuery, { includeQuestions: true, conceptLabels, participantText });
       const specific = new Map();
       if (temporal.matched && temporal.precision === 'exact' && decayPolicy.enabled
         && recallCorePhrases(temporal.remainingQuery).length) {
@@ -678,10 +703,10 @@ export async function retrieveMemories({
       eligibleMemories: route.eligibleMemoryIds.size, candidateCount: route.candidates.length,
       vector: { ...route.vector, scores: undefined, vectors: undefined },
       bm25: { status: route.bm25.status, audit: route.bm25.audit },
-      ...(route.name === 'calendar-topic' ? { window: { startDate: calendarQuery.startDate, endDate: calendarQuery.endDate } } : {}) }));
+      ...(route.name === 'calendar-topic' ? { window: temporal.coreWindow } : {}) }));
     let convergenceCandidates = searched.flatMap(route => route.candidates);
     // Topicless calendar browsing can seed records without lexical or vector matches.
-    const overview = calendarOverview && eligible.selection({ ids: personIds, window: temporal.toleranceWindow });
+    const overview = calendarOverview && (calendarWindow ? eligibleMemoryIds : eligible.selection({ ids: personIds, window: temporal.toleranceWindow }));
     const dateCandidates = overview ? temporalOverviewCandidates(eligible.load(overview), temporal,
       options).slice(0, options.maximumCandidates).map(candidate => ({
         ...candidate, score: 0, temporalRanking: undefined,
@@ -713,7 +738,7 @@ export async function retrieveMemories({
     const stateView = createStateReadView({ repository, agentId: normalizedAgentId,
       provisionalNodes: provisional, eligibleMemoryIds: contextMemoryIds, sourceView });
     const stateDisplay = {
-      closureLabel: node => closedStateLabel(stateView.closurePhase(node)),
+      closureLabel: node => closedStateLabel(stateView.closurePhase(node), options.language),
       historicalStatusVisible: node => {
         if (!sourceView || !node.metadata?.reportedStateTransitionId || stateView.closurePhase(node)) return true;
         const current = stateView.current(node, { includeClosed: true });
@@ -728,7 +753,7 @@ export async function retrieveMemories({
     const chain = traversalCandidates.some(candidate => candidate.admission !== 'convergence-only')
       ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
       primaryCandidate, candidates, convergenceCandidates, traversalCandidates, graphMemoryIds,
-      eligibleMemoryIds: contextMemoryIds, plasticityPolicy,
+      eligibleMemoryIds: contextMemoryIds, plasticityPolicy, calendarWindow,
       preparedQuery, scoreLexical, embeddingVectors: vector.vectors, stateView, preferredMemoryId, disputes, nodeById,
       eligibleSourceIds: sourceView?.sourceIds, allowsSource: sourceView?.allowsSource,
       cutoffDate: temporal.cutoffDate, options: { ...options, ...stateDisplay } })
@@ -742,13 +767,14 @@ export async function retrieveMemories({
       [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
       [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
     ].filter(([key, name]) => key && name));
-    const speakerEntityId = boundActorEntity(repository, normalizedAgentId, queryPerspective.speakerRole, queryPerspective.speakerKey)?.id;
-    const projectPage = createRecallPersonProjection(repository, normalizedAgentId, { sourceView, at: personAt, speakerEntityId });
+    const speakerEntityId = boundActorEntity(repository, normalizedAgentId, queryPerspective.speakerRole, queryPerspective.speakerKey, personWorld)?.id;
+    const projectPage = createRecallPersonProjection(repository, normalizedAgentId,
+      { sourceView, at: personAt, speakerEntityId, language: options.language });
     const visibleField = (node, field) => {
       if (!node[field]) return node[field];
       return projectPage([{ record: { world: node }, value: memoryPersonText(repository, node, field) }]).texts[0];
     };
-    const personOptions = { personText: (node, field) => memoryPersonText(repository, node, field),
+    const personOptions = { laterReports, personText: (node, field) => memoryPersonText(repository, node, field),
       speakerEntity: node => boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id,
       projectPage };
     const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, showRecallDate: true, actorNames,
@@ -756,7 +782,8 @@ export async function retrieveMemories({
     const displayedIds = output.records.map(record => record.memoryId), displayed = new Set(displayedIds);
     const selectedNodes = chain.nodes.filter(node => displayed.has(node.id));
     const relations = (chain.relations || []).filter(relation => displayed.has(relation.toMemoryId));
-    const explanationMemoryIds = [...new Set(relations.map(relation => relation.fromMemoryId))]
+    const explanationMemoryIds = [...new Set([...relations.map(relation => relation.fromMemoryId),
+      ...output.records.flatMap(record => record.laterReportMemoryId ? [record.laterReportMemoryId] : [])])]
       .filter(id => !isProvisionalNode(nodeById.get(id)));
     const primary = selectedNodes[0];
     const status = primary ? 'ready' : 'no-match';
@@ -816,19 +843,23 @@ export async function retrieveMemories({
         recallReactivation: candidate.recallReactivation || null,
         naturalDecay: candidate.naturalDecay ? { ...candidate.naturalDecay, bypassed: Boolean(candidate.naturalDecay.bypassed) } : null,
         affectiveBias: candidate.affectiveBias || null, provisional: Boolean(candidate.provisional),
-        ...(options.includeCandidateContext ? { recallContext: `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n` + formatRecallCandidate(candidate.node,
-          { ...options, ...personOptions, sourceAuthoritiesByMemoryId: authorities, maximumContextChars: 1000 }),
-          ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id]) } : {}) } : {}),
+        ...(options.includeCandidateContext ? { recallContext: (options.language === 'en'
+          ? `Memory status: ${candidate.node.status}; Reality: ${candidate.node.reality || 'unknown'}; Time status: ${candidate.node.temporal_state || 'unknown'}.\n`
+          : `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n`) + formatRecallCandidate(candidate.node,
+          { ...options, ...personOptions, sourceAuthoritiesByMemoryId: authorities, maximumContextChars: 1000,
+            showRecallDate: laterReports.has(candidate.node.id) }),
+          ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id, laterReports.get(candidate.node.id)?.id].filter(Boolean)) } : {}) } : {}),
       })),
       records: output.records.map(({ document, ...record }) => Object.defineProperty({ ...record,
         ...(sourceView ? { eventSources: sourceView.sourcesFor([record.memoryId,
+          ...(record.laterReportMemoryId ? [record.laterReportMemoryId] : []),
           ...relations.filter(relation => relation.toMemoryId === record.memoryId).map(relation => relation.fromMemoryId)]) } : {}) },
         'document', { value: document })),
       fragments: primary ? [{ memoryId: primary.id, memoryIds: displayedIds, memoryType: primary.kind,
         provisional: isProvisionalNode(primary), provisionalReviewDecisionId: primary.provisional_decision_id || '', text: output.text,
         evidenceIds: selectedNodes.filter(node => node.kind === 'utterance').map(node => node.id),
         ...(sourceView ? { eventSources: sourceView.sourcesFor([...displayedIds, ...explanationMemoryIds]) } : {}) }] : [],
-      context: output.context, personAt, speakerEntityId, guidance: options.guidance,
+      context: output.context, personAt, speakerEntityId, language: options.language, guidance: options.guidance,
       outputBudget: output.outputBudget, matchedEntities: entities.matches,
       disclosureLevel: !primary ? 'none' : primary.kind === 'utterance' ? 'evidence'
         : selectedNodes.length > 1 ? 'related-memories' : 'conclusion', vector: { ...vector, scores: undefined, vectors: undefined },

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { dateKeyInTimeZone, executionEventSourceView, resolveCalendarArguments, readReportedStateDraft, PREFERENCE_SCOPE_KINDS,
+import { executionEventSourceView, readReportedStateDraft, PREFERENCE_SCOPE_KINDS,
   personRoleCode } from '@suzu-memory/core';
 import { STATE_FAMILY_POLICY } from './state-family-policy.mjs';
 import { preferenceEvidenceContext } from './preference-snapshot.mjs';
@@ -9,19 +9,14 @@ export const stateJudgmentHash = value => createHash('sha256').update(JSON.strin
 const clean = value => String(value ?? '').trim();
 const unique = items => [...new Set(items)];
 
-function getDeadline(row, sources, timeZone) {
-  const dates = new Map();
-  for (const item of row.deadline || []) {
-    const source = sources.get(item.sourceId);
-    if (!source || !row.sourceIds.includes(item.sourceId)) continue;
-    const anchor = source.sourceTimeKnown === false ? '' : dateKeyInTimeZone(source.occurredAt, timeZone) || '';
-    const range = resolveCalendarArguments(anchor, item);
-    if (!range) continue;
-    const date = item.boundary === 'start' ? range.startDate
-      : item.boundary === 'end' || range.startDate === range.endDate ? range.endDate : '';
-    if (date) dates.set(date+' '+item.relation, { deadlineDate: date, deadlineRelation: item.relation, timeReference: item.relation === 'before' ? date+'之前' : '最晚 '+date });
+function stateTextFields(row, fields) {
+  const stored = {};
+  for (const [name, field] of Object.entries(fields)) {
+    stored[name] = row[field];
+    const personSpans = row[`${field}PersonSpans`];
+    if (personSpans?.length) stored[`${name}PersonSpans`] = personSpans;
   }
-  return dates.size === 1 ? dates.values().next().value : {};
+  return stored;
 }
 
 export function recordStateJudgment(repository, request, judgment, match, snapshot, receipt, sourceMaterial) {
@@ -82,9 +77,8 @@ export function recordStateJudgment(repository, request, judgment, match, snapsh
       payloadSchemaVersion: STATE_JUDGMENT_VERSION,
       payload: { stateJudgment: row, analysisRequest: { id: requestId },
         ...(stateFamily === 'preference' && { preferenceTarget: { label: request.target_label,
-          subjectLabel: snapshot.target.subjectLabel } }),
-        ...(stateFamily === 'goal' && { calendar: getDeadline(row, source, repository.timeZone) }) },
-      scope: { currentRepresentationLayer: layer, label: row.scope },
+          subjectLabel: snapshot.target.subjectLabel } }) },
+      scope: { currentRepresentationLayer: layer, ...stateTextFields(row, { label: 'scope' }) },
       excludedReason: qualification === 'excluded' ? row.reason || row.verdict : '', observedAt,
     });
   });
@@ -168,27 +162,27 @@ const knownStance = row => row.stance === 'deny' ? 'denies' : row.stance === 'af
 const prefers = row => row.stance === 'deny' ? 'negative' : 'positive';
 export function statePreferenceScope(row, target) {
   return row.storedPreferenceScope || { kind: row.scopeKind,
-    label: row.scopeKind === 'subcategory' && row.scope ? row.scope : target.stateLabel,
-    context: row.scopeKind === 'context_only' ? row.scope : '' };
+    ...(row.scopeKind === 'subcategory' && row.scope ? stateTextFields(row, { label: 'scope' }) : { label: target.stateLabel }),
+    ...(row.scopeKind === 'context_only' ? stateTextFields(row, { context: 'scope' }) : { context: '' }) };
 }
 const report = { holderStatementStatus: 'directly-reported', externalVerificationStatus: 'unverified' };
 const claimFor = {
-  goal: (row, target, observation) => ({
-    text: row.value, intentionLevel: row.intent, responsibility: row.responsibility,
-    lifecycle: row.time === 'future' ? 'future' : row.phase, ...observation.payload.calendar,
+  goal: row => ({
+    ...stateTextFields(row, { text: 'value' }), intentionLevel: row.intent, responsibility: row.responsibility,
+    lifecycle: row.time === 'future' ? 'future' : row.phase,
     holderStatementStatus: 'directly-reported', sharedConfirmation: row.responsibility === 'shared' ? 'unconfirmed' : 'not-applicable',
     executionStatus: 'unverified', completionStatus: 'not-established',
   }),
   condition: row => ({ presence: row.stance === 'deny' ? 'absent' : 'present', conditionKind: row.conditionKind,
-    effect: row.effect, temporality: row.time, scope: { matchedLabel: row.value, scopeLabel: row.scope }, ...report }),
-  belief: row => ({ text: row.value, stance: knownStance(row), truthStatus: 'unverified' }),
+    effect: row.effect, temporality: row.time, scope: stateTextFields(row, { matchedLabel: 'value', scopeLabel: 'scope' }), ...report }),
+  belief: row => ({ ...stateTextFields(row, { text: 'value' }), stance: knownStance(row), truthStatus: 'unverified' }),
   habit: row => ({ patternType: row.pattern, regularity: row.regularity, constraint: row.constraint,
-    scope: { matchedLabel: row.value, scopeLabel: row.scope }, holderStatementStatus: 'directly-reported',
+    scope: stateTextFields(row, { matchedLabel: 'value', scopeLabel: 'scope' }), holderStatementStatus: 'directly-reported',
     observedRegularityStatus: 'unverified', preferenceStatus: 'not-inferred' }),
   identity: (row, target) => ({
     identityField: target.identityField, identityLabel: target.stateLabel, fieldCardinality: target.fieldCardinality,
-    valueText: row.values.length ? row.values.map(value => value.valueText).join('; ') : row.value,
-    ...(row.values.length && { values: row.values }), scope: { valueScope: row.scope },
+    ...(row.values.length ? { valueText: row.values.map(value => value.valueText).join('; '), values: row.values }
+      : stateTextFields(row, { valueText: 'value' })), scope: stateTextFields(row, { valueScope: 'scope' }),
     sensitivity: row.sensitivity, ...report,
   }),
   preference: (row, target) => ({ objectLabel: target.stateLabel, polarity: prefers(row),
@@ -204,19 +198,20 @@ const claimFor = {
     holderViewStatus: 'directly-reported', expressedDirection: row.direction, truthStatus: 'unverified',
     sharedConfirmation: 'unconfirmed', runtimeAuthority: 'none' }),
   disposition: row => ({ presence: row.stance === 'deny' ? 'absent' : 'present',
-    scope: { responseLabel: row.value, situationLabel: row.scope }, holderStatementStatus: 'direct-self-description',
+    scope: stateTextFields(row, { responseLabel: 'value', situationLabel: 'scope' }), holderStatementStatus: 'direct-self-description',
     crossContextStatus: 'unverified', externalConstraintStatus: row.constraint, objectiveDispositionStatus: 'not-established' }),
   affective_association: (row, target) => ({
     trigger: { role: target.triggerRole, key: target.triggerKey, type: row.triggerType, label: target.triggerLabel,
       targetMatch: row.targetMatch === 'narrower' ? 'subcategory' : row.targetMatch },
-    emotion: { label: row.emotion, valence: row.valence, intensity: row.intensity },
+    emotion: { ...stateTextFields(row, { label: 'emotion' }), valence: row.valence, intensity: row.intensity },
     recurrence: row.pattern, holderStatementStatus: 'directly-reported', crossTimeStability: 'unverified', activationBiasStatus: 'disabled',
   }),
-  capability: row => ({ skillLabel: row.value, scopeLabel: row.scope, claimedProficiency: row.proficiency === 'none' ? 'unknown' : row.proficiency,
-    independence: row.independence, dependencyLabel: row.dependency, repeatability: row.pattern, verificationStatus: 'unverified' }),
-  self_concept: row => ({ conceptType: row.conceptType, label: row.value, scopeLabel: row.scope,
+  capability: row => ({ ...stateTextFields(row, { skillLabel: 'value', scopeLabel: 'scope', dependencyLabel: 'dependency' }),
+    claimedProficiency: row.proficiency === 'none' ? 'unknown' : row.proficiency,
+    independence: row.independence, repeatability: row.pattern, verificationStatus: 'unverified' }),
+  self_concept: row => ({ conceptType: row.conceptType, ...stateTextFields(row, { label: 'value', scopeLabel: 'scope' }),
     expressionType: row.expression, status: 'subjective-current-understanding' }),
-  value: row => ({ valueLabel: row.value, stance: row.stance, scopeLabel: row.scope,
+  value: row => ({ ...stateTextFields(row, { valueLabel: 'value', scopeLabel: 'scope' }), stance: row.stance,
     declarationBasis: 'explicit_principle', aggregationStatus: 'unverified-stability' }),
 };
 
@@ -231,8 +226,10 @@ export function draftStateJudgment({ family, row, target, observation, evidence,
     subjectKey: target.subjectKey, canonicalKey: target.canonicalKey, evidenceMode: 'explicit',
     temporalState: family === 'goal' ? goalTime[phase] || 'current' : row.time === 'timeless' ? 'timeless' : 'current',
     statePhase: family === 'goal' ? goalPhase[phase] || 'active' : 'active',
-    validFrom: observation.observed_at, [claim]: previousGoal ? { ...previousGoal,
-      text: updatedClaim.text, lifecycle: updatedClaim.lifecycle, ...observation.payload.calendar } : updatedClaim,
+    validFrom: observation.observed_at, [claim]: previousGoal ? { ...updatedClaim,
+      intentionLevel: previousGoal.intentionLevel, responsibility: previousGoal.responsibility,
+      sharedConfirmation: previousGoal.sharedConfirmation, executionStatus: previousGoal.executionStatus,
+      completionStatus: previousGoal.completionStatus } : updatedClaim,
     ...(family === 'relationship' && { holderEntityId: row.holderEntityId,
       counterpart: { role: target.counterpartRole, key: target.counterpartKey, label: target.counterpartLabel,
         entityId: row.counterpartEntityId || target.counterpartEntityId },
@@ -246,7 +243,9 @@ export function draftStateJudgment({ family, row, target, observation, evidence,
 export function previousIdentityValues(memory) {
   const claim = readReportedStateDraft(memory).identityClaim;
   if (!claim?.valueText || claim.sensitivity === 'credential') return [];
-  return claim.values || [{ valueText: clean(claim.valueText), valueScope: clean(claim.scope?.valueScope) }];
+  return claim.values || [{ valueText: clean(claim.valueText), valueScope: clean(claim.scope?.valueScope),
+    ...(claim.valueTextPersonSpans?.length && { valuePersonSpans: claim.valueTextPersonSpans }),
+    ...(claim.scope?.valueScopePersonSpans?.length && { scopePersonSpans: claim.scope.valueScopePersonSpans }) }];
 }
 
 
@@ -265,6 +264,8 @@ export function readReportedPreferenceClaim(memory) {
       kind,
       label,
       context: clean(scope.context || scope.contextLabel),
+      ...(scope.labelPersonSpans?.length && { labelPersonSpans: scope.labelPersonSpans }),
+      ...(scope.contextPersonSpans?.length && { contextPersonSpans: scope.contextPersonSpans }),
     },
   };
 }

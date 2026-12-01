@@ -43,7 +43,7 @@ export async function answerWithMemoryTools({ messages, complete, searchSession,
         // Query validation is recoverable; transport/search failures retain their
         // identity so the runner can apply the established retry/failure policy.
         if (!['INVALID_MEMORY_QUERY', 'UNKNOWN_TOOL'].includes(error.code)) throw error;
-        text = `工具参数无效：${error.message}`;
+        text = searchSession.formatToolError?.(error.message) ?? `工具参数无效：${error.message}`;
       }
       history.push({ role: 'tool', tool_call_id: call.id, content: text });
     }

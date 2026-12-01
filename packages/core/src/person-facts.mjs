@@ -4,7 +4,7 @@ import { entityLabelKey, entityLabelOccurs, entityNameKey } from './entity-ident
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { KINSHIP_ROLE_ALIASES } from './kinship-roles.mjs';
 import { reportedStateEvidenceAvailable } from './memory-input.mjs';
-import { personEntity, personFactSourceVersion, personWorldCompatible, personWorldKey } from './person-storage.mjs';
+import { personEntity, personFactSourceVersion, personWorldCompatible, personWorldKey, worldActorEntity } from './person-storage.mjs';
 import { readReportedStateDraft } from './reported-state-policy.mjs';
 import { hasSamePersonWitness } from './person-equivalence.mjs';
 
@@ -23,7 +23,8 @@ export function ownsPersonFacts(memory) {
 
 function actorEndpoint(repository, memory, role, key, entityId, { oldEndpoint = false } = {}) {
   if (!['user', 'agent', 'other'].includes(role) || !key) return null;
-  const bound = repository.getActorEntityBinding({ agentId: memory.agent_id, actorRole: role, actorKey: key })?.entity_id;
+  const bound = worldActorEntity(repository, memory.agent_id, role, key, memory)?.id
+    || repository.getActorEntityBinding({ agentId: memory.agent_id, actorRole: role, actorKey: key })?.entity_id;
   if (bound && entityId && bound !== entityId) return null;
   const oldId = oldEndpoint && role === 'other' && key?.startsWith('entity:') ? key.slice(7) : '';
   return personEntity(repository, memory.agent_id, entityId || bound || oldId, memory);

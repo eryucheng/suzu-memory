@@ -3,7 +3,9 @@ import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, retirePendingMem
 import { reportedStateEvidenceMemoryFingerprint, reportedStateSourceFingerprint } from './reported-state-policy.mjs';
 import { evidenceSourceSpeakerIdentity } from './memory-input.mjs';
 import { MEMORY_STATE_FAMILY_ALLOWED_KINDS } from './ontology.mjs';
+import { boundActorEntity } from './person-storage.mjs';
 import { readStateObservationExtractionFields } from './state-extraction-fields.mjs';
+import { memoryTextLanguage } from './text-language.mjs';
 
 const PREFERENCE_PROVENANCE = 'preference-evidence-v1';
 const STATE_PROVENANCE = 'state-evidence-v1';
@@ -124,11 +126,14 @@ export function materializeStateEvidenceMemory(repository, observation, { restor
   if (existing?.status === 'active' && applied?.version === version) return { kind, memory: existing };
   const { stateJudgment, objectGrounding, timeScope } = observation.payload;
   const subject = clean(request.metadata?.subjectName);
-  const label = preference ? kind === 'report' ? '偏好转述' : '单次行为' : '转述';
+  const english = memoryTextLanguage(sources) === 'en';
+  const label = english ? (preference ? kind === 'report' ? 'Preference report' : 'Observed choice' : 'Reported statement')
+    : (preference ? kind === 'report' ? '偏好转述' : '单次行为' : '转述');
   const object = clean(stateJudgment?.value || objectGrounding?.matchedLabel);
   const quotedObject = sources.some(source => source.content.includes(object)) ? object : '';
-  const title = [subject ? `关于${subject}的${label}` : label, quotedObject].filter(Boolean).join(' · ');
-  const content = sources.map(source => `${clean(source.speaker) || '原话'}：${source.content}`).join('\n');
+  const title = [subject ? (english ? `${label} about ${subject}` : `关于${subject}的${label}`) : label, quotedObject].filter(Boolean).join(' · ');
+  const content = sources.map(source => (clean(source.speaker) || (english ? 'Source' : '原话'))
+    + (english ? ': ' : '：') + source.content).join('\n');
   const provenance = preference ? PREFERENCE_PROVENANCE : STATE_PROVENANCE;
   const family = observation.state_family;
   const extracted = readStateObservationExtractionFields(repository, observation);
@@ -155,9 +160,8 @@ export function materializeStateEvidenceMemory(repository, observation, { restor
     });
     repository.upsertEdge({ agentId, fromMemoryId: id, toMemoryId: observation.memory_id,
       relation: 'supported_by', direction: 'directed', weight: 1, confidence: 1, provenance });
-    const entityId = observation.subject_key.startsWith('entity:') ? observation.subject_key.slice('entity:'.length)
-      : repository.getActorEntityBinding({ agentId, actorRole: observation.subject_role, actorKey: observation.subject_key })?.entity_id;
-    if (entityId && repository.getEntity(agentId, entityId)) repository.linkMemoryEntities({ memoryId: id, entityIds: [entityId] });
+    const entity = boundActorEntity(repository, agentId, observation.subject_role, observation.subject_key, memory);
+    if (entity) repository.linkMemoryEntities({ memoryId: id, entityIds: [entity.id] });
     enqueueMemoryMaintenanceTasks({ repository, agentId, batchId: `${id}:${version}`, memoryIds: [id],
       taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding] });
     return { kind, memory };

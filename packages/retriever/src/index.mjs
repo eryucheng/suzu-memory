@@ -12,7 +12,7 @@ export {
   DEFAULT_RETRIEVAL_OPTIONS,
 } from "./retriever.mjs";
 export { retrieveMemories, closeRetrievalWorker, closeRetrievalWorkers } from './worker-dispatch.mjs';
-export { fitRecallRecords, createRecallPersonProjection } from './context-renderer.mjs';
+export { fitRecallRecords, recallRecordLabel, createRecallPersonProjection } from './context-renderer.mjs';
 export { englishIndexTerms } from './candidate-prefilter.mjs';
 
 export {

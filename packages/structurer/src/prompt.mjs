@@ -1,20 +1,21 @@
 import { structureGenerationMaterial } from './generation-input.mjs';
 import { OrganizationCandidateError } from '@suzu-memory/core';
-import fs from 'node:fs';
+import { organizationPromptResource } from './organization-language.mjs';
 
-export const STRUCTURE_SUMMARY_INSTRUCTIONS = fs.readFileSync(
-  new URL('../resources/summary-system-prompt.md', import.meta.url), 'utf8').trim();
+export const structureSummaryInstructions = organizationPromptResource('summary-system-prompt');
 
 export const MEMORY_STRUCTURE_SUMMARY_SCHEMA = Object.freeze({
   type: 'object', additionalProperties: false, required: ['title', 'content'],
   properties: { title: { type: 'string', minLength: 1 }, content: { type: 'string', minLength: 1 } },
 });
 
-export const structureSummaryModelSchema = kind => ({ ...MEMORY_STRUCTURE_SUMMARY_SCHEMA,
+export const structureSummaryModelSchema = (kind, language) => ({ ...MEMORY_STRUCTURE_SUMMARY_SCHEMA,
   properties: {
-    title: { ...MEMORY_STRUCTURE_SUMMARY_SCHEMA.properties.title, description: '简明标明主题或事件。适用时沿用原事件标题。' },
-    content: { ...MEMORY_STRUCTURE_SUMMARY_SCHEMA.properties.content, description: kind === 'episode'
-      ? '用一两句话概括这件事的经过与结果。' : '用一句话概括这个主题的稳定范围。' },
+    title: { ...MEMORY_STRUCTURE_SUMMARY_SCHEMA.properties.title, description: language === 'en'
+      ? 'Give a concise title. Retain the existing title if it still fits.' : '简明标明主题或事件。适用时沿用原事件标题。' },
+    content: { ...MEMORY_STRUCTURE_SUMMARY_SCHEMA.properties.content, description: language === 'en'
+      ? (kind === 'episode' ? 'Summarize the course and outcome in one or two sentences.' : 'State the stable scope of the topic in one sentence.')
+      : (kind === 'episode' ? '用一两句话概括这件事的经过与结果。' : '用一句话概括这个主题的稳定范围。') },
   },
 });
 
@@ -95,6 +96,7 @@ const attachFields = {
 
 // The model uses two uniform lists. Application consumers retain one proposal contract.
 export function withStructureModelOutput(request) {
+  const english = request.promptLanguage === 'en';
   const limit = request.schema.properties.proposals.maxItems;
   const variants = request.schema.properties.proposals.items.anyOf;
   const createTemplate = variants.find(item => item.properties.operation.enum.includes('create')).properties;
@@ -105,6 +107,13 @@ export function withStructureModelOutput(request) {
   const creationFields = { ...createTemplate, ...memberFields, secondMemberId: { type: 'string' } };
   const attachmentFields = { ...attachTemplate, memberIds: { type: 'array', items: { type: 'string' } },
   };
+  if (english) {
+    const content = 'Summarize the stable scope of a topic or the goal, progress, and outcome of an episode.';
+    creationFields.content = { ...creationFields.content, description: request.schemaName === 'memory-structure-memberships-v1'
+      ? 'For a new topic, state its stable scope in one sentence. For a new episode, use an empty string.' : content };
+    creationFields.rationale = { ...creationFields.rationale, description: 'Briefly explain the actual connection between the members.' };
+    if (attachmentFields.content) attachmentFields.content = { ...attachmentFields.content, description: content };
+  }
   delete attachmentFields.rationale;
   delete creationFields.memberIds;
   const list = fields => ({ type: 'array', items: {
@@ -112,11 +121,20 @@ export function withStructureModelOutput(request) {
     required: Object.keys(fields).filter(key => key !== 'operation'),
     properties: Object.fromEntries(Object.entries(fields).filter(([key]) => key !== 'operation')),
   } });
-  const selectionInstructions = request.schemaName === 'memory-structure-memberships-v1'
+  const membership = request.schemaName === 'memory-structure-memberships-v1';
+  const selectionInstructions = membership
     ? '按 selectionScope 选 ID。追加成员取自对应目标的 memberIds。选择表为 null 的类别返回空列表。'
     : '按 Schema 选择对应的 ID。Schema 为 null 的类别返回 null。';
   return { ...request,
-    systemPrompt: `${request.systemPrompt}\n\n新建分组写入 creations，追加已有分组写入 attachments。`
+    systemPrompt: english ? [
+      request.systemPrompt,
+      'Put new groups in creations and additions to existing groups in attachments.',
+      limit === undefined ? 'Propose groups supported by the evidence.' : `Return up to ${limit} proposals across both lists.`,
+      'Use firstMemberId and secondMemberId for two different members and additionalMemberIds for the rest.',
+      'List each attachment target once, with only its new members that fit the topic or episode.',
+      membership ? 'Use the IDs in selectionScope and the target’s memberIds. Return an empty list for a null selection.'
+        : 'Choose the IDs allowed by the schema and return null for a category whose schema is null.',
+    ].filter(Boolean).join('\n\n') : `${request.systemPrompt}\n\n新建分组写入 creations，追加已有分组写入 attachments。`
       + (limit === undefined ? '只提交有明确材料支持的归组。' : `两份列表合计最多 ${limit} 条。`)
       + '\ncreations 用 firstMemberId 和 secondMemberId 选择两个不同的成员，其余成员放入 additionalMemberIds。\n'
       + 'attachments 只列有新成员的目标，每个目标一项。memberIds 只列符合主题范围或属于同一件事的新成员。\n'

@@ -199,6 +199,75 @@ test('a topicless empty window returns no matches and a topic still falls back o
   assert.equal((await recall('最近聊过灯塔博物馆吗')).candidates[0].memoryId, 'old');
 });
 
+test('date-only recall projects stored offsets across the international date line', async t => {
+  const recall = fixture(t, [
+    { id: 'opposite-offset', eventStart: '2026-10-24T01:30:00+14:00', knownAt: '2026-11-24T09:00:00Z' },
+  ]);
+  const options = { timeZone: 'Etc/GMT+12' };
+  const found = await recall('What happened on October 22?', options, { time: { date: '2026-10-22', topic: '' } });
+  assert.deepEqual(found.records.map(record => record.memoryId), ['opposite-offset']);
+  const nextDay = await recall('What happened on October 23?', options, { time: { date: '2026-10-23', topic: '' } });
+  assert.deepEqual(nextDay.records, []);
+});
+
+test('an exact date recalls an earlier inference together with its later self-report', async t => {
+  const preference = { kind: 'preference', layer: 'semantic', stateFamily: 'preference',
+    canonicalKey: 'user:preference:peppermint-tea', statePhase: 'active', temporalState: 'current' };
+  const recall = fixture(t, [
+    { ...preference, id: 'inference', representationLayer: 'inferred', knownAt: '2026-10-03T03:00:00Z',
+      title: 'Peppermint tea', content: 'Audrey was inferred to like peppermint tea.', metadata: { accumulatedPreference: {} } },
+    { ...preference, id: 'statement', representationLayer: 'reported', knownAt: '2026-10-08T03:00:00Z',
+      title: 'Peppermint tea', content: 'Audrey said she dislikes peppermint tea.' },
+    { id: 'unrelated-later', eventDate: '2026-10-08', content: 'Audrey visited a museum.' },
+  ]);
+  for (const { execution, topic, strictCalendar } of [
+    { execution: 'inline', topic: '', strictCalendar: false },
+    { execution: 'worker', topic: 'peppermint tea', strictCalendar: true },
+  ]) {
+    const result = await recall('What was known about peppermint tea on October 3?',
+      { execution, language: 'en', strictCalendar, maximumContextMemories: 1 }, { time: { date: '2026-10-03', topic } });
+    assert.deepEqual(result.records.map(record => record.memoryId), ['inference']);
+    assert.equal(result.records[0].laterReportMemoryId, 'statement');
+    assert.match(result.context, /2026-10-03[^\n]*Inference: Audrey was inferred to like peppermint tea\./u);
+    assert.match(result.context, /Later update: .*2026-10-08[^\n]*Self-report: Audrey said she dislikes peppermint tea\./u);
+    assert.doesNotMatch(result.context, /museum/u);
+  }
+  const current = await recall('Does Audrey like peppermint tea?', { language: 'en' });
+  assert.ok(current.records.some(record => record.memoryId === 'statement'));
+  assert.ok(current.records.every(record => record.memoryId !== 'inference'));
+
+  const database = openMemoryDatabase(path.join(recall.root, 'memory.db'));
+  try { new MemoryRepository(database).updateMemoryStatus('statement', 'archived'); }
+  finally { database.close(); }
+  const after = await recall('What happened on October 3?', { language: 'en' }, { time: { date: '2026-10-03', topic: '' } });
+  assert.deepEqual(after.records.map(record => record.memoryId), ['inference']);
+  assert.doesNotMatch(after.context, /dislikes peppermint tea/u);
+});
+
+test('a dated topic sends an embedding request only when a compatible stored vector can be compared', async t => {
+  const recall = fixture(t, [
+    { id: 'two-dimensions', eventDate: '2026-10-19', embedding: [1, 0] },
+    { id: 'three-dimensions', eventDate: '2026-10-20', embedding: [1, 0, 0] },
+  ]);
+  for (const execution of ['inline', 'worker']) {
+    let requests = 0;
+    const embeddingProvider = Object.assign(async () => {
+      requests++;
+      return { model: 'calendar-test-provider-label', vector: [1, 0, 0] };
+    }, { model: 'calendar-test', dimensions: 3 });
+    const search = date => recall('当天聊过灯塔博物馆吗？', { execution, strictCalendar: true },
+      { time: { date, topic: '灯塔博物馆' }, embeddingProvider });
+    const lexicalOnly = await search('2026-10-19');
+    assert.ok(lexicalOnly.records.some(record => record.memoryId === 'two-dimensions'));
+    assert.equal(requests, 0);
+    assert.equal(lexicalOnly.vector.status, 'missing-index');
+    const hybrid = await search('2026-10-20');
+    assert.equal(requests, 1);
+    assert.equal(hybrid.vector.indexedMemories, 1);
+    assert.ok(hybrid.records.some(record => record.memoryId === 'three-dimensions'));
+  }
+});
+
 const testVector = (original, topic) => [original, topic, Math.sqrt(1 - original ** 2 - topic ** 2)];
 const mealQuery = '2026年10月20日中午我吃了什么？';
 const mealMemories = () => [

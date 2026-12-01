@@ -32,15 +32,28 @@ export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({
   },
 });
 
-export function relationOutputSchema(maximumProposals, { excerpted = false } = {}) {
-  const template = MEMORY_RELATION_OUTPUT_SCHEMA;
+const englishDescriptions = {
+  relation: 'Use causes for a resulting change, reason_for for a motive or reason for a decision, and condition_for for a condition that must hold.',
+  fromMemoryId: 'Memory ID of the cause, reason, or condition.',
+  toMemoryId: 'Memory ID of the action, decision, or state it influences.',
+  rationale: 'Explain the specific influence from fromMemoryId to toMemoryId, preserving who gave the explanation and how certain it was.',
+  scope: 'Time, object, or situation stated in the source that limits the relation. Leave empty when unstated.',
+};
+
+export function relationOutputSchema(maximumProposals, { excerpted = false, language } = {}) {
+  const english = language === 'en';
+  const template = english ? structuredClone(MEMORY_RELATION_OUTPUT_SCHEMA) : MEMORY_RELATION_OUTPUT_SCHEMA;
+  if (english) for (const [key, description] of Object.entries(englishDescriptions)) {
+    template.properties.proposals.items.properties[key].description = description;
+  }
   const { maxItems, ...proposals } = template.properties.proposals;
   const schema = maximumProposals === null
     ? { ...template, properties: { ...template.properties, proposals } }
     : proposalSchemaForLimit(template, maximumProposals);
   if (!excerpted) return schema;
   return { ...schema, required: [...schema.required, 'needsFullEvidence'],
-    properties: { ...schema.properties, needsFullEvidence: { type: 'boolean', description: '需要完整原话才能判断时为 true。' } } };
+    properties: { ...schema.properties, needsFullEvidence: { type: 'boolean', description: english
+      ? 'Set true when the full original text is needed to decide.' : '需要完整原话才能判断时为 true。' } } };
 }
 
 export function buildRelationGenerationInput(snapshot, { excerpted = false } = {}) {

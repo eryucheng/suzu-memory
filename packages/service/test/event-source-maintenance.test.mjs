@@ -480,7 +480,7 @@ test('first extraction reads entity reality only from current source-scope evide
     let calls = 0;
     const result = await memory.processPendingEvents({ maximumEvents: 1, sourceScope: scope(index, clears), generator: async request => {
       calls++;
-      const hints = /【已知实体】\r?\n([^\r\n]+)/u.exec(request.modelInput);
+      const hints = /【Known entities】\r?\n([^\r\n]+)/u.exec(request.modelInput);
       if (clears.length) {
         assert.equal(hints, null);
         assert.deepEqual(request.sourceMaterial.memoryIds, []);

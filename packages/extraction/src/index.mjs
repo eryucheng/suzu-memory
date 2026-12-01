@@ -4,7 +4,6 @@ export {
   archiveValidatedLongTermEvidence,
   readArchivedExtractionEvidence,
   fallbackStateAnalysisToProvisionalReview,
-  loadLongTermExtractionSystemPrompt,
   resolveExtractedCandidateIdentity,
   resolveExtractedCandidateStateTarget,
 } from "./archive.mjs";
@@ -20,6 +19,7 @@ export {
   assignMemoryRefs,
   buildLongTermExtractionInput,
   buildLongTermExtractionRequest,
+  loadLongTermExtractionSystemPrompt,
   decodeLongTermExtractionOutput,
   detectExtractionLanguage,
   normalizeExtractionLanguage,
@@ -44,4 +44,4 @@ export { LONG_TERM_EXTRACTION_REPAIR_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_MODEL_S
 export { createExtractionEntityBinder } from './entity-bindings.mjs';
 
 export { createExtractionPersonModel, mapExtractionDraft } from './person-model.mjs';
-export { RELATIONSHIP_JUDGMENT_GUIDANCE } from './relationship-judgment.mjs';
+export { RELATIONSHIP_JUDGMENT_GUIDANCE, relationshipJudgmentGuidance } from './relationship-judgment.mjs';

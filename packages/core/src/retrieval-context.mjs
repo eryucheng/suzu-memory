@@ -1,11 +1,11 @@
 import { renderPersonText } from './person-text.mjs';
-import { storedPersonText } from './person-storage.mjs';
+import { projectIndexedParticipantText, storedPersonText } from './person-storage.mjs';
 import { createHash } from "node:crypto";
-import { eventCalendarRange, isValidCalendarDate } from './calendar-time.mjs';
+import { eventCalendarRange, legacyGoalCalendarDate } from './calendar-time.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
-import { readReportedStateDraft } from './reported-state-policy.mjs';
 import { memoryIdentitySearchLabels } from './search-index.mjs';
 import { entityLabelKey, entityLabelOccurs } from './entity-identity.mjs';
+import { detectTextLanguage } from './text-language.mjs';
 
 export const UTTERANCE_EMBEDDING_MINIMUM_WEIGHT = 0.65;
 const hanScript = /\p{Script=Han}/u;
@@ -80,34 +80,36 @@ export function hasMemoryEmbeddingContent(memory) {
   return Boolean(displayValue(memory?.content));
 }
 
-export function buildMemoryEmbeddingDocument(memory = {}, { retrievalContext = null, includeStateFields = true } = {}) {
+export function buildMemoryEmbeddingDocument(memory = {}, { retrievalContext = null, includeStateFields = true, language } = {}) {
   if (!hasMemoryEmbeddingContent(memory)) {
     throw new Error(`记忆 ${clean(memory.id) || "<unknown>"} 没有可索引正文。`);
   }
+  const title = displayValue(memory.title);
+  const content = displayValue(memory.content);
+  const english = (language ?? detectTextLanguage(title + '\n' + content)) === 'en';
   const lines = [
-    ["标题", displayValue(memory.title)],
-    ["内容", displayValue(memory.content)],
-    ["检索上下文", displayValue(storedPersonText(retrievalContext?.context_text ?? retrievalContext?.contextText,
+    [english ? 'Title' : '标题', title],
+    [english ? 'Content' : '内容', content],
+    [english ? 'Retrieval context' : '检索上下文', displayValue(storedPersonText(retrievalContext?.context_text ?? retrievalContext?.contextText,
       retrievalContext?.metadata?.personSpans?.context))],
-    ["常见查询表达", Array.isArray(retrievalContext?.queryTerms)
+    [english ? 'Common queries' : '常见查询表达', Array.isArray(retrievalContext?.queryTerms)
       ? retrievalContext.queryTerms.map((term, index) =>
-        displayValue(storedPersonText(term, retrievalContext.metadata?.personSpans?.queryTerms?.[index]))).filter(Boolean).join("；")
+        displayValue(storedPersonText(term, retrievalContext.metadata?.personSpans?.queryTerms?.[index]))).filter(Boolean).join(english ? '; ' : '；')
       : ""],
   ].filter(([, value]) => value);
   if (includeStateFields) {
     const family = field(memory, 'state_family', 'stateFamily');
-    const ownText = entityLabelKey([memory.title, memory.content].map(displayValue).filter(Boolean).join('\n'));
+    const ownText = entityLabelKey(title + '\n' + content);
     const chinese = hanScript.test(ownText);
-    if (family === 'goal') {
-      const date = clean((readReportedStateDraft(memory).goalClaim || memory.metadata?.goalClaim)?.deadlineDate);
-      if (isValidCalendarDate(date) && !ownText.includes(date)) lines.push([chinese ? '截止日期' : 'Deadline', date]);
-    }
+    const legacyDate = legacyGoalCalendarDate(memory);
+    if (legacyDate && !ownText.includes(legacyDate)) lines.push([chinese ? '截止日期' : 'Deadline', legacyDate]);
     if (family === 'identity') {
       const label = memoryIdentitySearchLabels({ ...memory, state_family: family }).find(label => hanScript.test(label) === chinese);
       if (label && !entityLabelOccurs(ownText, entityLabelKey(label))) lines.push([chinese ? '身份类别' : 'Identity field', label]);
     }
   }
-  return lines.map(([label, value]) => `${label}：${value}`).join("\n");
+  const separator = english ? ': ' : '：';
+  return lines.map(([label, value]) => label + separator + value).join('\n');
 }
 
 export function memoryEmbeddingContentHash(memory, options = {}) {
@@ -117,15 +119,16 @@ export function memoryEmbeddingContentHash(memory, options = {}) {
 function prepareEmbeddingDocument(repository, memory, {
   sourceView = executionEventSourceView(repository, memory.agent_id),
   includeStateFields = true,
+  includeParticipantNames = true,
 } = {}, includeUtteranceOrigin = false) {
   let retrievalContext = memory.kind === "utterance"
     ? utteranceRetrievalContext(repository, memory.agent_id, memory, sourceView, includeUtteranceOrigin)
     : repository.getCurrentMemoryRetrievalContext?.(memory.id) || null;
   if (sourceView && retrievalContext?.sourceMemoryIds?.some(id => !sourceView.memoryIds.has(id))) retrievalContext = null;
-  const spans = !includeUtteranceOrigin && repository.listMemoryPersonSpans?.(memory.id);
-  const material = spans ? { ...memory, title: storedPersonText(memory.title, spans.title),
-    content: storedPersonText(memory.content, spans.content) } : memory;
-  const text = buildMemoryEmbeddingDocument(material, { retrievalContext, includeStateFields });
+  const participantText = includeParticipantNames && !includeUtteranceOrigin && projectIndexedParticipantText(repository, memory);
+  const material = participantText ? { ...memory, ...participantText } : memory;
+  const text = buildMemoryEmbeddingDocument(material, { retrievalContext, includeStateFields,
+    ...(includeUtteranceOrigin && { language: 'zh' }) });
   return { text, contentHash: embeddingTextHash(text), retrievalContext };
 }
 

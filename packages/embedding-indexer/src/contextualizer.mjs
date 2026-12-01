@@ -9,7 +9,7 @@ import {
   executionEventSourceView,
   eventSourceMaterial,
   assertEventSourceExecutionCurrent,
-  hasLeadingDialogueReference, createMemoryPersonModel, personModelTable, PERSON_MODEL_TEXT_INSTRUCTION,
+  hasLeadingDialogueReference, createMemoryPersonModel, personModelTable, personModelTextInstruction, memoryTextLanguage,
   resolveModelOutput,
 } from "@suzu-memory/core";
 
@@ -39,6 +39,8 @@ const PROPOSAL_SCHEMA = Object.freeze({
     },
   },
 });
+const ENGLISH_PROPOSAL_SCHEMA = { ...PROPOSAL_SCHEMA, properties: { ...PROPOSAL_SCHEMA.properties,
+  context: { ...PROPOSAL_SCHEMA.properties.context, description: 'Refer to people from the people table as ⟦P1⟧.' } } };
 
 const CRITIC_SCHEMA = Object.freeze({
   type: "object",
@@ -259,6 +261,10 @@ export async function generateMemoryRetrievalContexts({
 
   const proposalPrompt = readPrompt(promptDirectory, "retrieval-context-system-prompt.md");
   const criticPrompt = readPrompt(promptDirectory, "retrieval-context-critic-system-prompt.md");
+  const localePrompt = (name, fallback) => path.resolve(promptDirectory) === DEFAULT_PROMPT_DIRECTORY
+    ? readPrompt(promptDirectory, name + '.en.md') : fallback;
+  const englishProposal = localePrompt('retrieval-context-system-prompt', proposalPrompt);
+  const englishCritic = localePrompt('retrieval-context-critic-system-prompt', criticPrompt);
   const excluded = new Set((Array.isArray(excludedKinds) ? excludedKinds : []).map(clean));
   const selectedIds = new Set((Array.isArray(memoryIds) ? memoryIds : []).map(clean).filter(Boolean));
   const all = listActiveMemories(repository, normalizedAgentId, selectedIds.size ? [...selectedIds] : null);
@@ -313,6 +319,8 @@ export async function generateMemoryRetrievalContexts({
 
   for (let index = 0; index < pending.length; index += 1) {
     const memory = pending[index];
+    const language = memoryTextLanguage([memory]);
+    const english = language === 'en';
     const selection = assessed.find((item) => item.memory.id === memory.id)?.selection || {};
     const criticNeed = assessMemoryRetrievalContextCriticNeed(memory, selection);
     const source = buildRetrievalContextModelSource(memory);
@@ -323,7 +331,7 @@ export async function generateMemoryRetrievalContexts({
     let proposal = null, decodedProposal;
     let failureStage = "proposal";
     try {
-      const model = createMemoryPersonModel(repository, normalizedAgentId, [memory]);
+      const model = createMemoryPersonModel(repository, normalizedAgentId, [memory], { language });
       const scope = model.scope([memory.id]);
       const modelSource = use => {
         const { title, content } = use.row(memory.id);
@@ -331,8 +339,8 @@ export async function generateMemoryRetrievalContexts({
       };
       const proposalRequest = {
         input: JSON.stringify({ source: modelSource(model), ...personModelTable(scope) }),
-        systemPrompt: proposalPrompt + '\n\n' + PERSON_MODEL_TEXT_INSTRUCTION,
-        schema: PROPOSAL_SCHEMA,
+        systemPrompt: (english ? englishProposal : proposalPrompt) + '\n\n' + personModelTextInstruction(language),
+        schema: PROPOSAL_SCHEMA, ...(english && { modelSchema: ENGLISH_PROPOSAL_SCHEMA }), promptLanguage: language,
         schemaName: "memory_retrieval_context_proposal_v1",
         ...(sourceMaterial ? { sourceMaterial } : {}),
         analyzerRole: "memory-retrieval-context-proposer",
@@ -346,14 +354,14 @@ export async function generateMemoryRetrievalContexts({
       let critique;
       if (criticNeed.needed) {
         failureStage = "critic";
-        const criticModel = createMemoryPersonModel(repository, normalizedAgentId, [memory]);
+        const criticModel = createMemoryPersonModel(repository, normalizedAgentId, [memory], { language });
         const criticScope = criticModel.scope([memory.id]);
         const criticRequest = {
           input: JSON.stringify({ source: modelSource(criticModel), ...personModelTable(criticScope),
             proposal: { context: criticScope.encodeText(decodedProposal.context),
               queryTerms: decodedProposal.queryTerms.map(term => criticScope.encodeText(term)) } }),
-          systemPrompt: criticPrompt + '\n\n' + PERSON_MODEL_TEXT_INSTRUCTION,
-          schema: CRITIC_SCHEMA,
+          systemPrompt: (english ? englishCritic : criticPrompt) + '\n\n' + personModelTextInstruction(language),
+          schema: CRITIC_SCHEMA, promptLanguage: language,
           schemaName: "memory_retrieval_context_critic_v1",
           ...(sourceMaterial ? { sourceMaterial } : {}),
           analyzerRole: "memory-retrieval-context-critic",

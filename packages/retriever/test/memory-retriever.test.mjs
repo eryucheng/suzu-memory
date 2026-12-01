@@ -15,8 +15,12 @@ import { buildAffectiveCandidateAdjustments } from '../src/affective-ranking.mjs
 
 for (const relation of ['reason_for', 'condition_for']) test(`recall carries scoped ${relation} without requiring its other endpoint in the response`, async t => {
   const { databasePath, database, repository } = temporaryDatabase();
-  const agentId = 'agent-test', scope = '两个月的夜班安排期间';
-  const rationale = '林说夜班后需要白天补觉，因此暂时无法安排练车。';
+  const agentId = 'agent-test';
+  const person = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'lin', displayName: '林岚' }).entity;
+  const personText = suffix => ({ text: '用户' + suffix,
+    personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: person.id }] });
+  const scope = personText('两个月的夜班安排期间');
+  const rationale = personText('说夜班后需要白天补觉，因此暂时无法安排练车。');
   const input = { agentId, sourceKind: 'conversation', externalId: 'night-shift',
     content: '林说：这两个月排夜班，白天要补觉，所以先暂停驾驶课程，等排班调整后再考虑。' };
   const source = repository.upsertSource(input);
@@ -26,13 +30,20 @@ for (const relation of ['reason_for', 'condition_for']) test(`recall carries sco
   }
   const proposal = proposeMemoryRelation(repository, { agentId, relation, fromMemoryId: 'shift', toMemoryId: 'pause',
     scope, rationale, evidenceSourceIds: [source.id], weight: 1, confidence: 1 });
+  assert.deepEqual(repository.getEdge(agentId, proposal.result_edge_id).metadata.personSpans,
+    { scope: scope.personSpans, rationale: rationale.personSpans });
+  if (relation === 'condition_for') {
+    database.prepare("UPDATE memory_edges SET metadata_json=json_remove(metadata_json, '$.personSpans') WHERE id=?")
+      .run(proposal.result_edge_id);
+  }
   const original = repository.getMemory('pause');
   database.close();
   const search = extra => retrieveMemories({ databasePath, agentId, query: '驾驶课程',
     options: { execution: 'inline', maximumContextMemories: 1, ...extra } });
   const first = await search();
   assert.deepEqual(first.records.map(record => record.memoryId), ['pause']);
-  assert.ok(first.context.includes(scope)); assert.ok(first.context.includes(rationale));
+  assert.match(first.context, /林岚两个月的夜班安排期间/u);
+  assert.match(first.context, /林岚说夜班后需要白天补觉/u);
   assert.equal(first.graph.relations[0].relation, relation);
   assert.deepEqual(first.graph.relations[0].evidenceSourceIds, [source.id]);
   const excluded = await search({ excludedMemoryIds: ['shift'] });
@@ -44,7 +55,7 @@ for (const relation of ['reason_for', 'condition_for']) test(`recall carries sco
   writable.close();
   const after = await search();
   assert.deepEqual(after.graph.relations, []);
-  assert.ok(!after.context.includes(rationale));
+  assert.doesNotMatch(after.context, /夜班后需要白天补觉/u);
 });
 
 test('recall exposes moderate applied explanations at the graph contribution threshold', async () => {
@@ -1303,7 +1314,13 @@ test('goal search and rendering use a known deadline when the recording time is 
     assert.equal(memoryRecordedCalendarDate(goal, 'Asia/Shanghai'), '');
     assert.ok(memoryWithinCalendarWindow(goal, { startDate: '2026-12-05', endDate: '2026-12-05' }, 'Asia/Shanghai'));
     const output = renderRecallOutput({ nodes: [goal] }, { timeZone: 'Asia/Shanghai', maximumContextChars: 1500 });
-    assert.match(output.context, /最晚 2026-12-05/u);
+    assert.match(output.context, /日期：2026-12-05/u);
+    assert.doesNotMatch(output.context, /最晚/u);
+
+    const datedPlan = { ...goal, metadata: { reportedStateDraft: goal.metadata.reportedStateDraft,
+      eventTimeRange: { startDate: '2026-12-01', endDate: '2026-12-31', precision: 'month' } } };
+    assert.ok(memoryWithinCalendarWindow(datedPlan, { startDate: '2026-12-01', endDate: '2026-12-31' }, 'Asia/Shanghai'));
+    assert.ok(!memoryWithinCalendarWindow(datedPlan, { startDate: '2026-12-05', endDate: '2026-12-05' }, 'Asia/Shanghai'));
   } finally { database.close(); }
 });
 

@@ -1405,7 +1405,7 @@ test('a selected utterance folds an identical report only when it contains the w
   const { repository } = fixture(t);
   const content = '我准备在 2026-10-24 写初稿。';
   add(repository, 'quote', content, { kind: 'utterance', similarity: null });
-  for (const [id, fields, deadlineDate, keep] of [
+  for (const [id, fields, eventDate, keep] of [
     ['ordinary', {}, '', false],
     ['cancelled', { status: 'superseded', statePhase: 'cancelled', validTo: '2026-10-22T08:00:00Z' }, '', true],
     ['in-progress', { statePhase: 'in_progress' }, '', true],
@@ -1414,11 +1414,11 @@ test('a selected utterance folds an identical report only when it contains the w
     ['superseded', { status: 'superseded' }, '', true],
     ['scoped', { kind: 'preference', stateFamily: 'preference',
       stateScopeKey: stateScopeKeyFromScope({ kind: 'context_only', label: '交稿', context: '周末' }) }, '', true],
-    ['deadline', {}, '2026-10-25', true],
-    ['quoted-deadline', {}, '2026-10-24', false],
+    ['additional-date', {}, '2026-10-25', true],
+    ['quoted-date', {}, '2026-10-24', false],
   ]) {
     add(repository, id, content, { kind: 'plan', layer: 'semantic', stateFamily: 'goal', representationLayer: 'reported',
-      similarity: null, ...fields, metadata: { reportedStateDraft: { evidenceMemoryIds: ['quote'], goalClaim: { deadlineDate } } } });
+      similarity: null, eventStart: null, eventDate, ...fields, metadata: { reportedStateDraft: { evidenceMemoryIds: ['quote'] } } });
     const selected = selectWithScores(repository, [['quote', 1], [id, 0.9]]);
     assert.deepEqual(selected.nodes.map(node => node.id), keep ? ['quote', id] : ['quote'], id);
     const stateFirst = selectWithScores(repository, [[id, 1], ['quote', 0.9]]);
@@ -1435,7 +1435,7 @@ test('copies from the same utterance give their places to other sources', t => {
   for (const [i, family] of ['preference', 'habit', 'goal'].entries()) {
     const evidence = { kind: 'report', memoryId: raw.id };
     const node = add(repository, 'copy-' + family, '用户：' + quote, { kind: { preference: 'fact', habit: 'belief_state', goal: 'plan' }[family],
-      ...(family !== 'preference' && { stateFamily: family }), layer: 'evidence',
+      ...(family !== 'preference' && { stateFamily: family }), layer: 'evidence', eventStart: null,
       metadata: family === 'preference' ? { preferenceEvidence: evidence } : { stateEvidence: evidence } });
     repository.linkSource(node.id, original.id);
     candidates.push({ node, score: 1 - i * 0.01 });

@@ -1,16 +1,48 @@
-import { isStructuredStateMemory as structuredStateNode, readReportedStateDraft, modelTimestampLabel,
+import { isStructuredStateMemory as structuredStateNode, legacyGoalCalendarDate, modelTimestampLabel,
   MEMORY_EXPLANATORY_RELATIONS, createPersonTextAccessor, createPersonModelCodec, createPersonFactView,
   joinPersonText, normalizePersonText, memoryPersonText, personTextEntityIds, personWorldKey,
-  renderPersonText, mergePersonModelTables, visiblePersonRoleLabels } from '@suzu-memory/core';
+  renderPersonText, mergePersonModelTables, visiblePersonRoleLabels, personModelRoleLabel } from '@suzu-memory/core';
 import { createHash } from 'node:crypto';
 import { memoryCalendarRange, memoryRecordedCalendarDate } from './temporal-ranking.mjs';
 const clean = value => String(value ?? '').trim();
-const CLOSED_REPORTED_STATE_LABELS = Object.freeze({
-  interrupted: "已中断", completed: "已完成", cancelled: "已取消", ended: "已结束", retired: "不再适用",
-});
-export const closedStateLabel = phase => CLOSED_REPORTED_STATE_LABELS[phase] || '';
-const STRUCTURE_LABELS = { episode: '事件摘要', topic: '主题汇总' };
-const ACTIVE_PHASE_LABELS = { in_progress: '进行中', paused: '已暂停' };
+const recallWording = {
+  zh: {
+    colon: '：', separator: '；', to: ' 至 ', unknownTime: '时间未知', speaker: { agent: '我', other: '对方' },
+    reality: { dream: '梦境', fictional: '虚构', hypothetical: '假设', roleplay: '角色扮演', unknown: '现实属性未知' },
+    closed: { interrupted: '已中断', completed: '已完成', cancelled: '已取消', ended: '已结束', retired: '不再适用' },
+    kinds: { episode: '事件摘要', topic: '主题汇总' }, active: { in_progress: '进行中', paused: '已暂停' },
+    reported: '自述', inferred: '推断', established: '已确立', behavior: '单次行为', hearsay: '转述',
+    authorities: { subject_firsthand: '自述', participant_firsthand: '参与者陈述', direct_observation: '观察记录',
+      external_record: '外部记录', verbatim_record: '逐字记录', hearsay: '转述' },
+    evidenceSeparator: '、', about: name => '关于' + name, namedLabel: (label, name) => label + '（关于' + name + '）',
+    selfReport: name => name + '自述', date: '日期', superseded: '已取代（旧版本）', disputed: '存在争议',
+    range: '事件期间', month: '事件月份', year: '事件年份', week: '事件周', dates: '事件日期范围',
+    eventDate: '事件日期', eventTime: '事件时间', knownAt: '获知时间', recordedAt: '记录时间',
+    stateDate: '状态记录日期', stateFrom: '状态生效时间', endedAt: '结束时间', status: '状态',
+    exception: '适用范围：局部例外', evidence: '相关原话：', missing: '未找到与这条记忆直接关联的原话证据。',
+    laterReport: '后续补充',
+    record: '记忆编号', relation: MEMORY_EXPLANATORY_RELATIONS,
+  },
+  en: {
+    colon: ': ', separator: '; ', to: ' to ', unknownTime: 'Time unknown', speaker: { agent: 'Agent', other: 'User' },
+    reality: { dream: 'Dream', fictional: 'Fictional', hypothetical: 'Hypothetical', roleplay: 'Roleplay', unknown: 'Scope unknown' },
+    closed: { interrupted: 'Interrupted', completed: 'Completed', cancelled: 'Cancelled', ended: 'Ended', retired: 'No longer applicable' },
+    kinds: { episode: 'Event summary', topic: 'Topic summary' }, active: { in_progress: 'In progress', paused: 'Paused' },
+    reported: 'Self-report', inferred: 'Inference', established: 'Established', behavior: 'Single observed action', hearsay: 'Secondhand account',
+    authorities: { subject_firsthand: 'Self-report', participant_firsthand: 'Participant account', direct_observation: 'Direct observation',
+      external_record: 'External record', verbatim_record: 'Verbatim record', hearsay: 'Secondhand account' },
+    evidenceSeparator: ', ', about: name => 'About ' + name, namedLabel: (label, name) => label + ' about ' + name,
+    selfReport: name => name ? 'Self-report by ' + name : 'Self-report', date: 'Date', superseded: 'Superseded', disputed: 'Disputed',
+    range: 'Event duration', month: 'Event month', year: 'Event year', week: 'Event week', dates: 'Possible event dates',
+    eventDate: 'Event date', eventTime: 'Event time', knownAt: 'Reported at', recordedAt: 'Recorded at',
+    stateDate: 'State recorded on', stateFrom: 'State effective from', endedAt: 'Ended at', status: 'Status',
+    exception: 'Scope: local exception', evidence: 'Related quotations:', missing: 'No directly linked quotation found.',
+    laterReport: 'Later update',
+    record: 'Memory reference', relation: { causes: 'Cause', reason_for: 'Reason for the decision', condition_for: 'Condition' },
+  },
+};
+const wording = language => language === 'en' ? recallWording.en : recallWording.zh;
+export const closedStateLabel = (phase, language) => wording(language).closed[phase] || '';
 
 export function boundedText(value, maximum) {
   const text = clean(value)
@@ -69,190 +101,188 @@ function allocateTextLengths(lengths, available) {
   return limits;
 }
 
-function timestampLabel(timestamp, timeZone) {
-  return modelTimestampLabel(timestamp, timeZone) || '时间不详';
+function timestampLabel(timestamp, timeZone, language) {
+  return modelTimestampLabel(timestamp, timeZone) || (language === 'en' ? 'Time unknown' : '时间不详');
 }
 
-function realityLabel(node) {
-  if (node.world_frame === 'dream') return '[梦境] ';
-  return ({ fictional: '[虚构] ', hypothetical: '[假设] ', roleplay: '[角色扮演] ', unknown: '[现实属性未知] ' })[node.reality] || '';
+function realityLabel(node, copy) {
+  const label = copy.reality[node.world_frame === 'dream' ? 'dream' : node.reality];
+  return label ? '[' + label + '] ' : '';
 }
 
 function formatUtterance(node, options) {
+  const copy = wording(options.language);
   const speaker = node.metadata?.speaker || options.actorNames?.get(node.subject_key)
-    || (node.subject_role === "agent" ? "我" : "对方");
-  const time = node.metadata?.sourceTimeKnown === false ? "时间未知" : timestampLabel(node.event_start || node.recorded_at, options.timeZone);
-  return `${realityLabel(node)}[${time}] ${speaker}：${boundedText(node.content, options.maximumMessageChars ?? options.maximumContextChars)}`;
+    || (node.subject_role === 'agent' ? copy.speaker.agent : copy.speaker.other);
+  const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime
+    : timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
+  return `${realityLabel(node, copy)}[${time}] ${speaker}${copy.colon}${boundedText(node.content, options.maximumMessageChars ?? options.maximumContextChars)}`;
 }
 
-function calendarRangeLabel(node, timeZone) {
+function calendarRangeLabel(node, timeZone, copy) {
   const range = memoryCalendarRange(node, timeZone);
   if (!range) return '';
-  if (range.spansRange) return '事件期间：' + range.startDate + ' 至 ' + range.endDate;
-  if (range.precision === 'month') return '事件月份：' + range.startDate.slice(0, 7);
-  if (range.precision === 'year') return '事件年份：' + range.startDate.slice(0, 4);
-  return (range.precision === 'week' ? '事件周：' : '事件日期范围：') + range.startDate + ' 至 ' + range.endDate;
+  if (range.spansRange) return copy.range + copy.colon + range.startDate + copy.to + range.endDate;
+  if (range.precision === 'month') return copy.month + copy.colon + range.startDate.slice(0, 7);
+  if (range.precision === 'year') return copy.year + copy.colon + range.startDate.slice(0, 4);
+  return (range.precision === 'week' ? copy.week : copy.dates) + copy.colon + range.startDate + copy.to + range.endDate;
 }
 
 function formatEvidenceMemory(node, options) {
   if (node.kind === "utterance") return formatUtterance(node, options);
-  const time = node.metadata?.sourceTimeKnown === false ? "时间未知" : calendarRangeLabel(node, options.timeZone)
-    || node.event_date || timestampLabel(node.event_start || node.recorded_at, options.timeZone);
+  const copy = wording(options.language);
+  const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime : calendarRangeLabel(node, options.timeZone, copy)
+    || node.event_date || timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
   return `[${time}] ${formatStatement(node, options, options.maximumMessageChars ?? options.maximumContextChars)}`;
 }
 
-function stateEvidenceNature(node) {
+function stateEvidenceNature(node, copy) {
   if (!node || ["not_applicable", "unspecified", ""].includes(clean(node.state_family))) {
     return "";
   }
-  return {
-    reported: "自述",
-    inferred: "推断",
-    established: "已确立",
-  }[clean(node.representation_layer)] || "";
+  const layer = clean(node.representation_layer);
+  return ['reported', 'inferred', 'established'].includes(layer) ? copy[layer] : '';
 }
 
-function sourceEvidenceNature(node, options) {
+function sourceEvidenceNature(node, options, copy) {
   if (!node || node.kind === "utterance") return "";
-  if (node.metadata?.preferenceEvidence?.kind === "single_behavior") return "单次行为";
-  if (node.metadata?.stateEvidence?.kind === "report" || node.metadata?.preferenceEvidence?.kind === "report") return "转述";
+  if (node.metadata?.preferenceEvidence?.kind === "single_behavior") return copy.behavior;
+  if (node.metadata?.stateEvidence?.kind === "report" || node.metadata?.preferenceEvidence?.kind === "report") return copy.hearsay;
   const authorities = new Set(
     options.sourceAuthoritiesByMemoryId?.get(node.id) || [],
   );
   if (node.evidence_mode === "inferred" || authorities.has("model_inference")) {
-    return "推断";
+    return copy.inferred;
   }
-  const labels = [];
-  if (authorities.has("subject_firsthand")) labels.push("自述");
-  if (authorities.has("participant_firsthand")) labels.push("参与者陈述");
-  if (authorities.has("direct_observation")) labels.push("观察记录");
-  if (authorities.has("external_record")) labels.push("外部记录");
-  if (authorities.has("verbatim_record")) labels.push("逐字记录");
-  if (authorities.has("hearsay")) labels.push("转述");
-  return labels.join("、");
+  return Object.entries(copy.authorities).filter(([kind]) => authorities.has(kind))
+    .map(([, label]) => label).join(copy.evidenceSeparator);
 }
 
-export function goalDeadlineText(node) {
+export function goalCalendarLabel(node, options) {
   if (node.state_family !== 'goal') return '';
-  const goal = readReportedStateDraft(node).goalClaim;
-  if (!goal?.deadlineDate || String(node.content).includes(goal.deadlineDate)) return '';
-  const reference = String(goal.timeReference || '');
-  return reference.includes(goal.deadlineDate) ? reference : `截止日期 ${goal.deadlineDate}`;
+  const copy = wording(options.language);
+  const date = node.event_start
+    ? timestampLabel(node.event_start, options.timeZone, options.language)
+    : node.event_date || legacyGoalCalendarDate(node);
+  return calendarRangeLabel(node, options.timeZone, copy)
+    || (date && !String(node.content).includes(date) ? copy.date + copy.colon + date : '');
 }
 
-export function stateStatusLabel(node, showsHistory) {
-  if (node.status === 'superseded' && showsHistory) return '已取代（旧版本）';
-  if (node.status === 'disputed') return '存在争议';
-  return node.status === 'active' ? ACTIVE_PHASE_LABELS[node.state_phase] || '' : '';
+export function stateStatusLabel(node, showsHistory, language) {
+  const copy = wording(language);
+  if (node.status === 'superseded' && showsHistory) return copy.superseded;
+  if (node.status === 'disputed') return copy.disputed;
+  return node.status === 'active' ? copy.active[node.state_phase] || '' : '';
 }
 
 function formatStatement(node, options, maximum) {
-  const deadline = goalDeadlineText(node);
+  const copy = wording(options.language);
+  const calendar = goalCalendarLabel(node, options);
   const statement = node.content;
-  const text = deadline ? `${statement}\n${deadline}` : statement;
+  const text = calendar ? `${statement}\n${calendar}` : statement;
   const content = options.typed ? text : boundedText(text, maximum);
   const name = clean(options.actorNames?.get(node.subject_key));
   const escapedName = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
   const namesSubject = name && new RegExp(`(?<![\\p{Script=Latin}\\p{N}_])${escapedName}(?![\\p{Script=Latin}\\p{N}_])`, 'u').test(content);
   const subject = namesSubject ? '' : name;
-  const nature = STRUCTURE_LABELS[node.kind] || stateEvidenceNature(node) || sourceEvidenceNature(node, options);
+  const nature = copy.kinds[node.kind] || stateEvidenceNature(node, copy) || sourceEvidenceNature(node, options, copy);
+  const label = nature === copy.reported ? copy.selfReport(subject)
+    : nature ? subject ? copy.namedLabel(nature, subject) : nature : subject ? copy.about(subject) : '';
+  const prefix = realityLabel(node, copy) + (label ? label + copy.colon : '');
   if (options.typed) {
-    const prefix = nature === '自述' ? realityLabel(node) + subject + '自述：'
-      : realityLabel(node) + (nature ? nature + (subject ? '（关于' + subject + '）' : '') + '：' : subject ? '关于' + subject + '：' : '');
     const body = sanitizeRecallText(options.personText(node, 'content'));
-    return joinPersonText([prefix, body, ...(deadline ? ['\n' + deadline] : [])]);
+    return joinPersonText([prefix, body, ...(calendar ? ['\n' + calendar] : [])]);
   }
-  if (nature === '自述') return `${realityLabel(node)}${subject}自述：${content}`;
-  const label = nature ? `${nature}${subject ? `（关于${subject}）` : ''}` : subject ? `关于${subject}` : '';
-  return `${realityLabel(node)}${label ? `${label}：${content}` : content}`;
+  return prefix + content;
 }
 
 export function formatPrimary(primary, evidence, options, {
   evidenceRequested = false,
-  evidenceHeading = "相关原话：",
-  missingEvidenceText = "未找到与这条记忆直接关联的原话证据。",
+  evidenceHeading,
+  missingEvidenceText,
 } = {}) {
+  const copy = wording(options.language);
+  const timestamp = value => timestampLabel(value, options.timeZone, options.language);
+  const tag = (label, value) => label + copy.colon + value;
   if (primary.kind === "utterance") {
     const messages = evidence.length ? evidence : [primary];
     if (options.typed) {
       const node = messages[0];
       const speaker = node.metadata?.speaker || options.actorNames?.get(node.subject_key)
-        || (node.subject_role === 'agent' ? '我' : '对方');
-      const time = node.metadata?.sourceTimeKnown === false ? '时间未知' : timestampLabel(node.event_start || node.recorded_at, options.timeZone);
+        || (node.subject_role === 'agent' ? copy.speaker.agent : copy.speaker.other);
+      const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime : timestamp(node.event_start || node.recorded_at);
       const who = options.speakerEntity?.(node);
       const label = who ? { text: speaker, personSpans: [{ start_utf16: 0, end_utf16: speaker.length, entity_id: who }] } : speaker;
-      return joinPersonText([realityLabel(node) + '[' + time + '] ', label, '：', boundedText(node.content, Infinity)]);
+      return joinPersonText([realityLabel(node, copy) + '[' + time + '] ', label, copy.colon, boundedText(node.content, Infinity)]);
     }
     return joinBoundedSections(
       messages.map((node) => formatEvidenceMemory(node, options)),
       options.maximumContextChars,
     );
   }
-  const rangeLabel = calendarRangeLabel(primary, options.timeZone);
+  const rangeLabel = calendarRangeLabel(primary, options.timeZone, copy);
   const showsHistory = primary.status !== 'superseded' || (options.historicalStatusVisible?.(primary) ?? true);
   const validTo = showsHistory ? primary.valid_to : null;
   const recordedDate = options.showRecallDate && structuredStateNode(primary)
     ? memoryRecordedCalendarDate(primary, options.timeZone) : '';
-  const time = primary.metadata?.sourceTimeKnown === false ? "时间未知"
+  const stateTime = primary.valid_from
+    ? tag(copy.stateFrom, timestamp(primary.valid_from) + (validTo ? copy.to + timestamp(validTo) : '')) : '';
+  const time = primary.metadata?.sourceTimeKnown === false ? copy.unknownTime
     : recordedDate
-    ? `状态记录日期：${recordedDate}${primary.valid_from
-      ? `；状态生效时间：${timestampLabel(primary.valid_from, options.timeZone)}${validTo
-        ? ` 至 ${timestampLabel(validTo, options.timeZone)}` : ''}` : ''}`
+    ? tag(copy.stateDate, recordedDate) + (stateTime ? copy.separator + stateTime : '')
     : structuredStateNode(primary) && primary.valid_from
-    ? `状态生效时间：${timestampLabel(primary.valid_from, options.timeZone)}${validTo
-      ? ` 至 ${timestampLabel(validTo, options.timeZone)}`
-      : ""}`
+    ? stateTime
     : primary.kind === 'episode' && rangeLabel
     ? rangeLabel
     : primary.event_date
-    ? `事件日期：${primary.event_date}${primary.known_at
-      ? `；获知时间：${timestampLabel(primary.known_at, options.timeZone)}` : ""}`
+    ? tag(copy.eventDate, primary.event_date) + (primary.known_at ? copy.separator + tag(copy.knownAt, timestamp(primary.known_at)) : '')
     : primary.event_start
-    ? `事件时间：${timestampLabel(primary.event_start, options.timeZone)}${primary.event_end
-      ? ` 至 ${timestampLabel(primary.event_end, options.timeZone)}`
-      : ""}`
+    ? tag(copy.eventTime, timestamp(primary.event_start) + (primary.event_end ? copy.to + timestamp(primary.event_end) : ''))
     : rangeLabel
     ? rangeLabel
     : primary.kind === "topic"
     ? ""
     : primary.known_at
-    ? `获知时间：${timestampLabel(primary.known_at, options.timeZone)}`
-    : `记录时间：${timestampLabel(primary.recorded_at, options.timeZone)}`;
+    ? tag(copy.knownAt, timestamp(primary.known_at))
+    : tag(copy.recordedAt, timestamp(primary.recorded_at));
   const closed = options.closureLabel?.(primary);
-  const status = closed ? `${closed}；结束时间：${timestampLabel(primary.valid_to, options.timeZone)}`
-    : stateStatusLabel(primary, showsHistory);
+  const status = closed ? closed + copy.separator + tag(copy.endedAt, timestamp(primary.valid_to))
+    : stateStatusLabel(primary, showsHistory, options.language);
   if (options.typed) {
-    const prefix = [status ? '状态：' + status + '\n' : '', options.scopedException ? '适用范围：局部例外\n' : '',
+    const prefix = [status ? tag(copy.status, status) + '\n' : '', options.scopedException ? copy.exception + '\n' : '',
       time ? '[' + time + '] ' : ''].join('');
     return joinPersonText([prefix, formatStatement(primary, options, Infinity)]);
   }
   const primarySection = [
-    status ? `状态：${status}` : '',
-    options.scopedException ? '适用范围：局部例外' : '',
+    status ? tag(copy.status, status) : '',
+    options.scopedException ? copy.exception : '',
     `${time ? `[${time}] ` : ''}${formatStatement(primary, options, options.maximumContextChars)}`,
   ].filter(Boolean).join("\n");
   const sections = [primarySection];
   if (evidence.length) {
     sections.push(...evidence.map((node, index) => [
-      index === 0 ? evidenceHeading : "",
+      index === 0 ? evidenceHeading ?? copy.evidence : '',
       formatEvidenceMemory(node, options),
     ].filter(Boolean).join("\n")));
   } else if (evidenceRequested) {
-    sections.push(missingEvidenceText);
+    sections.push(missingEvidenceText ?? copy.missing);
   }
   return joinBoundedSections(sections, options.maximumContextChars);
 }
 
-const recordLabel = memoryId => '记忆编号：' + memoryId + '\n';
+export const recallRecordLabel = (memoryId, language) => {
+  const copy = wording(language);
+  return copy.record + copy.colon + memoryId + '\n';
+};
 
-export function createRecallPersonProjection(repository, agentId, { sourceView, at, speakerEntityId, references } = {}) {
+export function createRecallPersonProjection(repository, agentId, { sourceView, at, speakerEntityId, references, language } = {}) {
   return pages => {
     const groups = Map.groupBy(pages, ({ record }) => personWorldKey(record.world || {}));
     const material = [...groups].map(([id, parts]) => ({ id, world: parts[0].record.world,
       texts: parts.map(part => part.value) }));
     if (references) {
       const codec = createPersonModelCodec({ repository, agentId, groups: material, sourceView, at, references,
-        speakerEntityId, includeObservedNames: true });
+        speakerEntityId, includeObservedNames: true, language });
       const codecs = material.map(group => codec.forGroup(group.id));
       const { people, relationships } = mergePersonModelTables(codecs);
       const table = Object.keys(people).length ? '\n\n' + JSON.stringify({ people, relationships }) : '';
@@ -263,14 +293,14 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
       const ids = texts.flatMap(personTextEntityIds);
       const view = { sourceView, world, at, includeObservedNames: true };
       const factView = createPersonFactView(repository, agentId, ids, view);
-      return [id, { people: factView.people, roles: visiblePersonRoleLabels(factView, speakerEntityId) }];
+      return [id, { people: factView.people, roles: visiblePersonRoleLabels(factView, speakerEntityId, language) }];
     }));
     return { texts: pages.map(({ record, value }) => {
       const { people, roles } = views.get(personWorldKey(record.world || {}));
       return renderPersonText(value, (id, literal) => {
         const person = people.get(id);
         if (!person) return literal;
-        return person.name || roles.get(person.representative) || person.observedName || person.role;
+        return person.name || roles.get(person.representative) || person.observedName || personModelRoleLabel(person.role, language);
       });
     }), table: '' };
   };
@@ -278,10 +308,10 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
 
 const literalProjection = pages => ({ texts: pages.map(part => part.value.text), table: '' });
 
-export function fitRecallRecords(sections, maximum, project = literalProjection) {
+export function fitRecallRecords(sections, maximum, project = literalProjection, language) {
   const available = Math.max(0, Math.trunc(Number(maximum) || 0));
   const parts = sections.map(record => {
-    const label = recordLabel(record.memoryId);
+    const label = recallRecordLabel(record.memoryId, language);
     const raw = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
     const base = record.document ? 0 : record.textOffset || 0;
     const document = record.document || normalizePersonText(raw.slice(0, (record.nextOffset ?? record.sourceTextLength ?? base + raw.length) - base));
@@ -348,7 +378,11 @@ export function fitRecallRecords(sections, maximum, project = literalProjection)
 }
 
 function recallRecord(node, primary, explanations, options) {
-  const document = joinPersonText([primary, ...explanations], '\n');
+  const report = options.laterReports?.get(node.id);
+  const { laterReport, colon } = wording(options.language);
+  const later = report ? [joinPersonText([laterReport + colon,
+    fullBody(report, { ...options, showRecallDate: true, scopedException: false })])] : [];
+  const document = joinPersonText([primary, ...later, ...explanations], '\n');
   const textVersion = createHash('sha256').update(JSON.stringify(document)).digest('hex');
   const position = options.recordOffsets?.[node.id];
   const requestedOffset = position?.textVersion === textVersion ? position.offset : 0;
@@ -357,6 +391,7 @@ function recallRecord(node, primary, explanations, options) {
     ? Math.trunc(options.maximumMessageChars) : null;
   return { memoryId: node.id, kind: node.kind, textVersion, textOffset: offset, sourceTextLength: document.text.length,
     document, world: { reality: node.reality, worldId: node.world_id, worldFrame: node.world_frame },
+    ...(report && { laterReportMemoryId: report.id }),
     ...(messageLimit !== null && { maximumBodyChars: messageLimit }) };
 }
 
@@ -365,12 +400,13 @@ const fullBody = (node, options) => formatPrimary(node, [], { ...options, typed:
 
 export function formatRecallCandidate(node, options) {
   const record = recallRecord(node, fullBody(node, options), [], { ...options, recordOffsets: undefined });
-  const label = recordLabel(node.id);
-  const fitted = fitRecallRecords([record], label.length + options.maximumContextChars, options.projectPage);
+  const label = recallRecordLabel(node.id, options.language);
+  const fitted = fitRecallRecords([record], label.length + options.maximumContextChars, options.projectPage, options.language);
   return fitted.text.slice(label.length);
 }
 
 export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds }, options) {
+  const copy = wording(options.language);
   const maximum = Math.max(1, Math.trunc(Number(options.maximumContextChars) || 1));
   const intro = [options.heading, options.guidance].map(clean).filter(Boolean).join('\n');
   const prefix = intro ? intro + '\n\n' : '';
@@ -379,14 +415,15 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds }
     const explanations = relations.filter(relation => relation.toMemoryId === node.id).map(relation => {
       const scope = { text: relation.scope || '', personSpans: relation.personSpans?.scope };
       const rationale = { text: relation.rationale, personSpans: relation.personSpans?.rationale };
-      return joinPersonText([MEMORY_EXPLANATORY_RELATIONS[relation.relation], ...(scope.text ? ['（', scope, '）'] : []), '：', rationale]);
+      return joinPersonText([copy.relation[relation.relation],
+        ...(scope.text ? [options.language === 'en' ? ' (' : '（', scope, options.language === 'en' ? ')' : '）'] : []), copy.colon, rationale]);
     });
     const primary = fullBody(node, { ...options, scopedException: scopedExceptionIds?.has(node.id) });
     return recallRecord(node, primary, explanations, options);
   });
   if (options.deferRecordRendering) return { text: '', records: sections, context: '',
     outputBudget: { maximumContextChars: maximum, availableTextChars: available, finalTextChars: 0 } };
-  const output = fitRecallRecords(sections, available, options.projectPage);
+  const output = fitRecallRecords(sections, available, options.projectPage, options.language);
   return { text: output.text, records: output.records, context: output.text ? prefix + output.text : '', outputBudget: {
     maximumContextChars: maximum, availableTextChars: available, requiredTextChars: output.requiredTextChars,
     budgetedTextChars: output.text.length, finalTextChars: output.text.length,

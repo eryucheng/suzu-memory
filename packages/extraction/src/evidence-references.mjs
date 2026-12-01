@@ -6,7 +6,10 @@ export const EXTRACTION_MODEL_EVIDENCE = {
   type: 'array',
   minItems: 1,
   items: EXTRACTION_MODEL_SOURCE_REFERENCE,
-  description: '首项为核心证据，后续为支持同一事项的其他正文消息编号。',
+  description: {
+    zh: '首项为核心证据，后续为支持同一事项的其他正文消息编号。',
+    en: 'List the primary evidence reference first, then the other source messages that support the same matter.',
+  },
 };
 export const EXTRACTION_MODEL_DATE = { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' };
 
@@ -20,7 +23,9 @@ function splitEvidenceFragments(text) {
     if (char === closing.at(-1)) closing.pop();
     else if (brackets.has(char)) closing.push(brackets.get(char));
     const numericComma = char === ',' && /\d/u.test(text[index - 1] || '') && /\d/u.test(text[index + 1] || '');
-    if (!closing.length && hasText && boundaries.test(char) && !numericComma && index + 1 < text.length) {
+    const spacedPeriod = char === '.' && /\s/u.test(text[index + 1] || '');
+    if (!closing.length && hasText && (boundaries.test(char) || spacedPeriod)
+      && !numericComma && index + 1 < text.length) {
       fragments.push(text.slice(start, index + 1));
       start = index + 1;
       hasText = false;

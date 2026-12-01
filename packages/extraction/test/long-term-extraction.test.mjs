@@ -81,15 +81,62 @@ test('separate extraction calls archive their P1 as distinct stable entities', t
   assert.notEqual(...saved);
 });
 
+test('fictional conversations archive and recall the same host actors within each world', async () => {
+  const root = createTestDirectory(path.join(os.tmpdir(), 'suzu-story-archive-'));
+  const database = closeAfterTests(openMemoryDatabase(path.join(root, 'memory.db')));
+  const repository = new MemoryRepository(database);
+  const agentId = 'story-archive';
+  const identity = { agentId, companionId: 'melanie', companionName: 'Melanie', primaryUserId: 'caroline', primaryUserName: 'Caroline' };
+  const save = (id, worldId, worldFrame, activity) => {
+    const built = buildLongTermExtractionInput({ repository, identity, messages: [{ id, worldId, worldFrame,
+      role: 'user', speaker: 'Caroline', text: `Melanie and I ${activity}.`, timestamp: '2026-10-10T08:00:00Z' }] });
+    const refs = new Map(Object.entries(built.personModel.people).map(([ref, [, name]]) => [name, ref]));
+    const [user, companion] = [refs.get('Caroline'), refs.get('Melanie')];
+    const draft = { classification: { category: 'event' }, subject: { ref: user },
+      actors: [{ role: 'participant', person: { ref: companion } }], title: activity,
+      content: `⟦${user}⟧ and ⟦${companion}⟧ ${activity}.`, reality: worldFrame === 'fictional' ? 'fictional' : 'real',
+      evidenceMode: 'explicit', temporalState: 'historical', revisionAction: 'add', confidence: 1, importance: .7,
+      sourceRefs: [built.messages[0].memoryRef] };
+    const { memories } = normalizeGeneratedLongTermExtraction({ memories: [draft] }, built);
+    const archived = archiveLongTermEvidence({ repository, agentId, identity, batchId: id, messages: built.messages,
+      generatedMemories: memories, recordedAt: '2026-10-10T08:01:00Z' });
+    assert.equal(archived.memoriesStored, 1);
+    const memoryId = archived.candidateResults[0].memoryId;
+    assert.equal(repository.getMemory(memoryId).subject_key, 'caroline');
+    assert.equal(repository.listMemorySources(memoryId)[0].content, `Melanie and I ${activity}.`);
+    return { memoryId, people: repository.listMemoryPersonSpans(memoryId).content.map(span => span.entity_id) };
+  };
+  const ordinary = save('ordinary', 'home', 'relational', 'visited the orchard');
+  const story = save('first', 'lake', 'fictional', 'lit a blue lantern');
+  const other = save('other', 'garden', 'fictional', 'lit a red lantern');
+  const later = save('later', 'lake', 'fictional', 'sailed across the lake');
+  assert.deepEqual(later.people, story.people);
+  assert.equal(new Set([...ordinary.people, ...story.people, ...other.people]).size, 6);
+  database.close();
+
+  const recall = await retrieveMemories({ databasePath: path.join(root, 'memory.db'), agentId, query: 'Caroline blue lantern',
+    world: { id: 'lake', frame: 'fictional' }, now: '2026-10-10T09:00:00Z' });
+  assert.ok(recall.records.some(record => record.memoryId === story.memoryId));
+  assert.ok(recall.records.every(record => record.memoryId !== other.memoryId && record.memoryId !== ordinary.memoryId));
+  assert.match(recall.context, /Caroline.*Melanie.*blue lantern/u);
+  const selected = await retrieveMemories({ databasePath: path.join(root, 'memory.db'), agentId, query: 'lit a blue lantern',
+    personEntityIds: [story.people[0]], world: { id: 'lake', frame: 'fictional' }, now: '2026-10-10T09:00:00Z' });
+  assert.ok(selected.records.some(record => record.kind === 'utterance' && record.text.includes('Melanie and I lit a blue lantern.')));
+  assert.ok(selected.records.every(record => record.world.worldId === 'lake'));
+});
+
 test('extraction requires the memory world and derives actor confidence', async t => {
   const database = openMemoryDatabase(':memory:');
   t.after(() => database.close());
   const repository = new MemoryRepository(database);
   const identity = { companionId: 'owner', companionName: 'Suzu', primaryUserId: 'lin', primaryUserName: 'Lin' };
   const { request, built } = buildLongTermExtractionRequest({ identity,
-    systemPrompt: loadLongTermExtractionSystemPrompt(),
     messages: [{ id: 'walk', role: 'user', speaker: 'Lin', text: 'Suzu and I walked to the pier.',
       timestamp: '2026-11-10T08:00:00Z' }] });
+  assert.doesNotMatch(request.systemPrompt, /\p{Script=Han}/u);
+  assert.match(request.modelInput, /【Output language: English】[\s\S]*I walked to the pier\./u);
+  assert.doesNotMatch(JSON.stringify(request.modelSchema), /\p{Script=Han}/u);
+  assert.doesNotMatch(request.modelInput, /\p{Script=Han}/u);
   const draft = { classification: { category: 'event', revisionAction: null }, subject: { ref: 'P2' },
     evidence: ['M0001'], title: 'Walk to the pier', content: 'Lin and Suzu walked to the pier.',
     actors: [{ role: 'participant', person: { ref: 'P1' } }], reality: 'real', evidenceMode: 'explicit',
@@ -376,19 +423,21 @@ test("keeps each archive window in its detected language", () => {
     ],
   });
   assert.deepEqual(built.archiveWindows.map((window) => window.sourceLanguage), ["zh", "en", "mixed"]);
+  assert.match(built.modelInput, /^【输出语言：W0001：中文；W0002：English。[^】]+】/u);
   assert.match(built.modelInput, /I painted a sunrise last year/u);
   assert.match(built.modelInput, /我今天去了科技馆/u);
   assert.match(built.modelInput, /I loved the science exhibit/u);
   assert.doesNotMatch(built.modelInput, /\[source-language=/u);
 });
 
-test('a Chinese window supplies a default and preserves independent English evidence', () => {
+test('a dominant Chinese window retains both languages in its source text', () => {
   const built = buildLongTermExtractionInput({ messages: [
     { id: 'long-chinese', role: 'assistant', text: '今天一起整理了读书群的书单。'.repeat(30) },
     { id: 'short-chinese', role: 'user', text: '用 Codex' },
     { id: 'short-english', role: 'user', text: 'I prefer mysteries.' },
   ] });
   assert.equal(built.archiveWindows[0].sourceLanguage, 'zh');
+  assert.match(built.modelInput, /^【输出语言：中文】/u);
   assert.ok(built.messages.every(message => message.sourceLanguage === undefined));
   assert.match(built.modelInput, /用 Codex/u);
   assert.match(built.modelInput, /I prefer mysteries\./u);
@@ -451,7 +500,7 @@ test('captured speakers supply an unconfigured owner name to the extraction mode
     const owner = built.participants.find(person => person.actorRole === 'agent');
     assert.equal(owner.name, name);
     assert.equal(owner.actorKey, 'owner');
-    assert.ok(built.input.split('\n').includes(`记忆拥有者：${built.personModel.reference(owner)}`));
+    assert.ok(built.input.split('\n').includes(`Memory owner: ${built.personModel.reference(owner)}`));
     assert.equal(resolveExtractionActor({ ref: built.personModel.reference(owner) }, built).name, name);
   }
   assert.equal(collectExtractionActors([], { agentId: 'unnamed-owner' })[0].name, '未命名人物');

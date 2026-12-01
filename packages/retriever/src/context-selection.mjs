@@ -7,14 +7,22 @@ import { readRelationContext } from './relation-context.mjs';
 /** All searches use the same evidence selection, including anchored follow-ups. */
 export function selectRetrievalContext({ database, agentId, primaryCandidate, candidates,
   convergenceCandidates, traversalCandidates, graphMemoryIds, eligibleMemoryIds, plasticityPolicy, preparedQuery, scoreLexical,
-  embeddingVectors, stateView, preferredMemoryId, disputes, nodeById, eligibleSourceIds, allowsSource, cutoffDate, options }) {
+  embeddingVectors, stateView, preferredMemoryId, disputes, nodeById, eligibleSourceIds, allowsSource, cutoffDate, calendarWindow, options }) {
   const revisionEvidenceAvailable = createRevisionEvidenceFilter({ database, agentId, eligibleSourceIds, cutoffDate, timeZone: options.timeZone });
   const seeds = selectConvergedSeeds({ database, agentId, candidates: traversalCandidates, eligibleMemoryIds: graphMemoryIds,
     revisionEvidenceAvailable, options });
   const graphPrimary = seeds.candidates.find(candidate => !isProvisionalMemory(candidate.node));
+  // The event date scopes discovery. An explicitly followed event can be
+  // supported by a quotation recorded on a different date.
+  const readAnchorQuotation = calendarWindow && seeds.candidates.some(candidate => candidate.continuationAnchor)
+    ? (id, anchor) => {
+      const quote = nodeById.get(id);
+      return quote?.kind === 'utterance' && quote.world_id === anchor.world_id ? quote : null;
+    } : null;
   const discovered = graphPrimary
     ? followMemoryChain({ database, agentId, primary: graphPrimary.node,
-      seedCandidates: seeds.candidates, eligibleMemoryIds: graphMemoryIds, revisionEvidenceAvailable, plasticityPolicy, options })
+      seedCandidates: seeds.candidates, eligibleMemoryIds: graphMemoryIds, revisionEvidenceAvailable,
+      readAnchorQuotation, plasticityPolicy, options })
     : { nodes: [], paths: [], candidates: [], activation: null };
   // A valid path supplies the missing support for a weak match. Reuse its
   // measured query relevance when the result pool ranks that match.
@@ -29,7 +37,9 @@ export function selectRetrievalContext({ database, agentId, primaryCandidate, ca
       .map(node => ({ node, score: focus.score * 0.9, admission: 'state-linked' })) : [];
   const selection = selectRankedContext({ database, agentId, preparedQuery, scoreLexical,
     candidates: fuseCandidateLanes([...admitted, ...candidates, ...seeds.candidates, ...relatedStates],
-      discovered.candidates || [], Number.MAX_SAFE_INTEGER), eligibleMemoryIds, embeddingVectors, preferredMemoryId,
+      discovered.candidates || [], Number.MAX_SAFE_INTEGER),
+    eligibleMemoryIds: readAnchorQuotation ? { has: id => eligibleMemoryIds.has(id) || reached.has(id) } : eligibleMemoryIds,
+    embeddingVectors, preferredMemoryId,
     revisions: discovered.revisions, disputes, nodeById, allowsSource,
     maximum: Math.max(1, normalizedEvidenceLimit(options.maximumContextMemories, 5)), stateView, options });
   const selected = new Set(selection.nodes.map(node => node.id));

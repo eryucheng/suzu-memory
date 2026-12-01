@@ -900,7 +900,11 @@ for (const language of ['zh', 'en']) test('retries only omitted candidate indice
     if (requests.length === 1) return { output: extractionModelFixture({ memories: [valid, invalid(first), invalid(second)] }), usage: { prompt_tokens: 3 } };
     const input = JSON.parse(request.input);
     assert.equal(input.sourceMessages.length, 1);
-    assert.equal(input.outputLanguage, '沿用直接证据的语言，语种不清时用' + (language === 'en' ? 'English' : '中文'));
+    assert.equal(input.outputLanguage, language === 'en' ? 'English' : '中文');
+    if (language === 'en') {
+      assert.doesNotMatch(request.systemPrompt + JSON.stringify(request.modelSchema), /\p{Script=Han}/u);
+      assert.match(JSON.stringify(request.modelSchema), /-1 for the previous period/u);
+    }
     if (requests.length === 2) {
       assert.deepEqual(input.candidates.map(item => item.candidateIndex), [1, 2]);
       return { output: extractionModelFixture({ results: [{ candidateIndex: 2, status: 'repaired', memories: [second] }] }), usage: { prompt_tokens: 2 } };
@@ -1046,7 +1050,7 @@ for (const language of ['zh', 'en', 'mixed']) test('repairs incorrect citations 
     if (language === 'mixed') {
       assert.equal(input.outputLanguage, '沿用直接证据的语言');
     } else {
-      assert.equal(input.outputLanguage, '沿用直接证据的语言，语种不清时用' + (language === 'en' ? 'English' : '中文'));
+      assert.equal(input.outputLanguage, language === 'en' ? 'English' : '中文');
     }
     assert.equal(Object.hasOwn(input, 'sourceLanguages'), false);
     assert.doesNotMatch(request.systemPrompt, /classification\.label 用|原话的语言标记/u);
@@ -1440,7 +1444,7 @@ test('a non-state fact classification error is repaired before asking for a stat
   })], identity: IDENTITY, generator: async request => {
     if (++calls === 1) return { output: extractionModelFixture({ memories: [invalid] }) };
     const input = JSON.parse(request.input);
-    assert.match(input.candidates[0].validationError, /classification.category 无效/u);
+    assert.match(input.candidates[0].validationError, /classification\.category/u);
     assert.doesNotMatch(input.candidates[0].validationError, /canonicalKey/u);
     return { output: extractionModelFixture({ results: [{ candidateIndex: 0, status: "repaired", memories: [corrected] }] }) };
   } });

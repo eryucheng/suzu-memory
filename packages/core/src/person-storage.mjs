@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { memoryWorldScope, memoryWorldsCompatible, REAL_WORLD_COMPATIBLE_FRAMES } from './ontology.mjs';
-import { normalizePersonText } from './person-text.mjs';
+import { normalizePersonText, renderPersonText } from './person-text.mjs';
 
 export const PERSON_TEXT_FIELDS = ['title', 'content'];
 export const PERSON_FACT_AFFIRMATION_KEY = 'person-fact-affirmation-v2';
@@ -13,8 +13,10 @@ export const CREATE_REPORTED_COUNTERPART_INDEX = `CREATE INDEX ${REPORTED_COUNTE
 export const isPersonEntity = entity => ['person', 'agent'].includes(entity?.kind);
 export const personWorldCompatible = (left, right) => memoryWorldsCompatible(left, right, { allowRealSpaces: true });
 
-export function actorEntityId(agentId, role, key) {
-  const digest = createHash('sha256').update([agentId, role, key].join('\u001f')).digest('hex').slice(0, 24);
+export function actorEntityId(agentId, role, key, world) {
+  const identity = [agentId, role, key];
+  if (world && !personWorldCompatible(world, {})) identity.push(personWorldKey(world));
+  const digest = createHash('sha256').update(identity.join('\u001f')).digest('hex').slice(0, 24);
   return 'actor-entity-' + digest;
 }
 
@@ -37,6 +39,26 @@ export function personWorldKey(value) {
 export function personEntity(repository, agentId, entityId, world) {
   const entity = entityId && repository.getEntity(agentId, entityId);
   return isPersonEntity(entity) && (!world || personWorldCompatible(world, entity.metadata?.world || {})) ? entity : null;
+}
+
+export function worldActorIdentity(entity) {
+  const { actorRole, actorKey, world } = entity.metadata || {};
+  if (actorRole && actorKey && world && !personWorldCompatible(world, {})
+    && entity.id === actorEntityId(entity.agent_id, actorRole, actorKey, world)) return { role: actorRole, key: actorKey };
+  return null;
+}
+
+export function worldActorEntity(repository, agentId, role, key, world) {
+  return world && !personWorldCompatible(world, {})
+    ? personEntity(repository, agentId, actorEntityId(agentId, role, key, world), world) : null;
+}
+
+export function boundActorEntity(repository, agentId, role, key, world) {
+  if (!role || !key) return null;
+  const scoped = worldActorEntity(repository, agentId, role, key, world);
+  if (scoped) return scoped;
+  const id = repository.getActorEntityBinding({ agentId, actorRole: role, actorKey: key })?.entity_id;
+  return personEntity(repository, agentId, id || (role === 'other' && key.startsWith('entity:') ? key.slice(7) : ''), world);
 }
 
 export function hasPersonStorage(database) {
@@ -90,4 +112,58 @@ export function memoryTextFields(input, { trimContent = false } = {}) {
 
 export function storedPersonText(text, personSpans) {
   return personSpans?.length ? { text, personSpans } : text;
+}
+
+export const isNamedParticipantRole = role => role === 'user' || role === 'agent';
+
+function indexedParticipantLookup(repository, agentId) {
+  const people = new Map();
+  return (id, memory) => {
+    if (!people.has(id)) {
+      const entity = personEntity(repository, agentId, id);
+      const actor = entity && worldActorIdentity(entity);
+      const labels = !entity ? [] : actor ? [isNamedParticipantRole(actor.role) && entity.canonical_name]
+        : repository.listActorEntityBindings(agentId, { entityId: id })
+          .filter(binding => isNamedParticipantRole(binding.actor_role)).map(binding => binding.display_name);
+      const names = new Set(labels.filter(Boolean));
+      people.set(id, names.size === 1 ? { name: names.values().next().value, world: entity.metadata?.world || {} } : null);
+    }
+    const person = people.get(id);
+    return person && personWorldCompatible(memory, person.world) ? person.name : '';
+  };
+}
+
+function renderIndexedParticipantText(memory, spans, nameFor) {
+  if (!spans?.title.length && !spans?.content.length) return null;
+  const names = new Map([...new Set([...spans.title, ...spans.content].map(span => span.entity_id))]
+    .map(id => [id, nameFor(id, memory)]).filter(([, name]) => name));
+  if (!names.size) return null;
+  const projection = Object.fromEntries(PERSON_TEXT_FIELDS.map(field => [field,
+    renderPersonText(storedPersonText(memory[field], spans[field]), id => names.get(id))]));
+  return PERSON_TEXT_FIELDS.some(field => projection[field] !== memory[field]) ? projection : null;
+}
+
+/** Search documents can use names supplied by the host independent of conversation evidence. */
+export function projectIndexedParticipantText(repository, memory) {
+  if (memory.kind === 'utterance') return null;
+  return renderIndexedParticipantText(memory, repository.listMemoryPersonSpans?.(memory.id),
+    indexedParticipantLookup(repository, memory.agent_id));
+}
+
+export function projectIndexedParticipantTexts(repository, agentId, memories, projections) {
+  const candidates = new Map(memories.filter(memory => memory.kind !== 'utterance' && !projections.has(memory.id))
+    .map(memory => [memory.id, memory]));
+  if (!candidates.size || !repository.personStorageEnabled()) return;
+  for (const id of candidates.keys()) projections.set(id, null);
+  const rows = repository.database.prepare(`SELECT memory_id, field, start_utf16, end_utf16, entity_id
+    FROM json_each(?) requested CROSS JOIN memory_person_spans span ON span.memory_id=requested.value`)
+    .all(JSON.stringify([...candidates.keys()]));
+  const nameFor = indexedParticipantLookup(repository, agentId);
+  for (const [id, spans] of Map.groupBy(rows, row => row.memory_id)) {
+    const fields = { title: [], content: [] };
+    for (const { field, start_utf16, end_utf16, entity_id } of spans) fields[field].push({ start_utf16, end_utf16, entity_id });
+    for (const field of PERSON_TEXT_FIELDS) fields[field].sort((a, b) => a.start_utf16 - b.start_utf16);
+    const projection = renderIndexedParticipantText(candidates.get(id), fields, nameFor);
+    if (projection) projections.set(id, projection);
+  }
 }

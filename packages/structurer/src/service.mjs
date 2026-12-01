@@ -13,16 +13,18 @@ import {
   MEMORY_STRUCTURE_OUTPUT_SCHEMA,
   parseStructureGeneration,
   DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit, proposalSchemaForLimit,
-  STRUCTURE_SUMMARY_INSTRUCTIONS,
+  structureSummaryInstructions,
   withStructureModelOutput,
 } from "./prompt.mjs";
 import { buildStructureSnapshot } from "./snapshot.mjs";
 import { canProposeStructure, enforceStructureCandidatePolicy } from "./policy.mjs";
 import { generateStructureSummary, structureSummaryNeedsRefresh, refreshStructureSummary as refreshSummary } from './summary-service.mjs';
-import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText } from './generation-input.mjs';
+import { organizationLanguage, organizationPromptResource, sharedOrganizationMaterialInstruction } from './organization-language.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "system-prompt.md");
+const defaultPrompt = organizationPromptResource('system-prompt');
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -79,13 +81,15 @@ export function prepareStructureGeneration({
   });
   if (!snapshot.currentMemories.length || !canProposeStructure(snapshot)) return { snapshot, request: null, reason: snapshot.currentMemories.length ? "no-possible-structure-operation" : "no-eligible-current-memories" };
   const historicalPrefix = Boolean(snapshot.retrospectiveContext);
-  const systemPrompt = [...(historicalPrefix ? [SHARED_ORGANIZATION_MATERIAL] : []),
-    fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim(), STRUCTURE_SUMMARY_INSTRUCTIONS].join('\n\n');
+  const promptLanguage = organizationLanguage(snapshot.currentMemories, snapshot.retrospectiveContext);
+  const systemPrompt = [...(historicalPrefix ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []),
+    systemPromptPath === DEFAULT_PROMPT_PATH ? defaultPrompt(promptLanguage) : fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim(),
+    structureSummaryInstructions(promptLanguage)].join('\n\n');
   const input = buildStructureGenerationInput(snapshot);
   const request = withGenerationReferences(withStructureModelOutput({
     input,
-    systemPrompt,
-    buildPersonModel: (records, sourceRows) => createMemoryPersonModel(repository, agentId, records, { sourceRows }),
+    systemPrompt, promptLanguage,
+    buildPersonModel: (records, sourceRows, language) => createMemoryPersonModel(repository, agentId, records, { sourceRows, language }),
     schema: proposalSchemaForLimit(MEMORY_STRUCTURE_OUTPUT_SCHEMA, limit),
     schemaName: "memory-structure-proposals-v2",
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),

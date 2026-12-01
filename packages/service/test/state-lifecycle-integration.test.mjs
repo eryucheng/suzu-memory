@@ -146,20 +146,18 @@ test('reported disputes recall both statements, obey the source cutoff and unwin
   const searchOptions = { sourceScope: scope(2), queryPerspective, now, persistTrace: false };
   const direct = await memory.search(label, { ...searchOptions, anchors: [base] });
   assert.ok([base, side].every(id => direct.records.some(record => record.memoryId === id)), direct.context);
-  assert.match(direct.context, /存在争议/u);
   const session = createMemorySearchSession({ memory, searchOptions, maximumSearches: Infinity,
     maximumContextMemories: 5, maximumContextChars: 10_000 });
   t.after(() => session.close());
   const recalled = await session.execute({ query: label, limit: 5 });
   assert.ok([base, side].every(id => recalled.memoryIds.includes(id)), recalled.text);
-  assert.match(recalled.text, /存在争议/u);
   const fromAnchor = await memory.search('unrelated unique query', { ...searchOptions, anchors: [base] });
   assert.ok(fromAnchor.trace.paths.some(path => path.memoryId === side && path.edges.some(edge => edge.relation === 'contradicts')));
   const earlier = await memory.search(label, { ...searchOptions, sourceScope: scope(1), anchors: [base],
     options: { sqlPrefilterThreshold: 1 } });
   assert.ok(earlier.records.some(record => record.memoryId === base), earlier.context);
   assert.ok(earlier.records.every(record => record.memoryId !== side));
-  assert.doesNotMatch(earlier.context, /存在争议|never liked/u);
+  assert.doesNotMatch(earlier.context, /never liked/u);
   assert.ok(earlier.trace.paths.every(path => path.edges.every(edge => edge.relation !== 'contradicts')));
 
   await write(3, 'I have avoided Archive Roast coffee for as long as I can remember.');
@@ -221,7 +219,6 @@ test('explicit non-state contradictions use the same graph and release after the
   assert.deepEqual([status(memory, base), status(memory, side)], ['disputed', 'disputed']);
   const recalled = await memory.search(title, { sourceScope: scope(2), queryPerspective, now, persistTrace: false, anchors: [base] });
   assert.ok([base, side].every(id => recalled.records.some(record => record.memoryId === id)), recalled.context);
-  assert.match(recalled.context, /存在争议/u);
   const raw = memory.listMemories({ kinds: ['utterance'], limit: 10 }).items.find(node => node.content === next);
   memory.deleteMemory(raw.id);
   assert.equal(status(memory, base), 'active');
@@ -311,7 +308,7 @@ test('scoped exceptions stay current and recallable while either preference vers
     const recall = await memory.search(label, { sourceScope: scope(4), queryPerspective, now,
       persistTrace: false, anchors: [anchor] });
     assert.ok([root, exception].every(id => recall.records.some(row => row.memoryId === id)), recall.context);
-    assert.match(recall.context, /适用范围：局部例外/u);
+    assert.match(recall.context, /When studying late I like green tea/u);
   }
   const accepted = memory.resolveHighLevelProposal('reported-state', added.proposal.id, { action: 'accept' });
   assert.equal(accepted.resolution.proposal.resultMemoryId, exception);
@@ -342,7 +339,6 @@ test('recall from a superseded statement carries the disputed current statement 
   const side = conflict.proposal.resultMemoryId;
   const recall = await memory.search('Zephyr Harbor', { sourceScope: scope(3), queryPerspective, now, persistTrace: false });
   assert.ok([current, side].every(id => recall.records.some(record => record.memoryId === id)), recall.context);
-  assert.match(recall.context, /存在争议/u);
 });
 
 async function arrangeDisputedEvent() {

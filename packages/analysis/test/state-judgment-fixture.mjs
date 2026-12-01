@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 const defaultFields = {
-  goal: { intent: 'plan', phase: 'active', responsibility: 'subject', deadline: [] },
+  goal: { intent: 'plan', phase: 'active', responsibility: 'subject' },
   condition: { conditionKind: 'work', effect: 'constrains' },
   belief: {},
   habit: { pattern: 'habitual', regularity: 'weekly', constraint: 'none' },

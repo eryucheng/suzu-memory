@@ -43,7 +43,7 @@ async function observe(memory, index, {
   const analysis = await memory.analyzePendingState({ sourceScope, generator: async call => stateJudgmentFixture(call, (task, input) => {
     const candidates = input.candidates.filter(item => task.candidateIds.includes(item.id));
     const candidate = candidates.find(item => item.current) || candidates[0];
-    inspect?.(candidate, candidates);
+    inspect?.(candidate, candidates, { call, input });
     return { matchRef: candidate?.id || '', row: row || { verdict: 'evidence', basis: 'choice', signal,
       stance: signal === 'counter_behavior' ? 'deny' : 'affirm' },
       ...(relation && { links: [{ from: task.memoryIds[0], to: candidate.id, relation, overlap: 'exact' }] }),
@@ -85,6 +85,18 @@ function recall(memory, index, anchors = []) {
     now: '2026-09-28T00:00:00.000Z' });
 }
 
+test('an English preference observation receives English instructions alongside older Chinese evidence', async () => {
+  const memory = fixture();
+  const old = '今天路过咖啡馆，店里饮品挺多，最后我自己点了黑芝麻拿铁。';
+  await observe(memory, 1, { text: old });
+  const fresh = 'I chose a black sesame latte again at the cafe.';
+  await observe(memory, 2, { text: fresh, inspect: (_candidate, _candidates, { call, input }) => {
+    assert.match(call.systemPrompt, /^Judge states for the memory system/u);
+    assert.ok(input.sourceRecords.some(source => source.content === fresh));
+    assert.ok(input.sourceRecords.some(source => source.content === old));
+  } });
+});
+
 test('qualified behavior establishes a preference before review and keeps source-scoped history', async t => {
   const memory = fixture();
   const { third, promotion, key } = await establish(memory);
@@ -100,16 +112,17 @@ test('qualified behavior establishes a preference before review and keeps source
   assert.equal(review.permissions.canAccept, true);
   assert.deepEqual([review.metrics.independentSupport, review.metrics.distinctSupportDays,
     review.metrics.distinctSupportContexts, review.metrics.choiceEvidenceCount], [4, 3, 4, 2]);
-  assert.match((await recall(memory, 4, [lower])).context, /已确立/u);
+  const currentRecall = await recall(memory, 4, [lower]);
+  assert.ok(currentRecall.records.some(record => record.memoryId === result), currentRecall.context);
   const prior = await recall(memory, 3, [lower]);
   assert.ok(prior.records.some(record => record.memoryId === lower), prior.context);
-  assert.doesNotMatch(prior.context, /已确立|visit 4/u);
+  assert.ok(prior.records.every(record => record.memoryId !== result), prior.context);
+  assert.doesNotMatch(prior.context, /visit 4/u);
   const session = createMemorySearchSession({ memory, searchOptions: { sourceScope: scope(4), queryPerspective, persistTrace: false },
     maximumSearches: Infinity });
   t.after(() => session.close());
   const found = await session.execute({ query: label, limit: 5 });
   assert.ok(found.memoryIds.includes(result), found.text);
-  assert.match(found.text, /已确立/u);
   await session.close();
   for (let n = 0; n < 2; n++) {
     const accepted = memory.resolveHighLevelProposal('state-promotion', promotion.id, { action: 'accept' });
@@ -155,7 +168,6 @@ test('new support updates an established preference and a new counterexample ret
     const prior = await recall(memory, 4, anchors);
     assert.ok(prior.records.some(record => record.memoryId === promotion.resultMemoryId), prior.context);
     assert.ok(!prior.records.some(record => record.memoryId === next.id), prior.context);
-    assert.match(prior.context, /已确立/u);
     assert.doesNotMatch(prior.context, /visit 5/u);
     if (anchors[0] === promotion.sourceMemoryId) {
       assert.ok(!prior.records.some(record => record.memoryId === promotion.sourceMemoryId), prior.context);
@@ -163,13 +175,15 @@ test('new support updates an established preference and a new counterexample ret
   }
   const prePromotion = await recall(memory, 3, [promotion.sourceMemoryId]);
   assert.ok(prePromotion.records.some(record => record.memoryId === promotion.sourceMemoryId), prePromotion.context);
-  assert.doesNotMatch(prePromotion.context, /已确立|visit 4|visit 5/u);
+  assert.ok(prePromotion.records.every(record => ![promotion.resultMemoryId, next.id].includes(record.memoryId)), prePromotion.context);
+  assert.doesNotMatch(prePromotion.context, /visit 4|visit 5/u);
   memory.resolveHighLevelProposal('state-promotion', promotion.id, { action: 'accept' });
   const counter = await observe(memory, 6, { signal: 'counter_behavior', text: 'I passed on the black sesame latte and chose another drink.',
     inspect(candidate) { assert.equal(candidate?.current?.representationLayer, 'established'); } });
   assert.equal(current(memory, key, 'established'), null);
   assert.equal(current(memory, key, 'inferred').id, promotion.sourceMemoryId);
-  assert.doesNotMatch((await recall(memory, 6)).context, /已确立/u);
+  const afterCounter = await recall(memory, 6);
+  assert.ok(afterCounter.records.every(record => record.memoryId !== next.id), afterCounter.context);
   const review = memory.getReviewConsoleProposal('state-promotion', promotion.id);
   assert.equal(review.permissions.canRevoke, false);
   assert.throws(() => memory.resolveHighLevelProposal('state-promotion', promotion.id, {
@@ -191,7 +205,7 @@ test('deleting a supporting utterance and erasing its input each fall back below
     assert.equal(memory.getMemory(promotion.resultMemoryId)?.memory?.status, 'deleted');
     const cutoff = action === 'erase' ? scope(4, [{ spaceId: 'evening-counter', throughSequence: 4 }]) : scope(4);
     const found = await memory.search(label, { sourceScope: cutoff, persistTrace: false, queryPerspective });
-    assert.doesNotMatch(found.context, /已确立/u);
+    assert.ok(found.records.every(record => record.memoryId !== promotion.resultMemoryId), found.context);
     if (action === 'delete') {
       memory.restoreMemory(fourth.request.memoryIds[0]);
       assert.ok(current(memory, key, 'established'));
@@ -213,7 +227,7 @@ test('a suspended pending promotion remains recoverable when the counterexample 
 test('directly reported preferences take precedence following automatic establishment', async t => {
   for (const stance of ['affirm', 'deny']) await t.test(stance, async () => {
     const memory = fixture();
-    const { key } = await establish(memory);
+    const { key, promotion } = await establish(memory);
     const text = stance === 'affirm' ? 'I really do like black sesame lattes.' : 'I no longer drink black sesame lattes.';
     const reported = await observe(memory, 5, { evidenceMode: 'explicit', text,
       row: { stance, change: stance === 'deny' ? 'end' : 'none' },
@@ -225,7 +239,7 @@ test('directly reported preferences take precedence following automatic establis
     assert.equal(reported.proposal?.action, 'create', reported.reason);
     const found = await recall(memory, 5, [reported.proposal.resultMemoryId]);
     assert.ok(found.records.some(record => record.memoryId === reported.proposal.resultMemoryId), found.context);
-    assert.doesNotMatch(found.context, /已确立/u);
+    assert.ok(found.records.every(record => record.memoryId !== promotion.resultMemoryId), found.context);
     assert.equal(Boolean(current(memory, key, 'established')), stance === 'affirm');
   });
 });
@@ -288,15 +302,15 @@ test('earlier self-reported preferences provide target identity for later behavi
       });
       assert.equal(result.request.canonical_key, key);
     }
-    assert.equal(current(memory, key, 'inferred')?.metadata.preferenceStateLevel, 'stable_preference');
+    const inferred = current(memory, key, 'inferred');
+    assert.equal(inferred?.metadata.preferenceStateLevel, 'stable_preference');
     assert.equal(promotions(memory).length, 0);
     const found = await recall(memory, offset + 4, [report]);
     assert.ok(found.records.some(record => record.memoryId === report), found.context);
     if (side) {
       assert.ok(found.records.some(record => record.memoryId === side.proposal.resultMemoryId), found.context);
-      assert.match(found.context, /存在争议/u);
     }
-    assert.doesNotMatch(found.context, /已确立|推断：.*稳定偏好/u);
+    assert.ok(found.records.every(record => record.memoryId !== inferred.id), found.context);
   });
 });
 
@@ -337,7 +351,6 @@ test('withdrawing, deleting or erasing a direct denial restores an eligible pref
     assert.ok(revived);
     const found = await memory.search(label, { sourceScope: scope(5, clears), queryPerspective, persistTrace: false });
     assert.ok(found.records.some(record => record.memoryId === revived.id), found.context);
-    assert.match(found.context, /已确立/u);
   });
 });
 

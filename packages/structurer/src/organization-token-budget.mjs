@@ -1,6 +1,6 @@
 import { MODEL_TOKEN_BUDGETS, fitModelRequestBatch, fitModelRequestContext, modelRequestTokenBudget,
   organizationInputIsCurrent, prepareModelRequest, splitModelRequestItems, entityLabelKey, memoryWorldsCompatible,
-  createMemoryPersonModel, memoryPersonText } from '@suzu-memory/core';
+  createMemoryPersonModel, memoryPersonText, memoryTextLanguage } from '@suzu-memory/core';
 import { rankEventContinuityCandidates, prepareEventContinuity, findOrganizationHistoryCandidates,
   MAXIMUM_HISTORY_MEMORIES } from '@suzu-memory/analysis';
 import { selectConsolidationContext } from './consolidation-planner.mjs';
@@ -76,6 +76,8 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
   structurePlans = [], excludedIds = [], earlierMemoryIds, embeddingModel, structureOptions = {}, relationOptions = {},
   readiness = false, includeContinuity = true }) {
   const anchorMemoryIds = part.relationContext.anchorMemoryIds;
+  const anchors = anchorMemoryIds.map(id => repository.getMemory(id)).filter(Boolean);
+  const promptLanguage = memoryTextLanguage(anchors);
   const excludeMemoryIds = excludedIds.filter(id => !anchorMemoryIds.includes(id));
   const selection = selectConsolidationContext({ ...selectionPolicy, repository, agentId,
     triggerMemoryIds: anchorMemoryIds, excludeNewMemoryIds: excludeMemoryIds, organizeNewMemories: true,
@@ -93,7 +95,7 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
   const availablePlans = structurePlans.filter(group => !group.proposalId && !group.failure
     && organizationInputIsCurrent(repository, agentId, group.inputVersion));
   const historyStatus = new Map();
-  const buildPersonModel = (records, sourceRows) => createMemoryPersonModel(repository, agentId, records, { sourceRows });
+  const buildPersonModel = (records, sourceRows, language) => createMemoryPersonModel(repository, agentId, records, { sourceRows, language });
   let historyView;
 
   function build(history, nearbyContainerIds = [], plans = []) {
@@ -104,7 +106,7 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
     const memoryIds = [...anchorMemoryIds, ...candidateMemoryIds];
     const relationContext = { anchorMemoryIds, candidateMemoryIds, includeAnchorPairs: true };
     const retrospective = { triggerMemoryIds: anchorMemoryIds, historicalMemoryIds: candidateMemoryIds, includeTriggerPairs: true };
-    const shared = { repository, agentId, memoryIds, maximumRequestCharacters: Infinity, sharedNewFirst: true };
+    const shared = { repository, agentId, memoryIds, maximumRequestCharacters: Infinity, sharedNewFirst: true, promptLanguage };
     const prepared = {};
     if (outstanding('structure')) prepared.structure = prepareStructureMemberships({ ...structureOptions, ...shared,
       batchId: `${part.id}:structure`, structurePlans: plans, nearbyContainerIds,
@@ -117,7 +119,7 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
         snapshotOptions: { ...relationOptions.snapshotOptions, retrospective, relationContext, includeEventContinuityEvidence: true },
       }) : null;
       const continuity = continuitySelection.origins.length ? prepareEventContinuity({ repository, agentId,
-        selection: continuitySelection, historyMemoryIds: history }) : null;
+        selection: continuitySelection, historyMemoryIds: history, promptLanguage }) : null;
       historyView = { key, relations, continuity, relationMaterial: relations?.snapshot
         ? JSON.parse(buildRelationGenerationInput(relations.snapshot)) : null };
     }
@@ -129,7 +131,7 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
       ...(historyView.relationMaterial ? [historyView.relationMaterial] : []),
     ];
     const request = buildConsolidationRequest(calls, { fixed: true, sharedNewFirst: true, timeZone: repository.timeZone,
-      retrospectiveContext: retrospective, baseMaterials, buildPersonModel });
+      retrospectiveContext: retrospective, baseMaterials, buildPersonModel, promptLanguage });
     return { ...prepareModelRequest(request, budget), prepared, relationContext: { ...relationContext, candidateMemoryIds: history },
       nearbyContainerIds, plannedStructureIds: plans.map(plan => plan.id), continuitySelection,
       associationMemoryIds: [...anchorMemoryIds, ...sharedHistory] };
@@ -145,7 +147,6 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
     return { ...(preferredIncluded ? withPreferred : base), preferred, preferredIncluded };
   }
 
-  const anchors = anchorMemoryIds.map(id => repository.getMemory(id));
   const relevance = new Map([...anchorMemoryIds, ...ranked].map((id, index, ids) => [id, ids.length - index]));
   const rank = container => container.memberIds.reduce((best, id) => Math.max(best, relevance.get(id) || 0), 0);
   const nearbyCandidates = distinctContainers(repository, selection.containers

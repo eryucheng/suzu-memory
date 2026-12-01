@@ -2,7 +2,7 @@ import { createPersonTextAccessor, decodePersonText, encodePersonText, isPersonR
   normalizePersonText, personTextEntityIds, personTextWireView, renderPersonText } from './person-text.mjs';
 import { entityNameKey } from './entity-identity.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
-import { personEntity, personWorldKey, personWorldCompatible } from './person-storage.mjs';
+import { boundActorEntity, personEntity, personWorldKey, personWorldCompatible } from './person-storage.mjs';
 import { createPersonFactView, visiblePersonRoleLabels } from './person-view.mjs';
 
 function mapFields(value, entityFields, textFields, entity, text, key = '') {
@@ -22,13 +22,16 @@ function intersectSourceViews(requestView, groupView) {
     allows: memory => requestView.allows(memory) && groupView.allows(memory) };
 }
 
-function commonTables(groups) {
+const ENGLISH_PERSON_ROLES = new Map([['助手', 'Agent'], ['用户', 'User'], ['人物', 'Person']]);
+export const personModelRoleLabel = (role, language) => language === 'en' ? ENGLISH_PERSON_ROLES.get(role) ?? role : role;
+
+function commonTables(groups, genericRole) {
   const [first, ...others] = groups;
   if (!first) return { people: {}, relationships: [] };
   const people = Object.fromEntries(Object.entries(first.people).flatMap(([reference, fields]) => {
     if (!others.every(group => group.people[reference])) return [];
     const shared = fields.slice(1).filter(field => others.every(group => group.people[reference].slice(1).includes(field)));
-    const role = others.every(group => group.people[reference][0] === fields[0]) ? fields[0] : '人物';
+    const role = others.every(group => group.people[reference][0] === fields[0]) ? fields[0] : genericRole;
     return [[reference, [role, ...shared]]];
   }));
   const relationshipKeys = others.map(group => new Set(group.relationships.map(row => JSON.stringify(row))));
@@ -38,7 +41,8 @@ function commonTables(groups) {
 /** Reference IDs are request-wide. Group tables hold scoped facts and the top-level table exposes only shared material. */
 export function createPersonModelCodec({ repository, agentId, entityIds = [], texts = [], groups, world, at,
   sourceView = repository && executionEventSourceView(repository, agentId), references = new Map(), unboundPeople = new Map(),
-  speakerEntityId, includeObservedNames = false }) {
+  speakerEntityId, includeObservedNames = false, language = 'zh' }) {
+  const english = language === 'en';
   const byId = new Map(references), byReference = new Map([...byId].map(([id, ref]) => [ref, id])), codecs = new Map();
   const material = groups ?? [{ id: '', entityIds, texts, world }];
   for (const group of material) {
@@ -72,7 +76,7 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
     const describe = ({ people: viewsById, facts }) => {
       const people = {}, relationships = [], evidence = [], relationshipEvidence = [];
       const primary = new Map();
-      const roles = visiblePersonRoleLabels({ people: viewsById, facts }, speakerEntityId);
+      const roles = visiblePersonRoleLabels({ people: viewsById, facts }, speakerEntityId, language);
       const allowedPeople = [...ids].filter(id => viewsById.has(id));
       const nameKey = id => {
         const person = viewsById.get(id);
@@ -84,8 +88,10 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
         const collisions = byName.get(nameKey(id)) || [];
         const duplicateName = collisions.some(other => viewsById.get(other).representative !== person.representative);
         const label = person.name || roles.get(person.representative) || person.observedName;
-        people[reference] = [person.role, ...(label ? [label] : []), ...person.aliases.filter(alias => alias !== label),
-          ...(duplicateName ? ['同名人物'] : []), ...(person.ambiguous ? ['身份待区分'] : [])];
+        const role = personModelRoleLabel(person.role, language);
+        people[reference] = [role, ...(label ? [label] : []), ...person.aliases.filter(alias => alias !== label),
+          ...(duplicateName ? [english ? 'Shared name' : '同名人物'] : []),
+          ...(person.ambiguous ? [english ? 'Ambiguous identity' : '身份待区分'] : [])];
         if (primary.has(person.representative)) relationships.push([reference, 'same_person', primary.get(person.representative)]);
         else primary.set(person.representative, reference);
       }
@@ -148,7 +154,7 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
     if (!codec) throw new RangeError('Unknown person model group: ' + id);
     return codec;
   };
-  return { ...(groups ? commonTables([...codecs.values()]) : forGroup('')), forGroup, references: byId };
+  return { ...(groups ? commonTables([...codecs.values()], english ? 'Person' : '人物') : forGroup('')), forGroup, references: byId };
 }
 
 export const personModelTable = ({ people, relationships }) => ({ people, relationships });
@@ -159,12 +165,9 @@ export function mergePersonModelTables(codecs) {
 }
 
 export const PERSON_MODEL_TEXT_INSTRUCTION = '正文中的已知人物用 people 中的编号写成 ⟦P1⟧，人物字段填写 P1。relationships 的顺序为持有人、关系、对端。字面围栏和反斜线前加反斜线。引述原话时保留证据中的字面文字。';
-
-export function boundActorEntity(repository, agentId, role, key, world) {
-  if (!role || !key) return null;
-  const id = repository.getActorEntityBinding({ agentId, actorRole: role, actorKey: key })?.entity_id;
-  return personEntity(repository, agentId, id || (role === 'other' && key.startsWith('entity:') ? key.slice(7) : ''), world);
-}
+export const personModelTextInstruction = language => language === 'en'
+  ? 'Refer to people from the people table as ⟦P1⟧ in prose and P1 in structured person fields. Relationships list the holder, relation, and counterpart. Escape literal brackets and backslashes with a backslash. Preserve the wording of direct quotations.'
+  : PERSON_MODEL_TEXT_INSTRUCTION;
 
 export function memoryPersonText(repository, row, field) {
   const value = row[field];
@@ -181,7 +184,7 @@ export function memoryPersonText(repository, row, field) {
 }
 
 /** The same record material supplies request tables, output scopes and manual quote coordinates. */
-export function createMemoryPersonModel(repository, agentId, rows, { sourceView, at, sourceRows = [] } = {}) {
+export function createMemoryPersonModel(repository, agentId, rows, { sourceView, at, sourceRows = [], language } = {}) {
   const records = new Map(rows.map(row => {
     const world = row.reality === undefined && row.id ? repository.getMemory(row.id) || row : row;
     const texts = Object.fromEntries(['title', 'content'].filter(field => row[field] != null)
@@ -195,13 +198,13 @@ export function createMemoryPersonModel(repository, agentId, rows, { sourceView,
   const sources = new Map(sourceRows.flatMap(row => {
     const source = repository.getSource(row.id);
     const actor = source?.metadata?.speakerIdentity;
-    const person = actor && boundActorEntity(repository, agentId, actor.actorRole, actor.actorKey);
+    const person = actor && boundActorEntity(repository, agentId, actor.actorRole, actor.actorKey, source);
     return person ? [[row.id, { world: person.metadata?.world || {}, entityIds: [person.id], texts: {} }]] : [];
   }));
   const worlds = Map.groupBy([...records.values(), ...sources.values()], record => personWorldKey(record.world));
   const group = (id, items) => ({ id, world: items[0]?.world, entityIds: items.flatMap(item => item.entityIds),
     texts: items.flatMap(item => Object.values(item.texts)) });
-  const model = createPersonModelCodec({ repository, agentId, sourceView, at,
+  const model = createPersonModelCodec({ repository, agentId, sourceView, at, language,
     groups: [...worlds].map(([id, items]) => group(id, items)) });
   const scopes = [...worlds.keys()].map(id => model.forGroup(id));
   const codecFor = record => model.forGroup(personWorldKey(record.world));
@@ -221,7 +224,7 @@ export function createMemoryPersonModel(repository, agentId, rows, { sourceView,
       if (!person) return row;
       return { ...row, speaker: codecFor(person).encodeEntity(person.entityIds[0]) };
     },
-    scope(ids) {
+    scope(ids, scopeLanguage = language) {
       const items = [...new Set(ids)].map(id => records.get(id)).filter(Boolean);
       const sourceIds = new Set(items.flatMap(({ row }) => [...(row.sourceIds || []), ...(row.sources || []).map(source => source.id)]));
       for (const id of sourceIds) {
@@ -229,7 +232,7 @@ export function createMemoryPersonModel(repository, agentId, rows, { sourceView,
         if (source && personWorldCompatible(items[0].world, source.world)) items.push(source);
       }
       const scope = group('', items);
-      return createPersonModelCodec({ repository, agentId, sourceView, at, ...scope, references: model.references });
+      return createPersonModelCodec({ repository, agentId, sourceView, at, language: scopeLanguage, ...scope, references: model.references });
     },
     wireView(id, field) {
       const record = records.get(id);

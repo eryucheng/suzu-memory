@@ -2,12 +2,11 @@ import { memoryWorldScope } from '@suzu-memory/core';
 import { createHash } from 'node:crypto';
 import { readReportedStateDraft, executionEventSourceView, assertEventSourceExecutionCurrent, ROOT_STATE_SCOPE_KEY,
   memoryWorldsCompatible, modelCalendarFields, isCurrentDisputeAnchor, readVisibleMemoryDisputes,
-  currentEstablishedPreference } from '@suzu-memory/core';
+  currentEstablishedPreference, isPreferenceBehaviorObservation } from '@suzu-memory/core';
 import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
 import { englishIndexTerms, lexicalScore, planBm25Queries, prepareLexicalQuery, recallCorePhrases } from '@suzu-memory/retriever';
 import { readReportedPreferenceClaim, readStateJudgment } from './state-judgment-storage.mjs';
 import { stateJudgmentLayer } from './state-family-policy.mjs';
-import { currentPreferenceBehavior } from './preference-snapshot.mjs';
 
 const STATE_VECTOR_CANDIDATE_LIMIT = 6;
 
@@ -225,24 +224,23 @@ export async function prepareStateMemoryCandidates({ repository, request, embedd
     const formalKeys = new Set(candidates.filter(item => item.root && item.current).map(item => item.canonicalKey));
     const observations = repository.listStateEvidenceObservations(request.agent_id, { stateFamily: 'preference',
       subjectRole: request.subject_role, subjectKey: request.subject_key, world: memoryWorldScope(draft),
-      qualifications: ['qualified'], limit: 1000 }).filter(observation => !formalKeys.has(observation.canonical_key));
-    const observedMemories = loadMemoriesById(repository, request.agent_id, observations.map(observation => observation.memory_id));
+      qualifications: ['qualified'], activeMemory: true, limit: 1000 });
     const slots = new Map();
     for (const observation of observations) {
       const key = observation.canonical_key;
-      const memory = observedMemories.get(observation.memory_id) ?? null;
-      if (!currentPreferenceBehavior(repository, observation, sourceView, memory)) continue;
+      if (formalKeys.has(key) || !isPreferenceBehaviorObservation(observation, sourceView)) continue;
       const label = observation.payload.preferenceTarget?.label || readStateJudgment(observation)?.value;
       if (!label) continue;
       const lexical = lexicalScore(draftQuery, label).score;
       if (slots.has(key) && slots.get(key).lexical >= lexical) continue;
-      slots.set(key, { memory, canonicalKey: key, observationId: observation.id, observation, label, lexical, score: -1 });
+      slots.set(key, { canonicalKey: key, observation, label, lexical, score: -1 });
     }
     ranked.push(...slots.values());
   }
   const slotId = item => inferredPreference ? item.canonicalKey
-    : item.observation ? item.observation.id : item.memory.id;
-  ranked.sort((a, b) => b.memory.recorded_at.localeCompare(a.memory.recorded_at));
+    : item.observation?.id || item.memory.id;
+  const recorded = item => item.observation?.memoryRecordedAt ?? item.memory.recorded_at;
+  ranked.sort((a, b) => recorded(b).localeCompare(recorded(a)));
   // A small preference pool can keep every stored candidate before filling slots with observations.
   const storedFirst = isPreference && smallCandidatePool;
   const byScore = (a, b) => (storedFirst ? Number(Boolean(a.observation)) - Number(Boolean(b.observation)) : 0)
@@ -258,10 +256,10 @@ export async function prepareStateMemoryCandidates({ repository, request, embedd
     if (!views.has(memory.id)) views.set(memory.id, stateCandidateView(repository, memory));
     return views.get(memory.id);
   };
-  const withCurrent = selected.map(({ memory, canonicalKey, targetSpec, observationId, observation, label }) => {
+  const withCurrent = selected.map(({ memory, canonicalKey, targetSpec, observation, label }) => {
     const preferenceClaim = reportedPreference && !observation && memory.representation_layer === 'reported'
       ? readReportedPreferenceClaim(memory) : null;
-    const anchor = { ...(observation ? { id: memory.id, title: label, content: readStateJudgment(observation)?.value || label,
+    const anchor = { ...(observation ? { id: observation.memory_id, title: label, content: readStateJudgment(observation)?.value || label,
       evidenceOnly: true, sourceIds: observation.sourceIds } : viewFor(memory)),
       ...(targetSpec ? { targetSpec: Object.fromEntries(Object.entries(targetSpec)
         .filter(([key]) => !key.endsWith('EntityId') && key !== 'relationshipLabel')) } : {}),
@@ -276,7 +274,7 @@ export async function prepareStateMemoryCandidates({ repository, request, embedd
     if (current && sourceView && !sourceView.allows(current)) return null;
     if (current && (!memoryWorldsCompatible(world, current, { allowRealSpaces: true })
       || !stateTargetsCompatible(request, storedTarget(current)))) return null;
-    return { anchor, current: current ? viewFor(current) : null, scopeKey, ...(observationId && { observationId }) };
+    return { anchor, current: current ? viewFor(current) : null, scopeKey, ...(observation && { observationId: observation.id }) };
   }).filter(Boolean);
   return { draft, candidates: withCurrent };
 }

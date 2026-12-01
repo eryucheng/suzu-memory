@@ -1,5 +1,5 @@
 import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_MODEL_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
-  parseGeneratedLongTermExtraction, parseExtractionEntities } from './prompt.mjs';
+  parseGeneratedLongTermExtraction, parseExtractionEntities, extractionModelSchema } from './prompt.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 
 const objectSchema = properties => ({ type: 'object', additionalProperties: false,
@@ -9,12 +9,12 @@ const reason = { type: 'string', minLength: 1 };
 const sourceRefs = LONG_TERM_EXTRACTION_SCHEMA.properties.memories.items.properties.sourceRefs;
 const repaired = { type: 'string', enum: ['repaired'] };
 
-function extractionRepairSchema(extractionSchema, mode = 'mixed') {
+function extractionRepairSchema(extractionSchema, mode = 'mixed', evidenceRefs = sourceRefs) {
   const { entities, memories } = extractionSchema.properties;
   return { ...objectSchema({
     ...(mode === 'evidence' ? {} : { entities }),
     results: { type: 'array', items: { type: 'object', anyOf: [
-      ...(mode === 'drafts' ? [] : [objectSchema({ candidateIndex, status: repaired, sourceRefs })]),
+      ...(mode === 'drafts' ? [] : [objectSchema({ candidateIndex, status: repaired, sourceRefs: evidenceRefs })]),
       ...(mode === 'evidence' ? [] : [objectSchema({ candidateIndex, status: repaired,
         memories: { type: 'array', minItems: 1, items: memories.items } })]),
       ...['rejected', 'pending'].map(status => objectSchema({ candidateIndex,
@@ -30,8 +30,14 @@ const modelSchemas = {
   mixed: extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA),
   evidence: extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA, 'evidence'),
 };
+const englishMemorySchema = extractionModelSchema('en');
+const englishEvidenceRefs = englishMemorySchema.properties.memories.items.properties.sourceRefs;
+const englishModelSchemas = Object.fromEntries(Object.keys(modelSchemas)
+  .map(mode => [mode, extractionRepairSchema(englishMemorySchema, mode, englishEvidenceRefs)]));
 
-export function extractionRepairModelSchema(mode) { return modelSchemas[mode]; }
+export function extractionRepairModelSchema(mode, language) {
+  return (language === 'en' ? englishModelSchemas : modelSchemas)[mode];
+}
 
 export function readExtractionRepairResponse(output, { recoverMalformed = true } = {}) {
   let parsed = output;

@@ -3,7 +3,7 @@ import { ROOT_STATE_SCOPE_KEY, evidenceSpeakerMatchesSubject, executionEventSour
   isRepeatedReportedStateClosure, readReportedStateDraft, withdrawnReportedPreferenceSources,
   isCurrentDisputeAnchor, memoryWorldsCompatible, preferenceInferenceWasWithdrawn, proposePreferenceState,
   currentEstablishedPreference, reconcilePreferenceEstablishedPromotion, entityLabelKey, entityLabelOccurs,
-  relationshipComparisonVersion } from '@suzu-memory/core';
+  isPreferenceBehaviorObservation, modelCalendarFields, relationshipComparisonVersion } from '@suzu-memory/core';
 import { preferenceProofCounts, satisfiesPreferenceProof } from './preference-proof.mjs';
 import { currentPreferenceBehavior, preferenceObservationProof } from './preference-snapshot.mjs';
 import { STATE_FAMILY_POLICY, stateJudgmentLayer, hasKnownRelationshipType } from './state-family-policy.mjs';
@@ -12,6 +12,7 @@ import { draftStateJudgment, previousIdentityValues, readStateJudgment, stateJud
 
 const clean = value => String(value ?? '').trim();
 const unique = values => [...new Set(values)];
+const personReference = /(?<![\p{Script=Latin}\p{N}_])P[1-9]\d*(?![\p{Script=Latin}\p{N}_])/gu;
 
 function sourcesFor(refs, memory, scope) {
   const ids = refs.length ? unique(refs.map(id => scope.sourceToReal.get(id))) : memory.sourceIds.length === 1 ? memory.sourceIds : [];
@@ -42,9 +43,10 @@ function selectObservation(rows, family, target) {
   for (const row of rows) {
     if (row.direct && row.verdict === 'assertion' && present(row) && comparable.has(row.targetMatch)
       && ['affirm', 'deny'].includes(row.stance)) {
-      const key = JSON.stringify([row.targetMatch, clean(row.scopeKind), clean(row.scope)]);
+      const key = JSON.stringify([row.targetMatch, clean(row.scopeKind), clean(row.scope), row.scopePersonSpans]);
       const prior = scopes.get(key);
-      if (prior && (prior.stance !== row.stance || singleSlot && row.stance === 'affirm' && prior.value !== row.value)) return null;
+      if (prior && (prior.stance !== row.stance || singleSlot && row.stance === 'affirm'
+        && (prior.value !== row.value || !isDeepStrictEqual(prior.valuePersonSpans, row.valuePersonSpans)))) return null;
       scopes.set(key, row);
     }
     const rank = observationPriority(row) - observationPriority(best)
@@ -93,12 +95,21 @@ function decodeObservation(row, family, scope, target, sourceIds, sources) {
   const value = family === 'relationship' ? bindRelationshipObservation(row, scope, target, sourceIds, sources) : row;
   const literalName = family === 'identity' && ['name', 'alias'].includes(target.identityField)
     || value.namingType === 'counterpart_name';
+  let literals;
+  const markPerson = (reference, index, text) => {
+    if (text[index - 1] === '⟦' || text[index - 1] === '\\' || text[index + reference.length] === '⟧'
+      || !Object.hasOwn(scope.codec.people, reference)) return reference;
+    literals ??= new Set(sourceIds.flatMap(id => sources.get(id)?.content?.match(personReference) || []));
+    return literals.has(reference) ? reference : `⟦${reference}⟧`;
+  };
   const decode = (row, fields) => {
     if (!scope.codec) return row;
     const result = { ...row };
     for (const field of fields) {
       if (typeof row[field] !== 'string') continue;
-      const text = scope.codec.decodeText(clean(row[field]));
+      const wire = clean(row[field]);
+      const prose = value.basis !== 'quotation' && (field === 'scope' || field === 'value' && !literalName);
+      const text = scope.codec.decodeText(prose ? wire.replace(personReference, markPerson) : wire);
       if (text.personSpans.length && literalName && field === 'value') {
         throw new RangeError('Names require the literal text in the cited evidence.');
       }
@@ -164,11 +175,7 @@ export function bindStateJudgment(result, scope, snapshot, inputHash, family) {
     bound.push({ ...row, memoryId: evidence.id, sourceIds, value, verdict, basis, direct,
       modelBasis: row.basis, modelVerdict: row.verdict,
       change: row.change === 'replace' ? 'update' : row.change,
-      ...(row.values && { values }),
-      ...(row.deadline && { deadline: row.deadline.flatMap(item => {
-        const sourceId = scope.sourceToReal.get(item.sourceId);
-        return sourceIds.includes(sourceId) ? [{ ...item, sourceId }] : [];
-      }) }) });
+      ...(row.values && { values }) });
   }
   const observations = [];
   let conflicting = false;
@@ -258,6 +265,14 @@ function relationshipViewMatches(view, row) {
     && (!view.expressedDirection || view.expressedDirection === row.direction);
 }
 
+function availablePreferenceBehavior(repository, observation, sourceView, snapshot, memory) {
+  if (!isPreferenceBehaviorObservation(observation, sourceView)) return false;
+  const compared = snapshot?.comparisonMemories?.find(item => item.id === observation.memory_id);
+  return compared && observation.sourceIds.every(id => compared.sourceIds.includes(id))
+    ? (!memory || memory.status === 'active')
+    : currentPreferenceBehavior(repository, observation, sourceView, memory);
+}
+
 export function resolveStateJudgmentMatch(repository, request, input, snapshot, comparisons) {
   const match = input.match;
   const rationale = input.observations.find(row => row.reason && row.verdict !== 'protected')?.reason || '';
@@ -333,7 +348,7 @@ export function resolveStateJudgmentMatch(repository, request, input, snapshot, 
     && [retained, current].some(state => state && !stateTargetsCompatible(request, storedTarget(state)))) throw changedComparison();
   if (candidate.observationId) {
     const observation = repository.getStateEvidenceObservation(request.agent_id, candidate.observationId);
-    if (!currentPreferenceBehavior(repository, observation, sourceView) || observation.canonical_key !== candidate.anchor.canonicalKey
+    if (!availablePreferenceBehavior(repository, observation, sourceView, snapshot, retained) || observation.canonical_key !== candidate.anchor.canonicalKey
       || !memoryWorldsCompatible(snapshot.world, observation.world, { allowRealSpaces: true })) throw changedComparison();
   }
   if ((current?.id || '') !== (candidate.current?.id || '')
@@ -464,7 +479,7 @@ function resolveIdentityValues(repository, request, row, match) {
   return { values: [...all.values()], written, changed: !isDeepStrictEqual([...all.values()], previous) };
 }
 
-export function formReportedState(repository, request, snapshot, judgment, match, record) {
+export function formReportedState(repository, request, snapshot, judgment, match, record, semantic) {
   const family = request.state_family;
   const result = reason => ({ status: 'skipped', reason, representationLayer: 'reported', automaticStateWriteAllowed: false });
   if (match.resolution === 'ambiguous') return result(match.reason || 'state-target-ambiguous');
@@ -544,10 +559,12 @@ export function formReportedState(repository, request, snapshot, judgment, match
     stateFamily: family, currentRepresentationLayer: 'reported', stateScopeKey: scopeKey,
     canonicalKey: request.canonical_key };
   const priorGoal = action === 'progress_update' ? readReportedStateDraft(current).goalClaim : null;
+  const calendarFields = ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange'];
   const advancesGoal = action === 'progress_update' && (current.state_phase !== 'in_progress'
     || clean(priorGoal?.text) !== row.value
     || !isDeepStrictEqual(repository.listMemoryPersonSpans(current.id).content, row.valuePersonSpans || [])
-    || Object.entries(selected.payload.calendar || {}).some(([key, value]) => priorGoal?.[key] !== value));
+    || Object.entries(modelCalendarFields(semantic, calendarFields)).some(([key, value]) => calendarFields.includes(key)
+      && value && !isDeepStrictEqual(value, modelCalendarFields(current, [key])[key])));
   const proposedState = (draftActions.has(action) || advancesGoal) ? draftStateJudgment({
     family, row: draft, target, observation: selected, evidence: supporting, current: advancesGoal ? current : null,
   }) : null;
@@ -558,7 +575,7 @@ export function formReportedState(repository, request, snapshot, judgment, match
     identityValues };
 }
 
-export function applyPreferenceJudgment(repository, request, judgment, world) {
+export function applyPreferenceJudgment(repository, request, judgment, world, snapshot) {
   const agentId = request.agent_id;
   const subjectRole = request.subject_role, subjectKey = request.subject_key, canonicalKey = request.canonical_key;
   const target = { ...world, agentId, subjectRole, subjectKey, canonicalKey };
@@ -568,11 +585,12 @@ export function applyPreferenceJudgment(repository, request, judgment, world) {
     preview: { status: promotion?.status || 'established', ...promotion?.proposal?.metadata.preferencePromotionApplication?.metrics } };
   const formation = judgment.formation;
   if (!formation) return { proposal: null, preview: { status: 'behavior-only' } };
-  const history = repository.listStateEvidenceObservations(agentId, { world, subjectRole, subjectKey, canonicalKey,
-    stateFamily: 'preference', qualifications: ['qualified'], limit: 1000 });
+  const memoryIds = unique([...formation.supportIds, ...formation.oppositionIds]);
+  const observations = memoryIds.length ? repository.listStateEvidenceObservations(agentId, { world, subjectRole, subjectKey,
+    canonicalKey, memoryIds, stateFamily: 'preference', qualifications: ['qualified'], activeMemory: true, limit: Infinity }) : [];
   const sourceView = executionEventSourceView(repository, agentId);
   const byMemory = new Map();
-  for (const item of history) if (!byMemory.has(item.memory_id) && currentPreferenceBehavior(repository, item, sourceView)) {
+  for (const item of observations) if (!byMemory.has(item.memory_id) && availablePreferenceBehavior(repository, item, sourceView, snapshot)) {
     byMemory.set(item.memory_id, item);
   }
   const support = formation.supportIds.map(id => byMemory.get(id)).filter(item => item?.effective_direction === 'support');

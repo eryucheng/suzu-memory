@@ -29,7 +29,8 @@ export const APPLIED_RELATION_JOIN = `LEFT JOIN memory_relation_proposals AS pro
 export function readRelationContext({ database, agentId, nodes, eligibleMemoryIds, options }) {
   if (!nodes.length) return [];
   const types = Object.keys(MEMORY_EXPLANATORY_RELATIONS);
-  const query = database.prepare(`SELECT edge.* FROM memory_edges edge
+  const query = database.prepare(`SELECT edge.*, json_extract(proposal.metadata_json, '$.personSpans') AS person_spans
+    FROM memory_edges edge
     ${APPLIED_RELATION_JOIN}
     WHERE edge.agent_id = ? AND edge.to_memory_id = ? AND edge.relation IN (${types.map(() => '?').join(',')})
       AND proposal.review_state IN ('pending', 'accepted') AND edge.weight * edge.confidence >= ?
@@ -49,10 +50,11 @@ export function readRelationContext({ database, agentId, nodes, eligibleMemoryId
   return nodes.filter(node => eligibleMemoryIds.has(node.id)).flatMap(node => visible(node.id)
     .map(edge => {
       const metadata = JSON.parse(edge.metadata_json);
+      const spans = JSON.parse(edge.person_spans);
       const excerpt = (field, limit) => {
         const text = String(metadata[field] || '');
         const end = Array.from(text).slice(0, limit).join('').length;
-        return createPersonTextAccessor({ text, personSpans: metadata.personSpans?.[field] }).page(0, end);
+        return createPersonTextAccessor({ text, personSpans: spans?.[field] }).page(0, end);
       };
       const scope = excerpt('scope', 120);
       const rationaleValue = excerpt('rationale', 240);

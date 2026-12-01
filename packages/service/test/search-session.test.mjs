@@ -12,16 +12,16 @@ const record = (id, text = id) => ({ memoryId: id, text: `记忆编号：${id}\n
 const reply = records => ({ status: records.length ? 'ready' : 'no-match', records });
 
 test('calendar arguments distinguish concurrent searches for the same topic', async t => {
-  const memory = { search(_query, { time }) { return reply([record(String(time.day))]); } };
-  const session = createMemorySearchSession({ memory });
+  const memory = { search(_query, { time }) { return reply([record(time.date)]); } };
+  const session = createMemorySearchSession({ memory, searchOptions: { now: '2026-09-22T10:00:00Z' } });
   t.after(() => session.close());
   const query = '施工合同';
   const results = await Promise.all([
-    session.execute({ query, time: { unit: 'month', offset: 1, day: 15, topic: query } }),
-    session.execute({ query, time: { unit: 'month', offset: 1, day: 16, topic: query } }),
-    session.execute({ query, time: { topic: query, day: 15, offset: 1, unit: 'month' } }),
+    session.execute({ query, time: { offset: '1month', day: 15, topic: query } }),
+    session.execute({ query, time: { offset: '1month', day: 16, topic: query } }),
+    session.execute({ query, time: { topic: query, day: 15, offset: '1month' } }),
   ]);
-  assert.deepEqual(results.flatMap(result => result.memoryIds).sort(), ['15', '16']);
+  assert.deepEqual(results.flatMap(result => result.memoryIds).sort(), ['2026-10-15', '2026-10-16']);
   assert.equal(session.stats.searches, 2);
   assert.equal(session.stats.duplicateQueries, 1);
 });
@@ -52,6 +52,42 @@ test('search continuation delivers an explanation and its scope with a stable me
   }
   assert.ok(pages.length > 1); assert.equal(versions.size, 1);
   assert.ok(pages.join('').includes(`决策理由（${scope}）：${rationale}`));
+});
+
+test('a dated event can be followed to its quotation from a different day', async t => {
+  const root = createTestDirectory(path.join(os.tmpdir(), 'memory-dated-event-'));
+  const databasePath = path.join(root, 'memory.db');
+  const agentId = 'test', database = closeAfterTests(openMemoryDatabase(databasePath));
+  const repository = new MemoryRepository(database);
+  const statement = 'My mom and I cooked dinner last night. We made dumplings.';
+  const reportedAt = '2023-05-04T07:18:00.015Z';
+  const worldId = 'story', worldFrame = 'fictional';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'dinner',
+    content: statement, occurredAt: reportedAt, worldId, worldFrame });
+  repository.upsertMemory({ id: 'dinner', agentId, kind: 'event', layer: 'episodic', worldId, worldFrame, reality: 'fictional',
+    content: 'Maria and her mom cooked dinner together.', eventDate: '2023-05-03', knownAt: reportedAt });
+  repository.upsertMemory({ id: 'quotation', agentId, kind: 'utterance', layer: 'evidence', worldId, worldFrame, reality: 'real',
+    content: statement, eventStart: reportedAt, metadata: { speaker: 'Maria' } });
+  repository.upsertMemory({ id: 'other', agentId, kind: 'utterance', layer: 'evidence', worldId, worldFrame,
+    content: 'My brother and I cooked dinner tonight.', eventStart: reportedAt });
+  repository.linkSource('dinner', source.id);
+  repository.linkSource('quotation', source.id, 'verbatim');
+  repository.upsertEdge({ agentId, fromMemoryId: 'dinner', toMemoryId: 'quotation', relation: 'supported_by', weight: 1 });
+  database.close();
+  const memory = { search(query, { anchors, time, options }) {
+    return retrieveMemories({ databasePath, agentId, query, time, anchorMemoryIds: anchors,
+      world: { id: worldId, frame: worldFrame },
+      options: { ...options, execution: 'inline' } });
+  } };
+  const session = createMemorySearchSession({ memory, language: 'en' });
+  t.after(() => session.close());
+  const args = { query: 'cooked dinner', time: { date: '2023-05-03', topic: 'cooked dinner' } };
+  const first = await session.execute(args);
+  assert.deepEqual(first.memoryIds, ['dinner']);
+  const second = await session.execute({ ...args, anchors: ['m1'] });
+  assert.deepEqual(second.memoryIds, ['quotation']);
+  assert.ok(second.text.includes(statement));
+  assert.match(second.text, /2023-05-04/u);
 });
 
 test('native searches continue unread text with stable references and exclude only completed records', async t => {

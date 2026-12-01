@@ -11,7 +11,7 @@ node packages/evaluation/src/benchmark-cli.mjs \
   --dataset ./examples/benchmark/dataset.json \
   --config ./suzu-memory.local.json \
   --output ./runtime/benchmark-example \
-  --concurrency 3 --open-progress
+  --language en --concurrency 3 --open-progress
 ```
 
 安装 npm 插件包后，也可以独立运行，不需要启动 DSH：
@@ -20,6 +20,8 @@ node packages/evaluation/src/benchmark-cli.mjs \
 npm install dsh-suzu-memory
 npx suzu-memory-benchmark --dataset ./dataset.json --config ./memory.json --output ./results --open-progress
 ```
+
+`--language en` 用于英文题库，`--language zh` 用于中文题库，默认 `en`。这个选项决定整次跑分的默认答题说明、时间说明和检索工具语言。题库提供的 `answerInstruction` 按原文发送。续跑时沿用相同的语言参数。
 
 `--progress` 只输出本地进度地址；`--open-progress` 同时打开浏览器进度窗口。页面通过事件流增量更新，显示当前阶段、并发请求数、完成数、成绩、检索次数和输入 token。运行完成或中止后，进度服务关闭，已打开页面保留最后结果。命令行按题输出进展，不清屏、不反复重绘。
 
@@ -113,7 +115,7 @@ import { runMemoryBenchmark } from '@suzu-memory/evaluation/benchmark';
 
 const report = await runMemoryBenchmark({
   dataset, config: './memory.json', outputDirectory: './results',
-  concurrency: 3, modes: ['memory'],
+  language: 'en', concurrency: 3, modes: ['memory'],
   onProgress: state => console.log(state.summary.finished),
 });
 ```

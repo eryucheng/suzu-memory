@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ENTITY_KINDS,
@@ -18,15 +20,24 @@ import {
   entityNameKey, personRoleCode, KINSHIP_ROLE_ALIASES, personModelTable,
   isMemoryKindAllowedForStateFamily,
   isStatefulMemoryKind,
-  timestampInTimeZone,
+  timestampInTimeZone, detectTextLanguage,
 } from "@suzu-memory/core";
 import { collectExtractionActors, extractionParticipantNameKey, resolveExtractionActor, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { createExtractionPersonModel, anchorExtractionPerson, extractionPersonText } from './person-model.mjs';
-import { EXTRACTION_MODEL_CALENDAR_TIME, normalizeExtractionTime, resolveExtractionCalendarTime } from './temporal-evidence.mjs';
+import { extractionModelCalendarTime, sourcedExtractionTime, resolveExtractionCalendarTime } from './temporal-evidence.mjs';
 import { decodeExtractionEvidence, formatExtractionEvidence, EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE } from './evidence-references.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
-import { RELATIONSHIP_JUDGMENT, normalizeExtractionRelationshipJudgment,
+import { RELATIONSHIP_JUDGMENT, relationshipJudgmentGuidance, normalizeExtractionRelationshipJudgment,
   validateExtractionRelationshipJudgment } from './relationship-judgment.mjs';
+
+const DEFAULT_PROMPT_PATH = fileURLToPath(new URL('../resources/system-prompt.md', import.meta.url));
+const ENGLISH_PROMPT_PATH = fileURLToPath(new URL('../resources/system-prompt.en.md', import.meta.url));
+
+export function loadLongTermExtractionSystemPrompt(systemPromptPath = DEFAULT_PROMPT_PATH) {
+  const prompt = readFileSync(systemPromptPath, 'utf8').trim();
+  const language = systemPromptPath === ENGLISH_PROMPT_PATH ? 'en' : systemPromptPath === DEFAULT_PROMPT_PATH ? 'zh' : null;
+  return language ? `${prompt}\n\n${relationshipJudgmentGuidance(language)}` : prompt;
+}
 
 const GENERATED_ACTOR_ROLES = MEMORY_ACTOR_ROLES.filter(role => !['subject', 'speaker'].includes(role));
 const PERSONAL_ENTITY_KINDS = new Set(['person', 'agent']);
@@ -34,32 +45,43 @@ const ACTOR_ENTITY_KINDS = new Set([...PERSONAL_ENTITY_KINDS, 'animal', 'organiz
 const GENERATED_EVIDENCE_MODES = EVIDENCE_MODES.filter(mode => ['explicit', 'observed', 'inferred'].includes(mode));
 const objectSchema = properties => ({ type: 'object', additionalProperties: false,
   properties, required: Object.keys(properties) });
+const description = (zh, en) => ({ zh, en });
+const localizeSchema = (template, language) => JSON.parse(JSON.stringify(template,
+  (key, value) => key === 'description' && typeof value === 'object' ? value[language] : value));
 const text = { type: 'string', minLength: 1 };
-const stateKey = { ...text, description: '按状态的维度、对象和适用范围命名的简短稳定键。' };
-const stateLabel = { ...text, description: '概括这项人物信息的简短命题。' };
-const memoryContentDescription = '写独立可读的正文。people 中的人用 ⟦P1⟧ 指称；原话引文保留字面文字。';
+const stateKey = { ...text, description: description('按状态的维度、对象和适用范围命名的简短稳定键。',
+  'A short stable key based on the state’s dimension, object, and scope.') };
+const stateLabel = { ...text, description: description('概括这项人物信息的简短命题。', 'A short proposition summarizing this fact about a person.') };
+const memoryContentDescription = description('直接描述这条记忆记录的事项。people 中的人用 ⟦P1⟧ 指称，原话引文保留字面文字。',
+  'Describe the matter recorded in this memory directly. Refer to people in the people table as ⟦P1⟧ and preserve the exact wording of quotations.');
 const score = { type: 'number', minimum: 0, maximum: 1 };
 const person = { type: 'object', anyOf: [
   objectSchema({ ref: { type: 'string', pattern: '^[PE][1-9][0-9]*$' } }),
   objectSchema({ name: text }),
 ] };
 const objectTarget = { type: 'object', anyOf: [...person.anyOf, objectSchema({ world: text })],
-  description: '人物用 ref 或 name。事件、事物、声响等非人物对象用 world。' };
+  description: description('人物用 ref 或 name。事件、事物、声响等非人物对象用 world。',
+    'Use ref or name for a person. Use world for a non-person target such as an event, thing, or sound.') };
 const subject = { type: 'object', anyOf: [...person.anyOf, objectSchema({
   scope: { type: 'string', enum: ['shared', 'world', 'unknown'] }, name: { type: 'string' },
-})], description: '本批人物用 P。其他人物及参与行动的动物、组织用已声明的 E。共同主体、世界或未知主体使用 scope。状态填写实际主体，共同参与的约定属于事件。' };
+})], description: description('本批人物用 P。其他人物及参与行动的动物、组织用已声明的 E。共同主体、世界或未知主体使用 scope。状态填写实际主体，共同参与的约定属于事件。',
+  'Use P for people in this batch and a declared E reference for other people or for animals and organizations taking part in the action. Use scope for a shared, world, or unknown subject. Use the actual holder for a state and event for a mutual agreement.') };
 const TARGET_PROPERTIES = {
   identity: {
     identityField: { type: 'string', enum: STATE_IDENTITY_FIELDS,
-      description: '主体本人的身份维度。occupation 包括在职、曾任及退休前的职业。relationship_status 表示婚恋状态。' },
+      description: description('主体本人的身份维度。occupation 包括在职、曾任及退休前的职业。relationship_status 表示婚恋状态。',
+        'The subject’s own identity dimension. occupation includes current, past, and pre-retirement jobs. relationship_status is romantic or marital status.') },
     fieldCardinality: { type: 'string', enum: STATE_IDENTITY_FIELD_CARDINALITIES,
-      description: 'single=同一时间和范围内单值，婚恋状态使用此值；multi_item=可同时成立多项；sequence=按时间排列的经历。' },
+      description: description('single=同一时间和范围内单值，婚恋状态使用此值；multi_item=可同时成立多项；sequence=按时间排列的经历。',
+        'single means one value in the same time and scope, as with relationship status. multi_item means several values can coexist. sequence is a chronology of experiences.') },
   },
   belief: { object: objectTarget },
-  relationship: { counterpart: { ...person, description: '关系中不同于 subject 的另一名参与者。' },
-    dimension: { type: 'string', enum: RELATIONSHIP_DIMENSIONS, description: '亲属填 role，姓名或称谓约定填 naming，人际界限填 boundary，同事等社会关系填 other。' },
+  relationship: { counterpart: { ...person, description: description('关系中不同于 subject 的另一名参与者。', 'The other participant in the relationship.') },
+    dimension: { type: 'string', enum: RELATIONSHIP_DIMENSIONS, description: description('亲属填 role，姓名或称谓约定填 naming，人际界限填 boundary，同事等社会关系填 other。',
+      'Use role for kinship, naming for names or agreed forms of address, boundary for interpersonal limits, and other for social relationships such as coworkers.') },
     roleCode: { type: 'string', enum: ['', ...[...KINSHIP_ROLE_ALIASES.keys()].map(role => role.replaceAll(' ', '_'))],
-      description: '对端本人担任的明确亲属角色。其他陈述填空字符串。' }, judgment: RELATIONSHIP_JUDGMENT },
+      description: description('对端本人担任的明确亲属角色。其他陈述填空字符串。',
+        'The explicit kinship role held by the counterpart. Use an empty string for other statements.') }, judgment: RELATIONSHIP_JUDGMENT },
   affective_association: { trigger: objectTarget },
 };
 const optionalTargetFields = ['roleCode', 'judgment'];
@@ -68,7 +90,7 @@ const targetSchema = properties => {
   return { ...schema, required: schema.required.filter(key => !optionalTargetFields.includes(key)) };
 };
 const viewpointTarget = { anyOf: [objectSchema(TARGET_PROPERTIES.belief), { type: 'null' }],
-  description: '明确谈到的对象。对象不明确时填 null。' };
+  description: description('明确谈到的对象。对象不明确时填 null。', 'The object explicitly discussed. Use null when the object is unclear.') };
 // The core ontology owns legal kind/family combinations. The wire category
 // selects one combination; storage identity remains with state matching.
 const CATEGORIES = Object.fromEntries([
@@ -78,16 +100,33 @@ const CATEGORIES = Object.fromEntries([
     .filter(kind => isMemoryKindAllowedForStateFamily(kind, stateFamily))
     .map(kind => [stateFamily === 'goal' ? kind : stateFamily, { kind, stateFamily }])),
 ]);
-const categoryField = categories => ({ type: 'string', enum: categories,
-  description: categories.map(category => `${category}=${category === 'event' ? '需后续沿用的决定、约定、方案或持续事项的新进展，以及原话明确讲述的独立经历或已发生的具体变化'
-    : category === 'reflection' ? MEMORY_KIND_DEFINITIONS.reflection.description : category === 'plan' ? '未来打算'
-      : category === 'commitment' ? '已答应的责任' : category === 'open_loop' ? '尚待跟进的事项'
-        : category === 'habit' ? '原文明示频率或条件的重复行为规律'
-          : category === 'disposition' ? '明确自述或跨情境的多次行为支持的稳定倾向'
-        : MEMORY_STATE_FAMILY_DEFINITIONS[CATEGORIES[category].stateFamily].description}`).join('；') });
+const categoryDescriptions = {
+  event: description('需后续沿用的决定、约定、方案或持续事项的新进展，以及原话明确讲述的独立经历或已发生的具体变化',
+    'A decision, agreement, or plan to carry forward, new progress on an ongoing matter, or a distinct experience or concrete change explicitly reported as having happened.'),
+  plan: description('未来打算', 'Future intention.'),
+  commitment: description('已答应的责任', 'Accepted responsibility.'),
+  open_loop: description('尚待跟进的事项', 'A matter awaiting follow-up.'),
+  reflection: description(MEMORY_KIND_DEFINITIONS.reflection.description, 'A person’s reflection on an experience, or a reflection shared by several participants.'),
+  identity: description(MEMORY_STATE_FAMILY_DEFINITIONS.identity.description, 'Identity, biographical facts, and the subject’s own romantic or marital status, such as single, dating, or married. Keep these separate from views about a relationship with a specific person.'),
+  belief: description(MEMORY_STATE_FAMILY_DEFINITIONS.belief.description, 'Current or previous beliefs and views held by the subject.'),
+  preference: description(MEMORY_STATE_FAMILY_DEFINITIONS.preference.description, 'Likes, dislikes, and tendencies in what the person chooses in relation to a specific object, activity, or situation.'),
+  habit: description('原文明示频率或条件的重复行为规律', 'A repeated pattern of behavior with an explicitly stated frequency or condition.'),
+  disposition: description('明确自述或跨情境的多次行为支持的稳定倾向', 'A stable tendency supported by explicit self-report or repeated behavior across situations.'),
+  value: description(MEMORY_STATE_FAMILY_DEFINITIONS.value.description, 'Principles and values the subject regards as important, worth preserving, or worth prioritizing.'),
+  capability: description(MEMORY_STATE_FAMILY_DEFINITIONS.capability.description, 'Knowledge, skills, and tasks the subject can perform, with their known proficiency and conditions.'),
+  relationship: description(MEMORY_STATE_FAMILY_DEFINITIONS.relationship.description, 'A view of a role, trust, boundary, support, or other relationship, with its direction, holder, and scope. Record an individual’s view and a mutually confirmed relationship separately.'),
+  affective_association: description(MEMORY_STATE_FAMILY_DEFINITIONS.affective_association.description, 'An emotional association with its trigger, experiencer, emotion, direct evidence, and changes over time.'),
+  self_concept: description(MEMORY_STATE_FAMILY_DEFINITIONS.self_concept.description, 'The subject’s expressed understanding of themselves, their roles, and their life story.'),
+  condition: description(MEMORY_STATE_FAMILY_DEFINITIONS.condition.description, 'Real conditions, needs, and constraints within a time and situation.'),
+};
+const categoryField = categories => ({ type: 'string', enum: categories, description: description(
+  categories.map(category => `${category}=${categoryDescriptions[category].zh}`).join('；'),
+  categories.map(category => `${category}=${categoryDescriptions[category].en}`).join(' '),
+) });
 const classificationBranches = [
   objectSchema({ category: categoryField(['event']) }),
-  { ...objectSchema({ category: categoryField(['reflection']), key: { type: 'string', description: '同一反思的稳定键；新反思可留空。' },
+  { ...objectSchema({ category: categoryField(['reflection']), key: { type: 'string',
+    description: description('同一反思的稳定键；新反思可留空。', 'A stable key for the same reflection. May be empty for a new reflection.') },
     target: viewpointTarget }), required: ['category', 'key'] },
   ...Object.entries(TARGET_PROPERTIES).map(([category, properties]) => objectSchema({
     category: categoryField([category]), key: stateKey, label: stateLabel, target: targetSchema(properties),
@@ -109,18 +148,7 @@ export function normalizeExtractionLanguage(value) {
   return "";
 }
 
-/** Set a default for a complete text using Han characters and English words. */
-export function detectExtractionLanguage(value) {
-  const text = String(value || "");
-  const han = (text.match(/\p{Script=Han}/gu) || []).length;
-  const latin = (text.match(/[A-Za-z]+/gu) || []).length;
-  if (!han && !latin) return "unknown";
-  if (!han) return "en";
-  if (!latin) return "zh";
-  const smallerShare = Math.min(han, latin) / (han + latin);
-  // Treat substantial text in both scripts as mixed.
-  return smallerShare >= 0.25 ? "mixed" : han > latin ? "zh" : "en";
-}
+export const detectExtractionLanguage = detectTextLanguage;
 
 export function extractionContextLanguage(records, textOf = record => record.text, languageOf = record => record.outputLanguage) {
   const languages = new Set();
@@ -161,8 +189,7 @@ const OUTPUT_LANGUAGE_NAMES = new Map([
 ]);
 
 export function extractionOutputLanguage(language) {
-  const name = OUTPUT_LANGUAGE_NAMES.get(language);
-  return name ? `沿用直接证据的语言，语种不清时用${name}` : '沿用直接证据的语言';
+  return OUTPUT_LANGUAGE_NAMES.get(language) || '沿用直接证据的语言';
 }
 
 export function assignMemoryRefs(messages = [], start = 1) {
@@ -175,6 +202,7 @@ export function assignMemoryRefs(messages = [], start = 1) {
 function formatMessages(messages, {
   includeRefs = false,
   language = "unknown",
+  english = false,
   participants = [],
   personModel,
   timeZone = DEFAULT_MEMORY_TIME_ZONE,
@@ -189,23 +217,26 @@ function formatMessages(messages, {
       message.worldFrame ? `[world=${message.worldFrame}:${message.worldId || "primary"}] ` : ""
     }${language === "mixed" && message.sourceLanguage && message.sourceLanguage !== "unknown"
       ? `[source-language=${message.sourceLanguage}] ` : ""
-    }${context ? `[来源 ${JSON.stringify(context)}] ` : ""}${participant ? personModel.reference(participant) : source?.sender.name || roleLabel(message.role, language)}${
-      source && message.knownAt && message.knownAt !== message.occurredAt ? ` [获知时间=${timestampInTimeZone(message.knownAt, timeZone) || message.knownAt}]` : ''
-    }：`;
+    }${context ? `[${english ? 'Source' : '来源'} ${JSON.stringify(context)}] ` : ""}${personModel.reference(participant, message) || source?.sender.name || roleLabel(message.role, language)}${
+      source && message.knownAt && message.knownAt !== message.occurredAt ? ` [${english ? 'Known at' : '获知时间'}=${timestampInTimeZone(message.knownAt, timeZone) || message.knownAt}]` : ''
+    }${english ? ': ' : '：'}`;
     if (evidenceReferences) modelLines.push(header + formatExtractionEvidence(String(message.text), message.memoryRef, evidenceReferences));
     return header + message.text;
   }).join("\n\n");
   return { input, modelInput: modelLines.join("\n\n") };
 }
 
-export const EXTRACTION_ENTITY_SCHEMA = { ...objectSchema({
+const entitySchema = { ...objectSchema({
   ref: { type: 'string', pattern: '^E[1-9][0-9]*$' }, kind: { type: 'string', enum: ENTITY_KINDS }, name: text,
-  aliases: { type: 'array', items: text, description: '原文明确提供的其他名称。' },
+  aliases: { type: 'array', items: text, description: description('原文明确提供的其他名称。', 'Other names explicitly given in the source.') },
   evidence: { ...objectSchema({ sourceRef: text, quote: text }),
-    description: '本窗口内出现新人物姓名或称谓的消息编号，以及该姓名或称谓的原文。' },
+    description: description('本窗口内出现新人物姓名或称谓的消息编号，以及该姓名或称谓的原文。',
+      'The message reference in this window that contains the new person’s name or form of address, and its exact wording.') },
 }), required: ['ref', 'kind', 'name', 'aliases'] };
-const entityArray = { type: ['array', 'null'], items: EXTRACTION_ENTITY_SCHEMA,
-  description: '本批可持续指代的人物、地点、组织、物品等；同一对象声明一次，记忆用 E 编号引用。' };
+export const EXTRACTION_ENTITY_SCHEMA = localizeSchema(entitySchema, 'zh');
+const entityArray = { type: ['array', 'null'], items: entitySchema,
+  description: description('本批可持续指代的人物、地点、组织、物品等；同一对象声明一次，记忆用 E 编号引用。',
+    'People, places, organizations, objects, and other entities that can be referred to again in this batch. Declare each once and refer to it in memories by its E reference.') };
 
 export function decodeExtractionEntities(entities) {
   if (!Array.isArray(entities)) return entities;
@@ -216,68 +247,85 @@ export function decodeExtractionEntities(entities) {
 }
 
 const absoluteExtractionTime = { type: 'object', additionalProperties: false, required: [], properties: {
-  date: { type: ['string', 'null'], description: '原文已确定到日的事发日期 YYYY-MM-DD。' },
-  start: { type: ['string', 'null'], description: '原文明示的发生时刻，带 UTC 偏移的 ISO 8601。' },
-  end: { type: ['string', 'null'], description: '原文明示的结束时刻，带 UTC 偏移的 ISO 8601。' },
+  date: { type: ['string', 'null'], description: description('原文已确定到日的事发日期 YYYY-MM-DD。', 'The event date in YYYY-MM-DD when the source establishes the day.') },
+  start: { type: ['string', 'null'], description: description('原文明示的发生时刻，带 UTC 偏移的 ISO 8601。', 'The explicitly stated start time in ISO 8601 with a UTC offset.') },
+  end: { type: ['string', 'null'], description: description('原文明示的结束时刻，带 UTC 偏移的 ISO 8601。', 'The explicitly stated end time in ISO 8601 with a UTC offset.') },
 } };
-export const LONG_TERM_EXTRACTION_SCHEMA = Object.freeze({ ...objectSchema({
+const extractionSchema = { ...objectSchema({
   entities: entityArray,
   causalExcerpts: { type: ['array', 'null'], items: objectSchema({
     sourceRef: { type: 'string', pattern: '^M[0-9]{4}$' },
     start: { type: 'string', minLength: 1 }, end: { type: 'string', minLength: 1 },
   }) },
-  memories: { type: 'array', description: '本批新增记忆。保留已确定的事项结果、实际进展、明确约定、人物事实和可独立追溯的经历。没有符合条件的信息时返回空数组。', items: { ...objectSchema({
-    title: { type: 'string', description: '简短具体的标题，用 ⟦P1⟧ 指称 people 表内人物。' },
-    content: { ...text, description: `${memoryContentDescription}；文字字段遵循窗口指定的输出语言。` },
-    classification: { type: 'object', description: '按 category 对应的分支填写类型、稳定键、命题和目标对象。', anyOf: classificationBranches },
-    entityRefs: { type: ['array', 'null'], items: { type: 'string', pattern: '^E[1-9][0-9]*$' }, description: '本条明确涉及的实体编号。' },
+  memories: { type: 'array', description: description('本批新增记忆。保留已确定的事项结果、实际进展、明确约定、人物事实和可独立追溯的经历。没有符合条件的信息时返回空数组。',
+    'New memories from this batch. Retain confirmed outcomes, concrete progress, explicit agreements, facts about people, and experiences that can be traced independently. Return an empty array when nothing qualifies.'), items: { ...objectSchema({
+    title: { type: 'string', description: description('简短具体的标题，用 ⟦P1⟧ 指称 people 表内人物。',
+      'A short, specific title. Refer to people in the people table as ⟦P1⟧.') },
+    content: { ...text, description: description(`${memoryContentDescription.zh}文字字段遵循窗口指定的输出语言。`,
+      `${memoryContentDescription.en} Use the window’s specified language for text fields.`) },
+    classification: { type: 'object', description: description('按 category 对应的分支填写类型、稳定键、命题和目标对象。',
+      'Use the branch for category to set the type, stable key, proposition, and target.'), anyOf: classificationBranches },
+    entityRefs: { type: ['array', 'null'], items: { type: 'string', pattern: '^E[1-9][0-9]*$' },
+      description: description('本条明确涉及的实体编号。', 'References for entities explicitly involved in this entry.') },
     subject,
-    actors: { type: 'array', description: '有直接证据的人物角色；无法确定的条目省略。', items: objectSchema({
+    actors: { type: 'array', description: description('有直接证据的人物角色；无法确定的条目省略。',
+      'Include roles with direct evidence and omit uncertain entries.'), items: objectSchema({
       role: { type: 'string', enum: GENERATED_ACTOR_ROLES,
-        description: 'experiencer=经历者；observer=直接观察者；participant=行动或决策参与者；belief_holder=观念持有者；preference_holder=偏好持有者。' },
+        description: description('experiencer=经历者；observer=直接观察者；participant=行动或决策参与者；belief_holder=观念持有者；preference_holder=偏好持有者。',
+          'experiencer experienced the event. observer observed it directly. participant took part in the action or decision. belief_holder holds the belief. preference_holder holds the preference.') },
       person, confidence: score,
     }) },
     reality: { type: 'string', enum: [...REALITY_STATES, 'dream'],
-      description: '用户或助手讨论、构思、修改作品填 real，主体为实际发言或行动的人。作品内的情节填 fictional，主体为故事人物或世界。梦中情节填 dream。' },
+      description: description('用户或助手讨论、构思、修改作品填 real，主体为实际发言或行动的人。作品内的情节填 fictional，主体为故事人物或世界。梦中情节填 dream。',
+        'Use real for the user or assistant discussing, planning, or revising a work, with the actual speaker or actor as subject. Use fictional for events in the work, with a character or the story world as subject. Use dream for events within a dream.') },
     evidenceMode: { type: 'string', enum: GENERATED_EVIDENCE_MODES,
-      description: 'explicit=原文明示的事实、感受、看法或计划；observed=直接观察结果；inferred=基于证据的可撤销推断。' },
+      description: description('explicit=原文明示的事实、感受、看法或计划；observed=直接观察结果；inferred=基于证据的可撤销推断。',
+        'explicit means a fact, feeling, view, or plan stated in the source. observed means a direct observation. inferred means an inference based on evidence that can be revised.') },
     temporalState: { type: 'string', enum: TEMPORAL_STATES },
     revisionAction: { type: ['string', 'null'], enum: [...REVISION_ACTIONS, null] },
     // The extraction parser handles invalid time without rejecting the memory.
     time: true,
-    confidence: { ...score, description: '证据可靠程度。' },
-    importance: { ...score, description: '对记忆拥有者的重要程度。' },
-    sourceRefs: { type: 'array', minItems: 1, description: '支持内容的全部正文消息编号。',
+    confidence: { ...score, description: description('证据可靠程度。', 'Reliability of the evidence.') },
+    importance: { ...score, description: description('对记忆拥有者的重要程度。', 'Importance to the memory owner.') },
+    sourceRefs: { type: 'array', minItems: 1, description: description('支持内容的全部正文消息编号。',
+      'All source message references that support the content.'),
       items: { type: 'string', pattern: '^M[0-9]{4}$' } },
   }), required: ['title', 'content', 'classification', 'subject', 'actors', 'reality', 'evidenceMode', 'temporalState', 'revisionAction', 'time', 'confidence', 'importance', 'sourceRefs'] } },
-}), required: ['memories'] });
+}), required: ['memories'] };
+export const LONG_TERM_EXTRACTION_SCHEMA = Object.freeze(localizeSchema(extractionSchema, 'zh'));
 
 // Property order guides generation while the host validates the registered schema.
-const modelExtractionSchema = structuredClone(LONG_TERM_EXTRACTION_SCHEMA);
+const modelExtractionSchema = structuredClone(extractionSchema);
 // Legacy callers can still supply excerpts for independent relation analysis.
 delete modelExtractionSchema.properties.causalExcerpts;
 const modelMemories = modelExtractionSchema.properties.memories;
-modelMemories.items.properties.content.description = `${memoryContentDescription}。`;
+modelMemories.items.properties.content.description = memoryContentDescription;
 const modelActors = modelMemories.items.properties.actors;
-modelActors.description = '主语之外有直接证据的参与者及其角色；共同主体列出各方，没有额外参与者时填空数组。';
+modelActors.description = description('主语之外有直接证据的参与者及其角色；共同主体列出各方，没有额外参与者时填空数组。',
+  'List directly evidenced participants other than the subject and their roles. For a shared subject, list all parties. Use an empty array when there are no other participants.');
 delete modelActors.items.properties.confidence;
 modelActors.items.required = ['role', 'person'];
 delete modelMemories.items.properties.revisionAction;
 modelMemories.items.required = modelMemories.items.required.filter(field => field !== 'revisionAction');
+const calendarTime = extractionModelCalendarTime('zh');
 modelMemories.items.properties.time = {
-  description: '相对时间填写日历参数。区间填写起点和 through。完整日期可直接填写。发生时间不明时为 null。',
-  anyOf: [EXTRACTION_MODEL_CALENDAR_TIME, EXTRACTION_MODEL_DATE, { type: 'null' }, absoluteExtractionTime],
+  description: description('相对时间填写日历参数。区间填写起点和 through。完整日期可直接填写。发生时间不明时为 null。',
+    'Use calendar parameters for relative time. Give the start and through for a range. A complete date can be used directly. Use null when the event time is unknown.'),
+  anyOf: [calendarTime, EXTRACTION_MODEL_DATE, { type: 'null' }, absoluteExtractionTime],
 };
 const modelClassification = modelMemories.items.properties.classification;
-modelClassification.description = 'belief 填观点对象，relationship 填对方与关系维度，affective_association 填触发对象，identity 填身份维度。';
+modelClassification.description = description('belief 填观点对象，relationship 填对方与关系维度，affective_association 填触发对象，identity 填身份维度。',
+  'For belief give the object of the view. For relationship give the counterpart and relation dimension. For affective_association give the trigger. For identity give the identity dimension.');
 const modelClassificationBranches = modelClassification.anyOf;
 const modelReflection = modelClassificationBranches.find(branch => branch.properties.category.enum.includes('reflection'));
-modelReflection.properties.category.description = '人物对经历表达的看法或反思。填写实际表达者及明确对象。';
+modelReflection.properties.category.description = description('人物对经历表达的看法或反思。填写实际表达者及明确对象。',
+  'A person’s view or reflection on an experience. Give the person who expressed it and the explicit object.');
 for (const branch of modelClassificationBranches) {
   if (branch.properties.category.enum.includes('relationship')) branch.properties.target.required.push('judgment');
   if (!Object.hasOwn(branch.properties, 'label')) {
     branch.properties.revisionAction = branch.properties.category.enum.includes('event')
-      ? { type: ['string', 'null'], enum: [...REVISION_ACTIONS, null], description: '选择英文枚举值。更正用 correct，取消用 cancel。新增事件可填 null。' }
+      ? { type: ['string', 'null'], enum: [...REVISION_ACTIONS, null], description: description('选择英文枚举值。更正用 correct，取消用 cancel。新增事件可填 null。',
+        'Choose an English enum value. Use correct for a correction, cancel for cancellation, or null for a new event.') }
       : { type: 'string', enum: REVISION_ACTIONS };
     branch.required.push('revisionAction');
     continue;
@@ -286,27 +334,31 @@ for (const branch of modelClassificationBranches) {
   delete branch.properties.label;
   branch.required = branch.required.filter(field => field !== 'key' && field !== 'label');
 }
-export const LONG_TERM_EXTRACTION_MODEL_SCHEMA = Object.freeze(modelExtractionSchema);
+export const LONG_TERM_EXTRACTION_MODEL_SCHEMA = Object.freeze(localizeSchema(modelExtractionSchema, 'zh'));
+const englishModelSchema = localizeSchema(modelExtractionSchema, 'en');
+englishModelSchema.properties.memories.items.properties.time.anyOf[0] = extractionModelCalendarTime('en');
+export const extractionModelSchema = language => language === 'en' ? englishModelSchema : LONG_TERM_EXTRACTION_MODEL_SCHEMA;
 
-const initialModelSchema = structuredClone(LONG_TERM_EXTRACTION_MODEL_SCHEMA);
-const initialModelItem = initialModelSchema.properties.memories.items;
-const { classification, subject: modelSubject, sourceRefs: _sourceRefs, ...memoryFields } = initialModelItem.properties;
-initialModelItem.properties = {
-  classification,
-  subject: modelSubject,
-  evidence: EXTRACTION_MODEL_EVIDENCE,
-  ...memoryFields,
-};
-initialModelItem.required = initialModelItem.required.map(field => field === 'sourceRefs' ? 'evidence' : field);
+function initialExtractionModelSchema(language) {
+  const schema = structuredClone(extractionModelSchema(language));
+  const item = schema.properties.memories.items;
+  const { classification, subject, sourceRefs: _sourceRefs, ...fields } = item.properties;
+  item.properties = { classification, subject, evidence: localizeSchema(EXTRACTION_MODEL_EVIDENCE, language), ...fields };
+  item.required = item.required.map(field => field === 'sourceRefs' ? 'evidence' : field);
+  return schema;
+}
+const initialModelSchemas = { zh: initialExtractionModelSchema('zh'), en: initialExtractionModelSchema('en') };
 
 export function buildLongTermExtractionRequest({ systemPrompt, ...source }) {
   const built = buildLongTermExtractionInput(source);
+  const english = built.promptLanguage === 'en';
   return { built, request: {
     input: built.input,
     modelInput: built.modelInput,
-    systemPrompt,
+    systemPrompt: clean(systemPrompt) || loadLongTermExtractionSystemPrompt(english ? ENGLISH_PROMPT_PATH : undefined),
+    promptLanguage: built.promptLanguage,
     schema: LONG_TERM_EXTRACTION_SCHEMA,
-    modelSchema: initialModelSchema,
+    modelSchema: initialModelSchemas[built.promptLanguage],
     schemaName: 'long-term-memory-extraction-v4',
     timeZone: built.timeZone,
     extractionContext: built,
@@ -320,8 +372,8 @@ export function buildLongTermExtractionInput({
   continuationGuidanceMessages = [],
   archiveWindows = [],
   outputLanguage,
-  memoryOwner = "记忆拥有者",
-  userName = "对方",
+  memoryOwner,
+  userName,
   identity = {},
   timeZone = DEFAULT_MEMORY_TIME_ZONE,
   readEntityHints,
@@ -369,48 +421,42 @@ export function buildLongTermExtractionInput({
   });
   const standardized = standardizedWindows.flatMap((window) => window.messages);
   const allMessages = standardizedWindows.flatMap(window => [...window.previousContextMessages, ...window.messages, ...window.continuationGuidanceMessages]);
+  const language = standardizedWindows[0].sourceLanguage;
+  const sameLanguage = standardizedWindows.every(window => window.sourceLanguage === language);
+  const promptLanguage = sameLanguage && language === 'en' ? 'en' : 'zh';
+  const english = promptLanguage === 'en';
+  const section = (zh, en) => `【${english ? en : zh}】`;
+  memoryOwner ??= english ? 'Memory owner' : '记忆拥有者';
+  userName ??= english ? 'User' : '对方';
   const participants = collectExtractionActors(allMessages, { companionName: memoryOwner, primaryUserName: userName, ...identity });
   const agentId = identity.agentId || identity.companionId || 'agent';
-  const personModel = createExtractionPersonModel(repository, agentId, allMessages, participants, readEntityHints);
+  const personModel = createExtractionPersonModel(repository, agentId, allMessages, participants, readEntityHints, promptLanguage);
   const owner = participants.find(participant => participant.actorRole === 'agent');
   const evidenceReferences = new Map();
   const entityHintMemoryIds = new Set(personModel.hintMemoryIds);
-  const language = standardizedWindows[0].sourceLanguage;
-  const sameLanguage = standardizedWindows.every(window => window.sourceLanguage === language);
-  const windowDefaults = standardizedWindows.flatMap(({ label, sourceLanguage }) => {
+  const windowLanguages = standardizedWindows.flatMap(({ label, sourceLanguage }) => {
     const name = OUTPUT_LANGUAGE_NAMES.get(sourceLanguage);
-    return name ? [`${label} ${name}`] : [];
+    return name ? [`${label}：${name}`] : [];
   });
-  const languageInstruction = !sameLanguage && windowDefaults.length
-    ? `沿用直接证据的语言，语种不清时按窗口默认（${windowDefaults.join('，')}）`
+  const languageInstruction = !sameLanguage && windowLanguages.length
+    ? `${windowLanguages.join('；')}。其余窗口沿用直接证据的语言`
     : extractionOutputLanguage(sameLanguage ? language : 'mixed');
+  const ownerRef = owner ? personModel.reference(owner) : memoryOwner;
   const parts = [
-    `【输出语言：${languageInstruction}】`,
-    `记忆拥有者：${owner ? personModel.reference(owner) : memoryOwner}`,
-    `时间基准时区：${timeZone}。消息时间按该时区显示并带 UTC 偏移；相对日期以对应消息的当地日期为准。`,
-    '【人物表】',
+    section(`输出语言：${languageInstruction}`, 'Output language: English'),
+    english ? `Memory owner: ${ownerRef}` : `记忆拥有者：${ownerRef}`,
+    english ? `Time zone: ${timeZone}. Message timestamps include the UTC offset. Resolve relative dates from the local date of each message.`
+      : `时间基准时区：${timeZone}。消息时间按该时区显示并带 UTC 偏移；相对日期以对应消息的当地日期为准。`,
+    section('人物表', 'People'),
     JSON.stringify(personModelTable(personModel)),
   ];
   for (const window of standardizedWindows) {
-    const { input: previousContext } = formatMessages(window.previousContextMessages, {
-      timeZone,
-      language: window.sourceLanguage,
-      participants, personModel,
-    });
-    const conversation = formatMessages(window.messages, {
-      timeZone,
-      includeRefs: true,
-      language: window.sourceLanguage,
-      participants, personModel,
-      evidenceReferences,
-    });
-    const { input: continuationGuidance } = formatMessages(window.continuationGuidanceMessages, {
-      timeZone,
-      language: window.sourceLanguage,
-      participants, personModel,
-    });
+    const messageOptions = { timeZone, language: window.sourceLanguage, english, participants, personModel };
+    const { input: previousContext } = formatMessages(window.previousContextMessages, messageOptions);
+    const conversation = formatMessages(window.messages, { ...messageOptions, includeRefs: true, evidenceReferences });
+    const { input: continuationGuidance } = formatMessages(window.continuationGuidanceMessages, messageOptions);
     if (standardizedWindows.length > 1 || window.id) {
-      parts.push("", `【语义归档窗口 ${window.label}】`);
+      parts.push('', section(`语义归档窗口 ${window.label}`, `Archive window ${window.label}`));
     }
     const entityHints = new Map();
     for (const message of window.messages) for (const { name, reality, narrative, memoryIds } of personModel.hintsByMessage.get(message) || []) {
@@ -418,32 +464,33 @@ export function buildLongTermExtractionInput({
       for (const id of memoryIds) entityHintMemoryIds.add(id);
       entityHints.set(JSON.stringify([name, reality]), { name, reality });
     }
-    if (entityHints.size) parts.push('', '【已知实体】', JSON.stringify([...entityHints.values()]));
+    if (entityHints.size) parts.push('', section('已知实体', 'Known entities'), JSON.stringify([...entityHints.values()]));
     const relationships = [...personModel.relationshipComparisons(window.id).values()];
     if (relationships.length) {
       for (const entry of relationships) entityHintMemoryIds.add(entry.memoryId);
-      parts.push('', '【可匹配的已有关系】', JSON.stringify(relationships.map(entry => entry.display)));
+      parts.push('', section('可匹配的已有关系', 'Existing relationship candidates'), JSON.stringify(relationships.map(entry => entry.display)));
     }
     const sameNames = personModel.sameNameCandidates(window.messages);
     if (sameNames.length) {
-      parts.push('', '【同名人物候选】', JSON.stringify(sameNames),
-        '结合对应原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。');
+      parts.push('', section('同名人物候选', 'People who share a name'), JSON.stringify(sameNames),
+        english ? 'Choose the P reference using the source text and relationships. When the person is ambiguous, preserve the literal name in the memory text and use name in the person field.'
+          : '结合对应原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。');
     }
     if (previousContext) {
       parts.push(
         "",
-        "【只读的前文衔接】",
+        section('只读的前文衔接', 'Earlier context'),
         "",
         previousContext,
       );
     }
     if (conversation.input) {
-      parts.push("", "【待提取记忆的对话正文】", "", conversation);
+      parts.push('', section('待提取记忆的对话正文', 'Conversation evidence'), '', conversation);
     }
     if (continuationGuidance) {
       parts.push(
         "",
-        "【只读的后文衔接】",
+        section('只读的后文衔接', 'Later context'),
         "",
         continuationGuidance,
       );
@@ -453,6 +500,7 @@ export function buildLongTermExtractionInput({
   return {
     input: render('input'),
     modelInput: render('modelInput'),
+    promptLanguage,
     evidenceReferences,
     entityHintMemoryIds: [...entityHintMemoryIds],
     messages: standardized,
@@ -468,28 +516,33 @@ export function buildLongTermExtractionInput({
   };
 }
 
-function exactFields(value, required, optional, path) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${path} 必须是对象。`);
+function exactFields(value, required, optional, path, english = false) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(english ? `${path} must be an object.` : `${path} 必须是对象。`);
   const missing = required.filter(key => !Object.hasOwn(value, key));
   const unexpected = Object.keys(value).filter(key => !required.includes(key) && !optional.includes(key));
-  if (missing.length || unexpected.length) throw new Error(`${path} 字段不符合约定；缺少：${missing.join(', ') || '无'}；不适用：${unexpected.join(', ') || '无'}。`);
+  if (missing.length || unexpected.length) throw new Error(english
+    ? `${path} has missing fields: ${missing.join(', ') || 'none'}. Unexpected fields: ${unexpected.join(', ') || 'none'}.`
+    : `${path} 字段不符合约定；缺少：${missing.join(', ') || '无'}；不适用：${unexpected.join(', ') || '无'}。`);
 }
 
-function requireEnum(value, allowed, path) {
+function requireEnum(value, allowed, path, english = false) {
   if (!allowed.includes(value)) {
     const received = JSON.stringify(value)?.slice(0, 80);
-    throw new Error(`${path} 无效（收到 ${received}，允许值：${allowed.map(String).join(', ')}）。`);
+    throw new Error(english ? `${path} received ${received}. Allowed values: ${allowed.map(String).join(', ')}.`
+      : `${path} 无效（收到 ${received}，允许值：${allowed.map(String).join(', ')}）。`);
   }
 }
 
-function validatePerson(value, path, { scope = false, world = false } = {}) {
-  exactFields(value, [], ['ref', 'name', ...(scope ? ['scope'] : []), ...(world ? ['world'] : [])], path);
+function validatePerson(value, path, { scope = false, world = false, english = false } = {}) {
+  exactFields(value, [], ['ref', 'name', ...(scope ? ['scope'] : []), ...(world ? ['world'] : [])], path, english);
   if (Object.hasOwn(value, 'ref') && Object.keys(value).length === 1 && typeof value.ref === 'string' && /^[PE][1-9][0-9]*$/u.test(value.ref)) return;
   if (Object.hasOwn(value, 'name') && Object.keys(value).length === 1 && typeof value.name === 'string' && clean(value.name)) return;
   if (world && Object.keys(value).length === 1 && typeof value.world === 'string' && clean(value.world)) return;
   if (scope && Object.keys(value).sort().join() === 'name,scope'
     && ['shared', 'world', 'unknown'].includes(value.scope) && typeof value.name === 'string') return;
-  throw new Error(`${path} 必须是人物引用、原文名称${scope ? '或明确的主体范围' : ''}${world ? '或世界对象' : ''}。`);
+  throw new Error(english
+    ? `${path} must contain a person reference or literal name${scope ? ', or a subject scope' : ''}${world ? ', or a world object' : ''}.`
+    : `${path} 必须是人物引用、原文名称${scope ? '或明确的主体范围' : ''}${world ? '或世界对象' : ''}。`);
 }
 
 export function checkExtractionSourceRefs(sourceRefs, findMessage) {
@@ -505,10 +558,10 @@ export function checkExtractionSourceRefs(sourceRefs, findMessage) {
   return null;
 }
 
-function decodeExtractionOutput(value) {
+function decodeExtractionOutput(value, english = false) {
   if (typeof value !== 'string') return value;
   try { return JSON.parse(extractionJsonText(value)); }
-  catch (error) { throw new Error(`长期记忆提取模型输出不是有效 JSON：${error.message}`); }
+  catch (error) { throw new Error((english ? 'Long-term extraction did not return valid JSON: ' : '长期记忆提取模型输出不是有效 JSON：') + error.message); }
 }
 
 const extractionDate = new RegExp(EXTRACTION_MODEL_DATE.pattern, 'u');
@@ -600,7 +653,7 @@ function restoreMemoryFields(memory) {
 }
 
 /** Restore the application representation before validating any model draft. */
-const calendarArgumentKeys = Object.keys(EXTRACTION_MODEL_CALENDAR_TIME.properties).filter(key => key !== 'date');
+const calendarArgumentKeys = Object.keys(calendarTime.properties).filter(key => key !== 'date');
 const hasCalendarArguments = time => time && typeof time === 'object'
   && calendarArgumentKeys.some(key => Object.hasOwn(time, key));
 
@@ -632,21 +685,26 @@ export function decodeLongTermExtractionOutput(output, { evidenceReferences, mes
 
 /** Parse the model contract. Identity references are resolved at normalization. */
 export function parseGeneratedLongTermExtraction(value, context = {}) {
-  return parseExtractionCandidates(decodeExtractionOutput(value), context).parsed;
+  return parseExtractionCandidates(decodeExtractionOutput(value, context.promptLanguage === 'en'), context).parsed;
 }
 
 function parseExtractionCandidates(parsed, context, { failures, normalize = false, entityBindings } = {}) {
   const { messages, timeZone } = context;
+  const english = context.promptLanguage === 'en';
+  const say = (zh, en) => english ? en : zh;
+  const fields = (...args) => exactFields(...args, english);
+  const enumValue = (...args) => requireEnum(...args, english);
+  const personValue = (value, path, options) => validatePerson(value, path, { ...options, english });
   parsed = decodeLongTermExtractionOutput(parsed, context);
   let validationError;
   try {
-    exactFields(parsed, ['memories'], ['entities', 'causalExcerpts'], '长期记忆提取模型输出');
+    fields(parsed, ['memories'], ['entities', 'causalExcerpts'], say('长期记忆提取模型输出', 'Extraction output'));
   } catch (error) {
     if (!failures || !Array.isArray(parsed?.memories)) throw error;
     validationError = error;
   }
-  if (!Array.isArray(parsed.memories)) throw new Error('memories 必须是数组。');
-  const { byRef: entityByRef, errors: entityErrors, tableError } = extractionEntityTable(parsed.entities, entityBindings, Boolean(failures));
+  if (!Array.isArray(parsed.memories)) throw new Error(say('memories 必须是数组。', 'memories must be an array.'));
+  const { byRef: entityByRef, errors: entityErrors, tableError } = extractionEntityTable(parsed.entities, entityBindings, Boolean(failures), english);
   const getEntity = ref => {
     const entity = entityByRef.get(ref);
     const issue = entityErrors.get(ref) || (!entity && tableError);
@@ -663,43 +721,49 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
   const parseMemory = (candidate, index) => {
     const path = `memories[${index}]`;
     const classification = candidate?.classification;
-    requireEnum(classification?.category, Object.keys(CATEGORIES), `${path}.classification.category`);
-    exactFields(candidate, requiredFields, optionalFields, path);
+    enumValue(classification?.category, Object.keys(CATEGORIES), `${path}.classification.category`);
+    fields(candidate, requiredFields, optionalFields, path);
     for (const field of ['title', 'content']) {
-      if (typeof candidate[field] !== 'string' || (field === 'content' && !clean(candidate[field]))) throw new Error(`${path}.${field} 无效。`);
+      if (typeof candidate[field] !== 'string' || (field === 'content' && !clean(candidate[field]))) throw new Error(say(`${path}.${field} 无效。`, `${path}.${field} is invalid.`));
     }
     for (const field of ['reality', 'evidenceMode', 'temporalState']) {
-      requireEnum(candidate[field], properties[field].enum, `${path}.${field}`);
+      enumValue(candidate[field], properties[field].enum, `${path}.${field}`);
     }
     const { kind, stateFamily } = CATEGORIES[classification.category];
-    requireEnum(candidate.revisionAction, isStatefulMemoryKind(kind) ? [...REVISION_ACTIONS, null] : REVISION_ACTIONS,
+    enumValue(candidate.revisionAction, isStatefulMemoryKind(kind) ? [...REVISION_ACTIONS, null] : REVISION_ACTIONS,
       `${path}.revisionAction`);
     const required = ['category', ...(kind === 'reflection' ? ['key'] : isStatefulMemoryKind(kind) ? ['key', 'label'] : []),
       ...(TARGET_PROPERTIES[stateFamily] ? ['target'] : [])];
-    exactFields(classification, required, kind === 'reflection' ? ['target'] : [], `${path}.classification`);
+    fields(classification, required, kind === 'reflection' ? ['target'] : [], `${path}.classification`);
     for (const field of ['key', 'label'].filter(key => required.includes(key))) {
-      if (typeof classification[field] !== 'string' || (kind !== 'reflection' && !clean(classification[field]))) throw new Error(`${path}.classification.${field} 不能为空。`);
+      if (typeof classification[field] !== 'string' || (kind !== 'reflection' && !clean(classification[field]))) {
+        throw new Error(say(`${path}.classification.${field} 不能为空。`, `${path}.classification.${field} must be a nonempty string.`));
+      }
     }
     const targetProperties = kind === 'reflection' && classification.target != null ? TARGET_PROPERTIES.belief : TARGET_PROPERTIES[stateFamily];
     if (targetProperties) {
       const targetPath = `${path}.classification.target`;
-      exactFields(classification.target, Object.keys(targetProperties).filter(key => !optionalTargetFields.includes(key)),
+      fields(classification.target, Object.keys(targetProperties).filter(key => !optionalTargetFields.includes(key)),
         optionalTargetFields.filter(key => Object.hasOwn(targetProperties, key)), targetPath);
       for (const [field, schema] of Object.entries(targetProperties)) {
         const entry = classification.target[field];
         if (field === 'judgment' || (field === 'roleCode' && entry === undefined)) continue;
-        if (schema.anyOf) validatePerson(entry, `${targetPath}.${field}`, { world: field !== 'counterpart' });
-        else requireEnum(entry, schema.enum, `${targetPath}.${field}`);
+        if (schema.anyOf) personValue(entry, `${targetPath}.${field}`, { world: field !== 'counterpart' });
+        else enumValue(entry, schema.enum, `${targetPath}.${field}`);
       }
     }
-    validatePerson(candidate.subject, `${path}.subject`, { scope: true });
+    personValue(candidate.subject, `${path}.subject`, { scope: true });
     if (isStatefulMemoryKind(kind) && candidate.subject.scope === 'shared') {
-      throw new Error(`${path}.subject 需要一名明确的个人。按原话为每名有独立证据的人填写其 ref 或 name。`
-        + (kind === 'commitment' ? '双方确认的共同约定使用 event，保留各方参与者与原话。' : ''));
+      throw new Error(say(`${path}.subject 需要一名明确的个人。按原话为每名有独立证据的人填写其 ref 或 name。`,
+        `${path}.subject needs one person. Give a ref or name for each person with independent evidence.`)
+        + (kind === 'commitment' ? say('双方确认的共同约定使用 event，保留各方参与者与原话。',
+          ' Use event for a mutual agreement and preserve all participants and their quotations.') : ''));
     }
     if (stateFamily === 'relationship') {
       const { counterpart, dimension, roleCode } = classification.target;
-      if (roleCode && (dimension !== 'role' || personRoleCode(roleCode) !== roleCode)) throw new Error('关系角色编码须对应已判定的亲属关系。');
+      if (roleCode && (dimension !== 'role' || personRoleCode(roleCode) !== roleCode)) {
+        throw new Error(say('关系角色编码须对应已判定的亲属关系。', 'roleCode must match an identified kinship role.'));
+      }
       const holder = knownParticipant(candidate.subject);
       const other = knownParticipant(counterpart);
       const holderName = !candidate.subject.ref && !candidate.subject.scope && extractionParticipantNameKey(candidate.subject.name);
@@ -707,22 +771,29 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
       if ((candidate.subject.ref && candidate.subject.ref === counterpart.ref)
         || (holder?.key && holder.key === other?.key && holder.role === other.role)
         || (holderName && holderName === otherName)) {
-        throw new Error(`${path}.classification.target.counterpart 需要填写关系中的另一名参与者。`);
+        throw new Error(say(`${path}.classification.target.counterpart 需要填写关系中的另一名参与者。`,
+          `${path}.classification.target.counterpart must be the other participant.`));
       }
     }
-    if (!Array.isArray(candidate.actors)) throw new Error(`${path}.actors 必须是数组。`);
+    if (!Array.isArray(candidate.actors)) throw new Error(say(`${path}.actors 必须是数组。`, `${path}.actors must be an array.`));
     for (const [actorIndex, actor] of candidate.actors.entries()) {
       const actorPath = `${path}.actors[${actorIndex}]`;
-      exactFields(actor, ['role', 'person', 'confidence'], [], actorPath);
-      requireEnum(actor.role, GENERATED_ACTOR_ROLES, `${actorPath}.role`);
-      validatePerson(actor.person, `${actorPath}.person`);
-      if (typeof actor.confidence !== 'number' || !Number.isFinite(actor.confidence) || actor.confidence < 0 || actor.confidence > 1) throw new Error(`${actorPath}.confidence 无效。`);
+      fields(actor, ['role', 'person', 'confidence'], [], actorPath);
+      enumValue(actor.role, GENERATED_ACTOR_ROLES, `${actorPath}.role`);
+      personValue(actor.person, `${actorPath}.person`);
+      if (typeof actor.confidence !== 'number' || !Number.isFinite(actor.confidence) || actor.confidence < 0 || actor.confidence > 1) {
+        throw new Error(say(`${actorPath}.confidence 无效。`, `${actorPath}.confidence must be between 0 and 1.`));
+      }
     }
     for (const field of ['confidence', 'importance']) {
-      if (typeof candidate[field] !== 'number' || !Number.isFinite(candidate[field]) || candidate[field] < 0 || candidate[field] > 1) throw new Error(`${path}.${field} 必须在 0 到 1 之间。`);
+      if (typeof candidate[field] !== 'number' || !Number.isFinite(candidate[field]) || candidate[field] < 0 || candidate[field] > 1) {
+        throw new Error(say(`${path}.${field} 必须在 0 到 1 之间。`, `${path}.${field} must be between 0 and 1.`));
+      }
     }
     const entityRefs = candidate.entityRefs ?? [];
-    if (!Array.isArray(entityRefs) || entityRefs.some(ref => typeof ref !== 'string' || !getEntity(ref))) throw new Error(`${path}.entityRefs 无效。`);
+    if (!Array.isArray(entityRefs) || entityRefs.some(ref => typeof ref !== 'string' || !getEntity(ref))) {
+      throw new Error(say(`${path}.entityRefs 无效。`, `${path}.entityRefs contains an invalid entity reference.`));
+    }
     const inspectRef = (entry, requireActor) => {
       if (entry?.ref?.startsWith('P') && context.personModel) {
         resolveExtractionActor(entry, context);
@@ -730,29 +801,38 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
       }
       if (!entry?.ref?.startsWith('E')) return;
       const entity = getEntity(entry.ref);
-      if (!entity || requireActor && !ACTOR_ENTITY_KINDS.has(entity.kind)) throw new Error(`${path} 的实体引用类型不适用。`);
+      if (!entity || requireActor && !ACTOR_ENTITY_KINDS.has(entity.kind)) {
+        throw new Error(say(`${path} 的实体引用类型不适用。`, `${path} uses an ineligible entity reference.`));
+      }
     };
     inspectRef(candidate.subject, true);
     candidate.actors.forEach(actor => inspectRef(actor.person, true));
     if (classification.target) for (const [key, entry] of Object.entries(classification.target)) inspectRef(entry, key === 'counterpart');
     const evidenceError = message => Object.assign(new Error(message), { repairField: 'sourceRefs' });
     if (Object.hasOwn(candidate, 'evidence')) {
-      throw evidenceError(`${path}.evidence 的主证据或补充证据编号不符合本批正文。`);
+      throw evidenceError(say(`${path}.evidence 的主证据或补充证据编号不符合本批正文。`,
+        `${path}.evidence must use primary and supporting references from this batch.`));
     }
     if (!Array.isArray(candidate.sourceRefs) || !candidate.sourceRefs.length
-      || candidate.sourceRefs.some(ref => typeof ref !== 'string' || !/^M[0-9]{4}$/u.test(ref))) throw evidenceError(`${path}.sourceRefs 无效。`);
+      || candidate.sourceRefs.some(ref => typeof ref !== 'string' || !/^M[0-9]{4}$/u.test(ref))) {
+      throw evidenceError(say(`${path}.sourceRefs 无效。`, `${path}.sourceRefs must contain valid message references.`));
+    }
     if (messagesByRef) {
       const issue = checkExtractionSourceRefs(candidate.sourceRefs, ref => messagesByRef.get(ref));
-      if (issue?.missingRefs) throw evidenceError(`${path}.sourceRefs 引用了允许范围之外的消息：${issue.missingRefs.join('、')}。`);
-      if (issue) throw new Error(`${path}.sourceRefs 跨归档窗口，每条记忆应引用同一窗口的原话。`);
+      if (issue?.missingRefs) throw evidenceError(say(`${path}.sourceRefs 引用了允许范围之外的消息：${issue.missingRefs.join('、')}。`,
+        `${path}.sourceRefs cites unavailable messages: ${issue.missingRefs.join(', ')}.`));
+      if (issue) throw new Error(say(`${path}.sourceRefs 跨归档窗口，每条记忆应引用同一窗口的原话。`,
+        `${path}.sourceRefs must cite evidence from a single archive window.`));
     }
     if (stateFamily === 'relationship') {
       const { judgment, dimension, roleCode } = classification.target;
       if (judgment !== undefined || context.requireRelationshipJudgment) {
         const windowId = messagesByRef?.get(candidate.sourceRefs[0])?.archiveWindowId;
-        validateExtractionRelationshipJudgment(judgment, context.personModel?.relationshipComparisons(windowId), candidate.sourceRefs);
-        if (dimension === 'role' && !roleCode) throw new Error('亲属关系的 roleCode 须填写对应编码。');
-        if (dimension !== 'naming' && judgment.namingType !== 'none') throw new Error('命名类型须对应 naming 关系。');
+        validateExtractionRelationshipJudgment(judgment, context.personModel?.relationshipComparisons(windowId), candidate.sourceRefs, context.promptLanguage);
+        if (dimension === 'role' && !roleCode) throw new Error(say('亲属关系的 roleCode 须填写对应编码。', 'A kinship relation requires its roleCode.'));
+        if (dimension !== 'naming' && judgment.namingType !== 'none') {
+          throw new Error(say('命名类型须对应 naming 关系。', 'A namingType requires the naming relation dimension.'));
+        }
       }
     }
     if (context.personModel && messagesByRef) {
@@ -761,8 +841,8 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
         ...Object.values(classification.target || {})];
       for (const entry of people) if (entry?.ref?.startsWith('P')) codec.decodeEntity(entry.ref);
     }
-    const resolvedTime = normalizeExtractionTime(candidate.time, timeZone);
-    const time = resolvedTime?.sourceRef && !candidate.sourceRefs.includes(resolvedTime.sourceRef) ? null : resolvedTime;
+    const time = sourcedExtractionTime(candidate.time, timeZone, { kind, temporalState: candidate.temporalState, sourceRefs: candidate.sourceRefs },
+      messagesByRef && (ref => messagesByRef.get(ref)));
     return { ...candidate, ...(candidate.entityRefs != null ? { entityRefs: [...new Set(entityRefs)] } : {}), title: clean(candidate.title), content: clean(candidate.content), time,
       sourceRefs: [...new Set(candidate.sourceRefs)] };
   };
@@ -782,12 +862,12 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     ...(Array.isArray(parsed.causalExcerpts) ? { causalExcerpts: parsed.causalExcerpts } : {}), memories } };
 }
 
-function extractionEntityTable(value, bindings = new Map(), inspect = false) {
+function extractionEntityTable(value, bindings = new Map(), inspect = false, english = false) {
   const byRef = new Map(bindings);
   const errors = new Map();
   if (value == null) return { byRef, errors };
   if (!Array.isArray(value)) {
-    const tableError = new Error('entities 必须是数组。');
+    const tableError = new Error(english ? 'entities must be an array.' : 'entities 必须是数组。');
     if (!inspect) throw tableError;
     return { byRef, errors, tableError };
   }
@@ -795,15 +875,17 @@ function extractionEntityTable(value, bindings = new Map(), inspect = false) {
   for (const [index, entity] of value.entries()) {
     const ref = entity?.ref;
     try {
-      exactFields(entity, ['ref', 'kind', 'name', 'aliases'], ['evidence'], `entities[${index}]`);
+      exactFields(entity, ['ref', 'kind', 'name', 'aliases'], ['evidence'], `entities[${index}]`, english);
       if (typeof ref !== 'string' || !/^E[1-9][0-9]*$/u.test(ref) || refs.has(ref) || errors.has(ref)
         || !ENTITY_KINDS.includes(entity.kind) || typeof entity.name !== 'string' || !clean(entity.name)
-        || !Array.isArray(entity.aliases) || entity.aliases.some(alias => typeof alias !== 'string' || !clean(alias))) throw new Error(`entities[${index}] 无效。`);
+        || !Array.isArray(entity.aliases) || entity.aliases.some(alias => typeof alias !== 'string' || !clean(alias))) {
+        throw new Error(english ? `entities[${index}] is invalid.` : `entities[${index}] 无效。`);
+      }
       if (entity.evidence != null) {
-        exactFields(entity.evidence, ['sourceRef', 'quote'], [], 'entities.evidence');
+        exactFields(entity.evidence, ['sourceRef', 'quote'], [], 'entities.evidence', english);
         if (typeof entity.evidence.sourceRef !== 'string' || !/^M[0-9]{4}$/u.test(entity.evidence.sourceRef)
           || typeof entity.evidence.quote !== 'string' || !entity.evidence.quote.trim()) {
-          throw new Error('新人物原话锚点无效。');
+          throw new Error(english ? 'A new person needs a valid source reference and quotation.' : '新人物原话锚点无效。');
         }
       }
       refs.add(ref);
@@ -855,7 +937,7 @@ export function extractionEntityDeclarationsFor(memories, entities, boundRefs) {
 /** Resolve host references once; keep declared entity references for the local
  * repository transaction that binds persistent entities. */
 export function normalizeGeneratedLongTermExtraction(value, context = {}) {
-  const { parsed } = parseExtractionCandidates(decodeExtractionOutput(value), context, { normalize: true });
+  const { parsed } = parseExtractionCandidates(decodeExtractionOutput(value, context.promptLanguage === 'en'), context, { normalize: true });
   return { memories: parsed.memories };
 }
 
@@ -864,7 +946,7 @@ export function inspectGeneratedLongTermExtraction(value, context = {}, entityBi
   let output;
   try {
     let recovery, syntaxError;
-    try { output = decodeExtractionOutput(value); }
+    try { output = decodeExtractionOutput(value, context.promptLanguage === 'en'); }
     catch (error) {
       recovery = recoverStructuredDraft(value, 'memories');
       if (!recovery) throw error;

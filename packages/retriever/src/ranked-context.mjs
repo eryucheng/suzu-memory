@@ -2,7 +2,7 @@ import { fuseCandidateLanes } from './candidate-selection.mjs';
 import { lexicalTerms } from './query.mjs';
 import { utteranceStatements } from './query-text.mjs';
 import { createSeedLexicalScorer } from './seed-routes.mjs';
-import { closedStateLabel, goalDeadlineText, stateStatusLabel } from './context-renderer.mjs';
+import { closedStateLabel, goalCalendarLabel, stateStatusLabel } from './context-renderer.mjs';
 import { hasLeadingDialogueReference, memoryWorldsCompatible, reportedStateEvidenceAvailable } from '@suzu-memory/core';
 
 const clean = value => String(value || '').normalize('NFKC').toLowerCase().trim();
@@ -15,7 +15,7 @@ function carriesStateFrame(state, stateView, options) {
   const closed = closedStateLabel(stateView ? stateView.closurePhase(state) : state.state_phase);
   const showsHistory = state.status !== 'superseded' || (options.historicalStatusVisible?.(state) ?? true);
   return Boolean(closed || stateStatusLabel(state, showsHistory)
-    || state.state_scope_key?.startsWith('scope:') || goalDeadlineText(state));
+    || state.state_scope_key?.startsWith('scope:') || goalCalendarLabel(state, options));
 }
 
 function verbatimReportRepresentatives(candidates, nodeById, selectable, stateView, options) {

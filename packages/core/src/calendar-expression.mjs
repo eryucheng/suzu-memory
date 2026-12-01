@@ -3,6 +3,10 @@ import { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone } from './calendar-time.mjs
 export const CALENDAR_DATE_EXCLUSION = /(?:不是|并非|除了|除去|排除|不在|而非|\b(?:not|except(?:\s+for)?|excluding|other than|rather than|instead of|with the exception of)\b(?:\s+(?:on|in|during))?(?:\s+the)?)\s*/iu;
 const CALENDAR_DATE_EXCLUSION_PREFIX = new RegExp(`(?:${CALENDAR_DATE_EXCLUSION.source})$`, CALENDAR_DATE_EXCLUSION.flags);
 const MAX_LEAP_YEAR_GAP = 8;
+const calendarDatePoint = String.raw`\d{4}(?:-\d{2}(?:-\d{2})?)?`;
+const compactCalendarDate = new RegExp(`^${calendarDatePoint}$`, 'u');
+const compactCalendarRange = new RegExp(`^${calendarDatePoint}(?:\\.\\.${calendarDatePoint})?$`, 'u');
+const compactCalendarOffset = /^(-?\d+)(day|week|month|year)$/u;
 
 function validDate(year, month, day) {
   if (!Number.isInteger(Number(year)) || Number(year) < 1 || Number(year) > 9999) return null;
@@ -72,18 +76,45 @@ function validWindow(value) {
     && value.startDate <= value.endDate;
 }
 
-export function calendarArgumentFields(anchor) {
+export function calendarArgumentFields(anchor, language = 'zh', { compact = false } = {}) {
+  const describe = (zh, en) => language === 'en' ? en : zh;
   const point = {
-    date: { type: 'string', description: '原文明确给出完整日期时填 YYYY-MM-DD，省略相对参数。' },
-    unit: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: `day=昨天、明天或相对${anchor}的天数，week=相对自然周，month=相对自然月，year=相对自然年。` },
-    offset: { type: 'integer', description: `按 unit 从${anchor}所在日历周期偏移。当前为 0，上一个或昨天为 -1，下一个或明天为 1。` },
-    weekday: { type: 'integer', minimum: 1, maximum: 7, description: '仅用于 week。周一=1 到周日=7，整个周时为空。' },
-    month: { type: 'integer', minimum: 1, maximum: 12, description: '仅用于 year。原话给出的月份，整个年时为空。' },
-    day: { type: 'integer', minimum: 1, maximum: 31, description: 'month 或给了 month 的 year 中，原话给出的几号。只知月份时为空。' },
+    date: compact ? { type: 'string', pattern: compactCalendarRange.source,
+      description: describe('按原有精度填写，例如 2023、2023-05 或 2023-05-17。区间用 .. 连接两端，例如 2023-05..2023-07，包含整个 7 月。',
+        'Use the stated precision, such as 2023, 2023-05, or 2023-05-17. Join range endpoints with .., as in 2023-05..2023-07, which includes all of July.') }
+      : { type: 'string', description: describe('原文明确给出完整日期时填 YYYY-MM-DD，省略相对参数。',
+      'Use YYYY-MM-DD for an explicitly stated complete date and omit the relative fields.') },
+    ...(!compact && { unit: { type: 'string', enum: ['day', 'week', 'month', 'year'],
+      description: describe(`day=昨天、明天或相对${anchor}的天数，week=相对自然周，month=相对自然月，year=相对自然年。`,
+        `Use day for a day offset from the ${anchor} (such as yesterday or tomorrow). Use week, month, or year for offsets between calendar periods.`) } }),
+    offset: compact ? { type: 'string', pattern: compactCalendarOffset.source,
+      description: describe(`相对${anchor}选择自然周期。昨天用 -1day，上个月用 -1month，下周用 1week。0 表示当前周期。`,
+        `Select a calendar period relative to the ${anchor}. Use -1day for yesterday, -1month for last month, or 1week for next week. Zero selects the current period.`) }
+      : { type: 'integer', description: describe(`按 unit 从${anchor}所在日历周期偏移。当前为 0，上一个或昨天为 -1，下一个或明天为 1。`,
+      `Count from the calendar period containing the ${anchor}. Use 0 for the current period, -1 for the previous period or yesterday, and 1 for the next period or tomorrow.`) },
+    weekday: { type: 'integer', minimum: 1, maximum: 7, description: compact
+      ? describe('offset 以 week 结尾时可指定星期几，周一=1 至周日=7。查整周时省略。',
+        'With a week offset, use Monday (1) through Sunday (7) to select a weekday. Omit for the whole week. For “last Friday,” select the Friday before the query date, including a Friday earlier in the current week.')
+      : describe('仅用于 week。周一=1 到周日=7，整个周时为空。',
+        'Use with week to select a day from Monday (1) through Sunday (7). Omit for a whole week. For “last Friday,” select the Friday before the anchor day, including a Friday earlier in the current week.') },
+    month: { type: 'integer', minimum: 1, maximum: 12, description: compact
+      ? describe('offset 以 year 结尾时可选定月份，例如去年五月填 offset 为 -1year、month 为 5。查整年时省略。',
+        'Select a month within a year offset. For May of last year, use -1year as offset and 5 as month. Omit for the whole year.')
+      : describe('仅用于 year。原话给出的月份，整个年时为空。',
+        'Use with year for a stated month. Omit for a whole year.') },
+    day: { type: 'integer', minimum: 1, maximum: 31, description: compact
+      ? describe('offset 以 month 结尾，或以 year 结尾且填了 month 时，可指定几号。下月 15 日填 offset 为 1month、day 为 15。',
+        'Select the day of the month with a month offset or a year offset and month. For the 15th of next month, use 1month as offset and 15 as day.')
+      : describe('month 或给了 month 的 year 中，原话给出的几号。只知月份时为空。',
+        'Use with month, or with year and a specified month, for a stated day of the month. Omit when only the month is known.') },
+    boundary: { type: 'string', enum: ['start', 'end'], description: describe('明确指周期的第一天或最后一天时填 start 或 end，例如「月底」用 end。整个周期时省略。',
+      'Use start or end for the first or last day of a period, such as “the end of the month.” Omit for the whole period.') },
   };
   return { ...point, through: { type: 'object', additionalProperties: false,
-    description: '区间的结束日或周期，字段和起点相同，使用同一时间基准，包含结束日。',
-    properties: Object.fromEntries(Object.entries(point).map(([key, { description, ...field }]) => [key, field])),
+    description: describe('区间的结束日或周期，字段和起点相同，使用同一时间基准，包含结束日。',
+      'The inclusive end of the range. Use the same fields and anchor as for the start.'),
+    properties: Object.fromEntries(Object.entries(point).map(([key, { description, ...field }]) =>
+      [key, compact && key === 'date' ? { ...field, pattern: compactCalendarDate.source } : field])),
   } };
 }
 
@@ -135,17 +166,53 @@ export function resolveRelativeCalendarDate(anchor, { unit, offset, weekday = nu
   return { ...dates, precision: dates.startDate === dates.endDate ? 'day' : precision };
 }
 
-function resolveCalendarPoint(anchor, value) {
+function selectCalendarBoundary(range, boundary) {
+  if (!range || !boundary) return range;
+  if (boundary === 'start') return { ...window(range.startDate), precision: 'day' };
+  if (boundary === 'end') return { ...window(range.endDate), precision: 'day' };
+  return null;
+}
+
+function absoluteCalendarPeriod(date) {
+  if (typeof date !== 'string' || !compactCalendarDate.test(date)) return null;
+  const [year, month, day] = date.split('-');
+  const range = day ? window(date) : month ? monthRange(year, month) : yearRange(year);
+  return validWindow(range) ? { ...range, precision: day ? 'day' : month ? 'month' : 'year' } : null;
+}
+
+function resolveCompactCalendarPoint(anchor, value) {
+  if (value.boundary !== undefined && value.boundary !== 'start' && value.boundary !== 'end') return null;
+  if (Object.hasOwn(value, 'date')) {
+    if (['offset', 'weekday', 'day', 'month'].some(key => Object.hasOwn(value, key))) return null;
+    return selectCalendarBoundary(absoluteCalendarPeriod(value.date), value.boundary);
+  }
+  const match = typeof value.offset === 'string' && compactCalendarOffset.exec(value.offset);
+  if (!match || ['weekday', 'month', 'day'].some(key => Object.hasOwn(value, key) && !Number.isInteger(value[key]))) return null;
+  const range = resolveRelativeCalendarDate(anchor, { ...value, offset: Number(match[1]), unit: match[2] });
+  return selectCalendarBoundary(range, value.boundary);
+}
+
+function resolveCalendarPoint(anchor, value, compact) {
   if (!value || typeof value !== 'object') return null;
-  if (value.date == null) return resolveRelativeCalendarDate(anchor, value);
+  if (compact) return resolveCompactCalendarPoint(anchor, value);
+  if (value.date == null) {
+    return selectCalendarBoundary(resolveRelativeCalendarDate(anchor, value), value.boundary);
+  }
   const dates = window(value.date);
   return validWindow(dates) ? { ...dates, precision: 'day' } : null;
 }
 
-export function resolveCalendarArguments(anchor, value) {
-  const from = resolveCalendarPoint(anchor, value);
+export function resolveCalendarArguments(anchor, value, { compact = false } = {}) {
+  if (compact && typeof value?.date === 'string' && value.date.includes('..')) {
+    if (Object.keys(value).length !== 1 || !compactCalendarRange.test(value.date)) return null;
+    const [start, end] = value.date.split('..').map(absoluteCalendarPeriod);
+    if (!start || !end || start.startDate > end.endDate) return null;
+    return { startDate: start.startDate, endDate: end.endDate,
+      precision: start.startDate === end.endDate ? 'day' : 'range' };
+  }
+  const from = resolveCalendarPoint(anchor, value, compact);
   if (!from || value.through == null) return from;
-  const to = resolveCalendarPoint(anchor, value.through);
+  const to = resolveCalendarPoint(anchor, value.through, compact);
   if (!to || from.startDate > to.endDate) return null;
   return { startDate: from.startDate, endDate: to.endDate,
     precision: from.startDate === to.endDate ? 'day' : 'range' };

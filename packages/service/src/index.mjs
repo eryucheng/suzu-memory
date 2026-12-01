@@ -1,4 +1,5 @@
-import { createExtractionEntityBinder, resolveExtractedCandidateStateTarget, collectExtractionActors, createExtractionPersonModel, resolveExtractionSpeaker } from '@suzu-memory/extraction';
+import { createExtractionEntityBinder, resolveExtractedCandidateStateTarget, collectExtractionActors, createExtractionPersonModel,
+  resolveExtractionSpeaker, detectExtractionLanguage } from '@suzu-memory/extraction';
 import fs from "node:fs";
 import { createMemoryAnswerProjection } from './search-session.mjs';
 export { createMemorySearchSession, createMemoryAnswerProjection, MEMORY_SEARCH_TOOL } from './search-session.mjs';
@@ -11,7 +12,7 @@ export { assertMemoryTaskRequest, validateMemoryTaskOutput, isMemoryStateAnalysi
 
 import { processPendingStateAnalysisRequests, DEFAULT_MAXIMUM_STATE_REQUESTS } from "@suzu-memory/analysis";
 import {
-  databaseInfo, personModelTable, PERSON_MODEL_TEXT_INSTRUCTION,
+  databaseInfo, personModelTable, personModelTextInstruction,
   MODEL_TOKEN_BUDGETS,
   assertEventSourceScope,
   eventSourceState,
@@ -1510,16 +1511,17 @@ export class MemoryService {
   }
 
   prepareModelIntervention(userText, recentConversation, { sourceScope, signal } = {}) {
+    const language = detectExtractionLanguage(userText);
     const prepare = query => this.withRepository(repository => {
       const messages = [...recentConversation, { role: 'user', content: userText }]
         .map(message => ({ ...message, text: message.content }));
       const participants = collectExtractionActors(messages, this.companionIdentity());
-      const model = createExtractionPersonModel(repository, this.agentId, messages, participants);
+      const model = createExtractionPersonModel(repository, this.agentId, messages, participants, undefined, language);
       const speaker = message => model.reference(resolveExtractionSpeaker(message, participants));
       const codec = model.scope({ reality: 'real' }, messages);
       return { material: { currentUserMessage: userText, currentSpeaker: speaker(messages.at(-1)),
         recentConversation: recentConversation.map((message, index) => ({ ...message, speaker: speaker(messages[index]) })),
-        ...personModelTable(model) }, instruction: PERSON_MODEL_TEXT_INSTRUCTION,
+        ...personModelTable(model) }, instruction: personModelTextInstruction(language),
         decoded: query === undefined ? undefined : codec.renderText(codec.decodeText(query)) };
     }, { readOnly: true, sourceScope, signal });
     const prepared = prepare();
@@ -1531,7 +1533,7 @@ export class MemoryService {
   }
 
   prepareModelReply(retrieval, { sourceScope, signal } = {}) {
-    const projection = createMemoryAnswerProjection({ memory: this, sourceScope, signal });
+    const projection = createMemoryAnswerProjection({ memory: this, sourceScope, signal, language: retrieval.language });
     const maximum = retrieval.outputBudget?.maximumContextChars ?? this.defaults.retrieval.maximumContextChars;
     const formatted = projection.project(retrieval.records || [], Math.max(0, maximum - (retrieval.guidance?.length || 0) - 2),
       retrieval.personAt, retrieval.speakerEntityId);
@@ -1570,6 +1572,7 @@ export class MemoryService {
         ...this.defaults.retrieval,
         ...(options && typeof options === "object" ? options : {}),
       };
+      retrievalOptions.language ??= detectExtractionLanguage(text);
       const requestedWorld = world && typeof world === "object" && !Array.isArray(world)
         ? world
         : {};

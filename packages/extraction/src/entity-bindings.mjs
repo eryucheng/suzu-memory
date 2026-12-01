@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import { actorEntityId, entityNameKey, entityNameKeys, memoryWorldsCompatible, personEntity } from '@suzu-memory/core';
+import { actorEntityId, boundActorEntity, entityNameKey, entityNameKeys, memoryWorldScope, memoryWorldsCompatible,
+  normalizedEntityName, personEntity, personWorldKey } from '@suzu-memory/core';
 import { anchorExtractionPerson } from './person-model.mjs';
 
 const personal = new Set(['user', 'agent', 'other']);
+const realWorldKey = personWorldKey({});
 const personalMention = entity => ['person', 'agent'].includes(entity.kind);
 const idFor = (...parts) => 'entity-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 
@@ -38,6 +40,9 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     entityScopes: candidates.map(candidate => candidate.entityScope).filter(Boolean) }) : [];
   const nonPersonBindings = new Map(persisted.map(({ scope, ref, entity }) => [scope + ':' + ref, entity]));
   const actors = new Map(), usedByScope = new Map(), declarationsByScope = new Map();
+  const actorKey = (role, key) => role + '\u001f' + key;
+  const byActor = new Map(participants.map(person => [actorKey(person.actorRole, person.actorKey), person]));
+  const actorsByWorld = new Map();
   for (const candidate of candidates) {
     const declarations = declarationsByScope.get(candidate.entityScope) || new Map();
     for (const mention of candidate.entityMentions || []) if (!personalMention(mention)) declarations.set(mention.ref, mention);
@@ -47,13 +52,27 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     if (!usedByScope.has(binding.scope)) usedByScope.set(binding.scope, new Set());
     usedByScope.get(binding.scope).add(binding.entity.id);
   }
-  const actorEntity = (role, key, name) => {
+  const actorEntity = (role, key, name, world) => {
     if (!personal.has(role) || !key || !name) return null;
-    const cacheKey = role + '\u001f' + key;
+    const participant = byActor.get(actorKey(role, key));
+    const scope = participant && world;
+    const cacheKey = JSON.stringify([role, key, scope && personWorldKey(scope)]);
     if (!actors.has(cacheKey)) {
-      const participant = participants.find(person => person.actorRole === role && person.actorKey === key);
-      const entity = repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key,
-        displayName: participant?.name || name, provenance: 'extraction-reference' }).entity;
+      const displayName = participant?.name || name;
+      let entity;
+      if (scope) {
+        const existing = boundActorEntity(repository, agentId, role, key, scope);
+        const canonicalName = normalizedEntityName(displayName);
+        entity = existing?.canonical_name === canonicalName ? existing : repository.upsertEntity({
+          id: existing?.id || actorEntityId(agentId, role, key, scope), agentId,
+          kind: existing?.kind || (role === 'agent' ? 'agent' : 'person'), canonicalName,
+          metadata: { actorRole: role, actorKey: key, world: scope },
+        });
+        if (existing && entity !== existing) repository.queuePersonProjection({ agentId, entityId: entity.id });
+      } else {
+        entity = repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key,
+          displayName, provenance: 'extraction-reference' }).entity;
+      }
       actors.set(cacheKey, entity);
     }
     return actors.get(cacheKey);
@@ -65,6 +84,9 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     const reserved = usedByScope.get(namespace);
     const nonPersonRefs = {};
     const messages = candidate.sourceRefs.map(ref => sourceByRef.get(ref)?.message).filter(Boolean);
+    const worldKey = personWorldKey(world);
+    const actorWorld = worldKey !== realWorldKey && messages.some(message => personWorldKey(message) === worldKey)
+      ? memoryWorldScope(world) : null;
     for (let mention of candidate.entityMentions || []) {
       let entity;
       if (personalMention(mention)) {
@@ -116,7 +138,7 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
           displayName: name, provenance: 'extraction-entity-reference' });
         return { role: 'other', key: actorKey, entity: declared };
       }
-      const entity = actorEntity(role, key, name);
+      const entity = actorEntity(role, key, name, actorWorld);
       if (entity) linked.add(entity.id);
       return { role, key, entity };
     }
@@ -145,9 +167,13 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     for (const { entity_id: id } of Object.values(candidate.personSpans || {}).flat()) {
       let entity = personEntity(repository, agentId, id, world);
       if (!entity) {
-        const host = participants.find(person => actorEntityId(agentId, person.actorRole, person.actorKey) === id);
+        const key = personWorldKey(actorWorld || {});
+        if (!actorsByWorld.has(key)) actorsByWorld.set(key, new Map(participants.map(person => [
+          actorEntityId(agentId, person.actorRole, person.actorKey, actorWorld), person,
+        ])));
+        const host = actorsByWorld.get(key).get(id);
         if (host) {
-          actorEntity(host.actorRole, host.actorKey, host.name);
+          actorEntity(host.actorRole, host.actorKey, host.name, actorWorld);
           entity = personEntity(repository, agentId, id, world);
         }
       }

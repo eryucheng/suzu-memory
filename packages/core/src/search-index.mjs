@@ -1,4 +1,5 @@
 import { entityLabelKey, entityLabelOccurs } from './entity-identity.mjs';
+import { legacyGoalCalendarDate } from './calendar-time.mjs';
 import { readReportedStateDraft } from './reported-state-policy.mjs';
 
 export function normalizedSearchDocument(value) {
@@ -76,10 +77,10 @@ export function memoryIdentitySearchLabels(memory) {
 export function buildMemorySearchDocument(memory, { content = memory.content, conceptLabels = [] } = {}) {
   const title = String(memory.title || '').trim();
   const body = String(content || '').trim();
-  const { goalClaim, identityClaim, relationshipView } = readReportedStateDraft(memory);
+  const { identityClaim, relationshipView } = readReportedStateDraft(memory);
   const identity = searchableIdentity(memory, identityClaim);
   const labels = [...conceptLabels];
-  if (goalClaim) labels.push(goalClaim.timeReference, goalClaim.deadlineDate);
+  if (memory.state_family === 'goal') labels.push(memory.event_date, legacyGoalCalendarDate(memory));
   if (identity) labels.push(...(identitySearchLabels[identity.identityField] || []), identity.scope?.valueScope);
   if (memory.state_family === 'relationship') {
     const dimension = relationshipView?.relationType || memory.metadata?.stateTarget?.relationshipDimension;

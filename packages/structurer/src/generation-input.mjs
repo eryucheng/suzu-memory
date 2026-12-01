@@ -70,8 +70,6 @@ function sharedMaterialFirst({ memories, sourceRecords = [], ...context }, share
   };
 }
 
-export const SHARED_ORGANIZATION_MATERIAL = '顶层 memories 是本批待整理的记忆，historicalMaterial.memories 是历史参考。两部分的 sourceRecords 按引用 ID 合用。';
-
 function localizeTimestamps(material, timeZone) {
   const { historicalMaterial = {} } = material;
   const memories = [...material.memories, ...(historicalMaterial.memories || []), ...(material.candidateContainers || [])];
@@ -101,7 +99,7 @@ function compactRows(material) {
 export function withGenerationReferences(request, { historicalPrefix = false, sharedNewFirst = false, selectionInBody = false } = {}) {
   const rawMaterial = JSON.parse(request.input);
   const { memories, candidateContainers, sourceRecords } = rawMaterial;
-  const personModel = request.buildPersonModel?.([...memories, ...(candidateContainers || [])], sourceRecords);
+  const personModel = request.buildPersonModel?.([...memories, ...(candidateContainers || [])], sourceRecords, request.promptLanguage);
   const material = personModel ? {
     ...rawMaterial, ...(sourceRecords && { sourceRecords: sourceRecords.map(row => personModel.source(row)) }), memories: memories.map(row => personModel.row(row.id)),
     ...(candidateContainers && { candidateContainers: candidateContainers.map(row => personModel.row(row.id)) }),

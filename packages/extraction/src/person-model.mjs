@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import { actorEntityId, createPersonModelCodec, createPersonFactView, listPersonFacts, personEntity, personWorldKey,
   boundActorEntity, entityLabelKey, entityLabelMatches, entityNameKey, extractedMemoryWorld, memoryWorldScope,
   KINSHIP_ROLE_ALIASES, personNameTerms, mergePersonModelTables, normalizePersonText, decodePersonText, encodePersonText } from '@suzu-memory/core';
-import { resolveExtractionSpeaker } from './participant-identity.mjs';
+import { collectExtractionActors, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { extractionRelationshipComparison, readExtractionRelationships } from './relationship-judgment.mjs';
 
 const real = { reality: 'real' };
+const realWorldKey = personWorldKey(real);
 const roles = { agent: '助手', user: '用户', other: '人物' };
 function addNamedPerson(names, name, id) {
   const label = entityLabelKey(name);
@@ -58,25 +59,42 @@ function messagePeople(repository, agentId, message, holder) {
     [...ids].map(entityId => ({ start, end, entityId, groundedRole: groundedRole && ids.size === 1 }))) };
 }
 
-export function createExtractionPersonModel(repository, agentId, messages, participants, readEntityHints) {
+export function createExtractionPersonModel(repository, agentId, messages, participants, readEntityHints, language) {
   const unboundPeople = new Map(), actors = new Map(), mentions = new Map(), worlds = new Map();
+  const worldActors = new Map(), mentionsByWindow = new Map();
   const hintsByMessage = new Map(), observedNames = new Map(), hintMemoryIds = new Set(), namesByMessage = new Map();
   const include = (world, id) => {
     const key = personWorldKey(world);
     if (!worlds.has(key)) worlds.set(key, { id: key, world, entityIds: new Set() });
     worlds.get(key).entityIds.add(id);
   };
-  for (const person of participants) {
-    const bound = repository && boundActorEntity(repository, agentId, person.actorRole, person.actorKey, real);
-    const id = bound?.id || actorEntityId(agentId, person.actorRole, person.actorKey);
-    actors.set(id, person);
-    if (!bound) unboundPeople.set(id, { name: person.name, role: roles[person.actorRole] });
-    include(real, id);
+  const groupedMessages = Map.groupBy(messages, personWorldKey);
+  if (!groupedMessages.size) groupedMessages.set(realWorldKey, []);
+  const owner = participants.find(person => person.actorRole === 'agent');
+  const user = participants.find(person => person.actorRole === 'user');
+  const actorKey = person => person.actorRole + '\u001f' + person.actorKey;
+  const byActor = new Map(participants.map(person => [actorKey(person), person]));
+  for (const [key, records] of groupedMessages) {
+    const world = records.length ? memoryWorldScope(records[0]) : real;
+    const members = groupedMessages.size === 1 ? participants : collectExtractionActors(records, {
+      agentId, companionId: owner?.actorKey, companionName: owner?.name, primaryUserId: user?.actorKey, primaryUserName: user?.name,
+    }).map(person => byActor.get(actorKey(person))).filter(Boolean);
+    const local = new Map();
+    worldActors.set(key, local);
+    for (const person of members) {
+      const { actorRole, actorKey } = person;
+      const bound = repository && boundActorEntity(repository, agentId, actorRole, actorKey, world);
+      const id = bound?.id || actorEntityId(agentId, actorRole, actorKey, world);
+      local.set(person, id);
+      actors.set(id, person);
+      if (!bound) unboundPeople.set(id, { name: person.name, role: roles[actorRole], metadata: { world } });
+      include(world, id);
+    }
   }
   for (const message of messages) if (repository) {
     const speaker = resolveExtractionSpeaker(message, participants);
-    const holder = speaker && [...actors].find(([, person]) => person === speaker)?.[0];
     const world = memoryWorldScope(message);
+    const holder = worldActors.get(personWorldKey(world))?.get(speaker);
     const { matches, names, nameEvidence } = messagePeople(repository, agentId, message, holder);
     for (const match of matches) include(world, match.entityId);
     for (const id of nameEvidence) hintMemoryIds.add(id);
@@ -92,20 +110,34 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
       for (const id of memoryIds) hintMemoryIds.add(id);
     }
     mentions.set(message, matches);
+    const window = message.archiveWindowId || '';
+    if (!mentionsByWindow.has(window)) mentionsByWindow.set(window, new Set());
+    for (const { entityId } of matches) mentionsByWindow.get(window).add(entityId);
     namesByMessage.set(message, names);
   }
-  const model = createPersonModelCodec({ repository, agentId, groups: [...worlds.values()], unboundPeople });
+  const model = createPersonModelCodec({ repository, agentId, groups: [...worlds.values()], unboundPeople, language });
   const scope = (candidate, evidence) => {
     const world = extractedMemoryWorld(candidate, evidence[0]);
     const key = personWorldKey(world);
     const allowed = worlds.get(key)?.entityIds || [];
-    const windowIds = new Set(evidence.map(message => message.archiveWindowId || ''));
-    const inWindow = new Set(messages.filter(message => windowIds.has(message.archiveWindowId || '')).flatMap(message =>
-      (mentions.get(message) || []).map(item => item.entityId)));
-    const entityIds = [...allowed].filter(id => actors.has(id) || inWindow.has(id));
-    return createPersonModelCodec({ repository, agentId, world, entityIds, unboundPeople, references: model.references });
+    const windowIds = [...new Set(evidence.map(message => message.archiveWindowId || ''))];
+    const entityIds = [...allowed].filter(id => actors.has(id) || windowIds.some(window => mentionsByWindow.get(window)?.has(id)));
+    return createPersonModelCodec({ repository, agentId, world, entityIds, unboundPeople, references: model.references, language });
   };
   const byRef = new Map([...model.references].map(([id, ref]) => [ref, id]));
+  const bySource = new Map(messages.map(message => [message.memoryRef, message]));
+  let previousActors;
+  const referenceFor = (id, world) => {
+    const direct = model.references.get(id);
+    const key = world && personWorldKey(world);
+    if (!key || key === realWorldKey) return direct;
+    // Archived repair drafts can carry the original host ID from before actors were scoped by world.
+    previousActors ??= new Map(participants.map(person => [
+      (repository && boundActorEntity(repository, agentId, person.actorRole, person.actorKey, real))?.id
+        || actorEntityId(agentId, person.actorRole, person.actorKey), person,
+    ]));
+    return model.references.get(worldActors.get(key)?.get(previousActors.get(id))) || direct;
+  };
   let comparisonsByWindow;
   const emptyComparisons = new Map();
   const relationshipComparisons = (windowId = '') => {
@@ -152,7 +184,7 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
     if (labels && names) for (const name of names) if (!labels.includes(name)) labels.push(name);
     if (labels && world.reality !== 'real') labels.push([world.reality, world.worldId, world.worldFrame].join('/'));
   }
-  return { ...table, scope, hintsByMessage, hintMemoryIds, relationshipComparisons,
+  return { ...table, scope, hintsByMessage, hintMemoryIds, relationshipComparisons, language,
     sameNameCandidates(messages) {
       return messages.flatMap(message => [...(namesByMessage.get(message) || [])].flatMap(([name, ids]) => {
         if (ids.size < 2) return [];
@@ -162,17 +194,25 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
       }));
     },
     entityId: ref => byRef.get(ref),
-    encodeDraftText: value => encodePersonText(value, id => model.references.get(id)),
+    draftWorld(memory) {
+      const ref = memory.sourceRefs?.[0] || memory.evidence?.[0] || memory.evidence?.primary;
+      const source = ref && bySource.get(String(ref).split('.')[0]);
+      return source && extractedMemoryWorld(memory, source);
+    },
+    encodeDraftText: (value, world) => encodePersonText(value, id => referenceFor(id, world)),
     decodeDraftText: text => decodePersonText(text, ref => byRef.get(ref)),
-    referenceFor: id => model.references.get(id),
-    reference(person) { return model.references.get([...actors].find(([, actor]) => actor === person)?.[0]); },
+    referenceFor,
+    reference(person, message) {
+      if (message) return model.references.get(worldActors.get(personWorldKey(message))?.get(person));
+      return [...worldActors.values()].map(group => model.references.get(group.get(person))).filter(Boolean).join('、');
+    },
     actor(ref) {
       const id = byRef.get(ref);
       const host = actors.get(id);
       const entity = id && repository && personEntity(repository, agentId, id);
       if (host) return { role: host.actorRole, key: host.actorKey, name: host.name, status: 'bound', entityId: id };
       if (entity) return { role: 'other', key: 'entity:' + id, name: entity.canonical_name, status: 'bound', entityId: id };
-      throw new RangeError('未知人物引用。');
+      throw new RangeError(language === 'en' ? 'Unknown person reference. Use this request’s people table.' : '未知人物引用。');
     },
     anchor(message, start, end, world) {
       const id = mentions.get(message)?.find(match => match.groundedRole && match.start === start && match.end === end)?.entityId;
@@ -185,10 +225,10 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
 const draftTextFields = new Set(['title', 'content', 'label', 'key', 'value', 'scope']);
 
 export function mapExtractionDraft(draft, model, { toWire = false } = {}) {
-  const map = (value, key) => {
+  const map = (value, key, world) => {
     if (draftTextFields.has(key)) {
       if (toWire && typeof value === 'object' && value?.personSpans) {
-        try { return model.encodeDraftText(value); } catch { return value.text; }
+        try { return model.encodeDraftText(value, world); } catch { return value.text; }
       }
       if (!toWire && typeof value === 'string') {
         try {
@@ -197,17 +237,17 @@ export function mapExtractionDraft(draft, model, { toWire = false } = {}) {
         } catch { return ''; }
       }
     }
-    if (Array.isArray(value)) return value.map(item => map(item, key));
+    if (Array.isArray(value)) return value.map(item => map(item, key, toWire && key === 'memories' ? model.draftWorld(item) : world));
     if (!value || typeof value !== 'object') return value;
     if (toWire && typeof value.entityId === 'string' && Object.keys(value).length === 1) {
-      const ref = model.referenceFor(value.entityId);
-      return ref ? { ref } : { name: '身份待确认' };
+      const ref = model.referenceFor(value.entityId, world);
+      return ref ? { ref } : { name: model.language === 'en' ? 'Unresolved person' : '身份待确认' };
     }
     if (!toWire && /^P[1-9][0-9]*$/u.test(value.ref || '') && Object.keys(value).length === 1) {
       const entityId = model?.entityId(value.ref);
-      return entityId ? { entityId } : { name: '身份待确认' };
+      return entityId ? { entityId } : { name: model?.language === 'zh' ? '身份待确认' : 'Unresolved person' };
     }
-    return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, map(item, field)]));
+    return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, map(item, field, world)]));
   };
   return map(draft);
 }
@@ -223,11 +263,14 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
   const mentions = label => eligible.flatMap(message =>
     [...entityLabelMatches(String(message.text), label)].map(range => ({ message, ...range })));
   const label = evidence?.quote || labels.find(label => mentions(label).length);
+  const english = personModel?.language === 'en';
   if (!label || !labels.some(name => [...entityLabelMatches(entityLabelKey(label), entityLabelKey(name))].length)) {
-    throw new RangeError('人物声明的原话锚点应对应姓名或称谓。');
+    throw new RangeError(english ? 'The person’s quoted anchor must match their name or form of address.' : '人物声明的原话锚点应对应姓名或称谓。');
   }
   const occurrences = mentions(label);
-  if (!occurrences.length || evidence && occurrences.length !== 1) throw new RangeError('人物声明缺少可定位的原话锚点。');
+  if (!occurrences.length || evidence && occurrences.length !== 1) {
+    throw new RangeError(english ? 'The person’s quoted anchor must be locatable in the cited evidence.' : '人物声明缺少可定位的原话锚点。');
+  }
   const [{ message, start, end }] = occurrences;
   const world = extractedMemoryWorld(candidate, message);
   const known = personModel?.anchor(message, start, end, world);

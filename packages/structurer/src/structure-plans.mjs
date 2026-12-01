@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { readOrganizationInput, selectOrganizationInput, assertOrganizationInputCurrent, proposeMemoryStructure,
   OrganizationCandidateError, eventSourceMaterial,
@@ -8,14 +7,15 @@ import { buildStructureSnapshot } from './snapshot.mjs';
 import { canProposeStructure, enforceStructureCandidatePolicy, deriveEpisodeBoundary } from './policy.mjs';
 import { MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, parseStructureGeneration, proposalSchemaForLimit,
   withStructureModelOutput, buildStructureGenerationInput } from './prompt.mjs';
-import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText } from './generation-input.mjs';
+import { organizationLanguage, organizationPromptResource, sharedOrganizationMaterialInstruction } from './organization-language.mjs';
 import { organizationRejection } from './rejection.mjs';
 import { recordUsage } from './service.mjs';
 import { generatePlannedStructureSummaries } from './summary-service.mjs';
 
 const unique = values => [...new Set(values.filter(Boolean))];
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 24);
-const prompt = fs.readFileSync(new URL('../resources/membership-system-prompt.md', import.meta.url), 'utf8').trim();
+const prompt = organizationPromptResource('membership-system-prompt');
 
 function plannedContainer(repository, group) {
   const memory = repository.getMemory(group.memberIds[0]);
@@ -29,7 +29,7 @@ function plannedContainer(repository, group) {
 
 export function prepareStructureMemberships({ repository, agentId, memoryIds, batchId, structurePlans,
   nearbyContainerIds = [], snapshotOptions = {}, generator, maximumProposals, sharedNewFirst = true,
-  maximumRequestCharacters }) {
+  maximumRequestCharacters, promptLanguage }) {
   const snapshot = buildStructureSnapshot({ repository, agentId, memoryIds, batchId, nearbyContainerIds,
     maxSnapshotChars: Infinity, ...snapshotOptions });
   const originals = snapshot.candidateContainers;
@@ -52,9 +52,12 @@ export function prepareStructureMemberships({ repository, agentId, memoryIds, ba
     : proposalSchemaForLimit(MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, maximumProposals);
   if (maximumProposals === 0 || !canProposeStructure(snapshot)) return { snapshot, inputVersion, request: null };
   const historicalPrefix = Boolean(snapshot.retrospectiveContext);
+  promptLanguage ??= organizationLanguage(snapshot.currentMemories, snapshot.retrospectiveContext);
+  const systemPrompt = [...(historicalPrefix ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []),
+    prompt(promptLanguage)].join('\n\n');
   const request = withGenerationReferences(withStructureModelOutput({ schemaName: 'memory-structure-memberships-v1',
-    schema, systemPrompt: historicalPrefix ? `${SHARED_ORGANIZATION_MATERIAL}\n\n${prompt}` : prompt,
-    buildPersonModel: (records, sourceRows) => createMemoryPersonModel(repository, agentId, records, { sourceRows }),
+    schema, systemPrompt, promptLanguage,
+    buildPersonModel: (records, sourceRows, language) => createMemoryPersonModel(repository, agentId, records, { sourceRows, language }),
     input: buildStructureGenerationInput(snapshot), ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}) }),
     { selectionInBody: true, historicalPrefix, sharedNewFirst });
   return { snapshot, inputVersion, ...prepareGenerationRequest(request, maximumRequestCharacters, generator) };

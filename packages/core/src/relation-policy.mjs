@@ -1,5 +1,5 @@
 import { normalizePersonText } from './person-text.mjs';
-import { personEntity } from './person-storage.mjs';
+import { personEntity, storedPersonText } from './person-storage.mjs';
 import { createHash } from "node:crypto";
 import { memoryWorldsCompatible } from './ontology.mjs';
 import { OrganizationCandidateError, OrganizationInputChangedError } from './organization-error.mjs';
@@ -245,8 +245,9 @@ export function materializeMemoryRelationProposal(repository, { agentId, proposa
     if (!relationProposalInputIsCurrent(repository, proposal)) throw new OrganizationInputChangedError();
     const candidate = normalizeCandidate(repository, { agentId: proposal.agent_id, relation: proposal.relation,
       fromMemoryId: proposal.from_memory_id, toMemoryId: proposal.to_memory_id,
-      evidenceSourceIds: proposal.evidence.map(source => source.id), rationale: proposal.rationale, scope: proposal.metadata?.scope,
-      ...(proposal.metadata?.personSpans && { personSpans: proposal.metadata.personSpans }) });
+      evidenceSourceIds: proposal.evidence.map(source => source.id),
+      rationale: storedPersonText(proposal.rationale, proposal.metadata?.personSpans?.rationale),
+      scope: storedPersonText(proposal.metadata?.scope, proposal.metadata?.personSpans?.scope) });
     const withdrawn = findWithdrawnRelation(repository, candidate);
     if (withdrawn) return { status: 'retired', edge: null,
       proposal: repository.resolveRelationProposal({ agentId: proposal.agent_id, proposalId: proposal.id,

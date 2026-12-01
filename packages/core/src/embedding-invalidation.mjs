@@ -19,6 +19,18 @@ export function enqueueMemoryEmbeddingRefresh(repository, memories) {
   });
 }
 
+export function withParticipantIndexUpdate(repository, agentId, entityId, mutation) {
+  if (!repository.personStorageEnabled()) return mutation();
+  const ids = repository.database.prepare(`SELECT DISTINCT memory_id FROM memory_person_spans
+    WHERE agent_id=? AND entity_id=?`).all(agentId, entityId).map(row => row.memory_id);
+  if (!ids.length) return mutation();
+  return withEmbeddingInputMutation(repository, ids, () => {
+    const result = mutation();
+    for (const id of ids) repository.syncSearch(id);
+    return result;
+  });
+}
+
 // Compare the same projection on both sides of a write. A stored row may
 // have been produced by an older template and is valid until its inputs move.
 export function withEmbeddingInputMutation(repository, memoryIds, mutation, { utteranceNeighbors = false, trackRemovals = false } = {}) {

@@ -2,7 +2,7 @@ import { memoryWorldScope, memoryWorldsCompatible } from './ontology.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { createHash } from "node:crypto";
 import { assertEventSourceExecutionCurrent, executionEventSourceView } from "./event-source-execution.mjs";
-import { modelCalendarFields } from './calendar-time.mjs';
+import { eventCalendarRange, legacyGoalCalendarDate, modelCalendarFields } from './calendar-time.mjs';
 import { updateAssociationGraph } from './association-graph.mjs';
 import { ROOT_STATE_SCOPE_KEY } from './state-scope.mjs';
 import { reconcileReportedStateEvidence, suspendUnsupportedReportedState } from './reported-state-evidence.mjs';
@@ -363,7 +363,7 @@ function actorRoles(proposal, { provisional = false } = {}) {
   return roles;
 }
 
-function reportedStateContent(repository, proposal, evidence, semantic) {
+function reportedStateContent(repository, proposal, evidence, semantic, title) {
   if (isVersionedReportedGoalProgress(proposal)) {
     const text = clean(proposal.draft.goalClaim.text);
     const judgment = evidence.observation.payload?.stateJudgment;
@@ -371,15 +371,13 @@ function reportedStateContent(repository, proposal, evidence, semantic) {
   }
   const values = proposal.state_family === "identity" ? proposal.draft?.identityClaim?.values : null;
   if (values?.length > 1 || values?.some(item => item.valuePersonSpans?.length || item.scopePersonSpans?.length)) {
-    const heading = [clean(proposal.metadata?.target?.subjectLabel), clean(proposal.metadata?.target?.stateLabel)]
-      .filter(Boolean).join(" · ");
     const items = values.flatMap(item => {
       const value = storedPersonText(clean(item.valueText), item.valuePersonSpans);
       const scope = clean(item.valueScope);
       if (scope) return [joinPersonText([value, ' (', storedPersonText(scope, item.scopePersonSpans), ')'])];
       return clean(item.valueText) ? [value] : [];
     });
-    return joinPersonText([heading + '：\n', joinPersonText(items, '; ')]);
+    return joinPersonText([title, ':\n', joinPersonText(items, '; ')]);
   }
   if (semantic) return semantic.content;
   const statements = new Map();
@@ -393,10 +391,20 @@ function reportedStateContent(repository, proposal, evidence, semantic) {
     : stateMemoryText(repository, evidence.detail.memory, 'content', evidence.contentSnapshot, evidence.detail.personSpans?.content);
 }
 
-function stateCalendarMetadata(semantic, evidence) {
-  const hasEventTime = semantic && (semantic.event_date || semantic.event_start || semantic.event_end);
-  return hasEventTime ? modelCalendarFields(semantic, [])
-    : modelCalendarFields(evidence.detail.memory, [], evidence.detail.sources);
+const hasEventTime = memory => memory && (memory.event_date || memory.event_start || memory.event_end || eventCalendarRange(memory));
+
+function reportedStateCalendar(proposal, semantic, previous, evidence) {
+  const priorTime = isVersionedReportedGoalProgress(proposal) ? previous : null;
+  const calendar = hasEventTime(semantic) ? semantic : hasEventTime(priorTime) ? priorTime : semantic;
+  const eventDate = calendar?.event_date || (!hasEventTime(calendar) && legacyGoalCalendarDate(priorTime)) || null;
+  const eventTimeRange = eventCalendarRange(calendar);
+  const eventTimeSourceId = calendar?.metadata?.eventTimeSourceId;
+  return {
+    eventDate, eventStart: calendar?.event_start || null, eventEnd: calendar?.event_end || null,
+    metadata: eventDate || hasEventTime(calendar) ? {
+      ...(eventTimeSourceId && { eventTimeSourceId }), ...(eventTimeRange && { eventTimeRange }),
+    } : modelCalendarFields(evidence.detail.memory, [], evidence.detail.sources),
+  };
 }
 
 function statePersonText(repository, proposal, memory, field, text) {
@@ -447,13 +455,16 @@ function materializeState(repository, proposal, evidence) {
   const stateLabel = clean(proposal.metadata?.target?.stateLabel);
   const semantic = readStateAnalysisSemanticMemory(repository, proposal);
   const extracted = readStateObservationExtractionFields(repository, evidence.observation);
+  const previous = isVersionedReportedGoalProgress(proposal) ? repository.getMemory(proposal.previousMemoryId) : null;
+  const { metadata: calendarMetadata, ...calendar } = reportedStateCalendar(proposal, semantic, previous, evidence);
+  const title = statePersonText(repository, proposal, semantic, 'title', semantic?.title ?? stateLabel);
   return repository.upsertMemory({
     id: memoryId,
     agentId: proposal.agent_id,
     kind: proposal.proposed_kind,
     layer: memoryLayer(proposal.state_family),
-    title: statePersonText(repository, proposal, semantic, 'title', semantic?.title ?? stateLabel),
-    content: statePersonText(repository, proposal, semantic || pending, 'content', reportedStateContent(repository, proposal, evidence, semantic)),
+    title,
+    content: statePersonText(repository, proposal, semantic || pending, 'content', reportedStateContent(repository, proposal, evidence, semantic, title)),
     subjectRole: proposal.subject_role,
     subjectKey: proposal.subject_key,
     canonicalKey: proposal.canonical_key,
@@ -467,9 +478,7 @@ function materializeState(repository, proposal, evidence) {
     revisionAction: proposal.action === 'dispute' ? 'contradict' : ["create", "add_scoped_exception"].includes(proposal.action)
       ? "add"
       : "update",
-    eventDate: semantic?.event_date || null,
-    eventStart: semantic?.event_start || null,
-    eventEnd: semantic?.event_end || null,
+    ...calendar,
     knownAt: semantic?.known_at || evidence.detail.memory.known_at || evidence.observation.observed_at,
     validFrom: validityStart,
     validTo: referenced ? pending.valid_to : null,
@@ -480,8 +489,7 @@ function materializeState(repository, proposal, evidence) {
     metadata: {
       reportedStateProposalId: proposal.id,
       ...(proposal.action === 'dispute' && { memoryDisputeSide: true }),
-      ...stateCalendarMetadata(semantic, evidence),
-      ...extracted.metadata,
+      ...calendarMetadata,
       reportedStateAction: proposal.action,
       reportedStateReviewVersion: proposal.review_version,
       reportedStateInputHash: proposal.input_hash,
@@ -531,6 +539,10 @@ function attachSelectedEvidence(repository, proposal, targetMemory, evidence, {
     ? repository.listMemorySources(targetMemory.id).map(source => source.id) : []);
   const linkedSource = relationshipConfirmation && repository.database.prepare(`SELECT 1 FROM memory_sources AS link
     WHERE memory_id = ? AND source_id = ? AND ${reportedStateEvidenceAvailable('link')} LIMIT 1`);
+  const dateSource = targetMemory.metadata?.eventTimeSourceId;
+  if (isVersionedReportedGoalProgress(proposal) && dateSource && !proposal.draft.evidenceSourceIds?.includes(dateSource)) {
+    repository.linkSource(targetMemory.id, dateSource, 'calendar', { provenance: stateEvidenceProvenance(proposal, provisional) });
+  }
   for (const contribution of evidence.contributions || [evidence]) {
     if (existingObservations.has(contribution.observation.id)) continue;
     const sourceById = new Map(contribution.detail.sources.map((source) => [source.id, source]));
@@ -851,13 +863,15 @@ export function materializeReportedStateProposal(repository, { agentId, proposal
     }
     const semantic = readStateAnalysisSemanticMemory(repository, proposal);
     const extracted = readStateObservationExtractionFields(repository, evidence.observation);
+    const { metadata: calendarMetadata, ...calendar } = reportedStateCalendar(proposal, semantic, previous, evidence);
+    const title = statePersonText(repository, proposal, semantic || previous, 'title',
+      semantic?.title ?? (clean(proposal.metadata?.target?.stateLabel) || previous?.title || ""));
     const memory = repository.upsertMemory({
       id: provisionalStateId(proposal), agentId: proposal.agent_id,
       kind: proposal.proposed_kind || previous?.kind,
       layer: "provisional", status: "archived",
-      title: statePersonText(repository, proposal, semantic || previous, 'title',
-        semantic?.title ?? (clean(proposal.metadata?.target?.stateLabel) || previous?.title || "")),
-      content: statePersonText(repository, proposal, semantic, 'content', reportedStateContent(repository, proposal, evidence, semantic)),
+      title,
+      content: statePersonText(repository, proposal, semantic, 'content', reportedStateContent(repository, proposal, evidence, semantic, title)),
       subjectRole: proposal.subject_role, subjectKey: proposal.subject_key,
       canonicalKey: proposal.canonical_key, evidenceMode: "explicit",
       ...reportedProposalWorld(repository, proposal),
@@ -865,17 +879,14 @@ export function materializeReportedStateProposal(repository, { agentId, proposal
       stateScopeKey: proposal.proposed_scope_key,
       statePhase: terminal?.statePhase || proposal.state_phase || previous?.state_phase,
       temporalState: terminal?.temporalState || proposal.temporal_state || previous?.temporal_state,
-      eventDate: semantic?.event_date || null,
-      eventStart: semantic?.event_start || null,
-      eventEnd: semantic?.event_end || null,
+      ...calendar,
       knownAt: semantic?.known_at || evidence.detail.memory.known_at || evidence.observation.observed_at,
       validFrom: proposal.draft?.validFrom || evidence.observation.observed_at,
       confidence: bounded(evidence.observation.confidence, 0.75), importance: extracted.importance ?? 0.6,
       actorRoles: actorRoles({ ...proposal, proposed_kind: proposal.proposed_kind || previous?.kind }, { provisional: true }),
       metadata: {
         provisional: true, reviewState: "pending", epistemicStatus: "reported_state",
-        ...stateCalendarMetadata(semantic, evidence),
-        ...extracted.metadata,
+        ...calendarMetadata,
         reportedStateProposalId: proposal.id, reportedStateAction: proposal.action,
         reportedStatePreviousMemoryId: proposal.previousMemoryId,
         reportedStateDraft: publishedStateDraft(proposal),

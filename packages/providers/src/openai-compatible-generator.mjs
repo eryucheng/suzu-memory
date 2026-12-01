@@ -41,17 +41,19 @@ function jsonText(value) {
   return clean(value).replace(/^\uFEFF/u, '').replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '').trim();
 }
 
-function parseJsonContent(value) {
+function parseJsonContent(value, english) {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   const text = jsonText(value);
-  if (!text) throw Object.assign(new Error('记忆处理 API 没有返回结构化内容。'),
+  if (!text) throw Object.assign(new Error(english ? 'The memory provider returned no structured content.' : '记忆处理 API 没有返回结构化内容。'),
     { code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT' });
   try {
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('顶层必须是 JSON 对象');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(english ? 'The response must be a JSON object.' : '顶层必须是 JSON 对象');
+    }
     return parsed;
   } catch (cause) {
-    const error = new Error('记忆处理 API 返回的不是有效 JSON：' + cause.message, { cause });
+    const error = new Error((english ? 'The memory provider did not return valid JSON: ' : '记忆处理 API 返回的不是有效 JSON：') + cause.message, { cause });
     error.code = 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT';
     Object.defineProperty(error, 'rawOutput', { value });
     throw error;
@@ -118,8 +120,10 @@ export function createOpenAiCompatibleStructuredGenerator({
   delete extraBody.tool_choice;
   delete extraBody.response_format;
 
-  const buildPayload = ({ input, modelInput, systemPrompt, schema, modelSchema, maxOutputTokens: requestOutputLimit } = {}) => {
-    const system = clean(systemPrompt) + '\n\n按以下 JSON Schema 返回一个 JSON 对象：\n' + JSON.stringify(modelSchema ?? schema ?? {});
+  const buildPayload = ({ input, modelInput, systemPrompt, promptLanguage, schema, modelSchema, maxOutputTokens: requestOutputLimit } = {}) => {
+    const schemaInstruction = promptLanguage === 'en'
+      ? 'Return a JSON object using the following JSON Schema:' : '按以下 JSON Schema 返回一个 JSON 对象：';
+    const system = `${clean(systemPrompt)}\n\n${schemaInstruction}\n${JSON.stringify(modelSchema ?? schema ?? {})}`;
     const content = String(modelInput ?? input ?? '');
     const maxTokens = boundedInteger(requestOutputLimit, outputLimit, 1, outputLimit);
     const payload = { ...extraBody, model, temperature: 0, max_tokens: maxTokens };
@@ -129,6 +133,7 @@ export function createOpenAiCompatibleStructuredGenerator({
   };
   const generate = async function generate(request = {}) {
     const { signal, allowPartialOutput } = request;
+    const english = request.promptLanguage === 'en';
     const signals = [signal, getSignal?.()].filter(Boolean);
     const operationSignal = signals.length ? AbortSignal.any(signals) : undefined;
     operationSignal?.throwIfAborted();
@@ -172,7 +177,7 @@ export function createOpenAiCompatibleStructuredGenerator({
       if (['length', 'max_tokens'].includes(finishReason)) {
         if (allowPartialOutput) {
           let output;
-          try { output = parseJsonContent(content); }
+          try { output = parseJsonContent(content, english); }
           catch { output = completedJsonFields(content); }
           if (output) {
             responseInfo.metadata.outputTruncated = true;
@@ -183,7 +188,7 @@ export function createOpenAiCompatibleStructuredGenerator({
           code: 'MAX_TOKENS', diagnostics: { kind: 'output-limit', finishReason, maxOutputTokens: payload.max_tokens },
         });
       }
-      return modelReceipt(request, responseInfo, parseJsonContent(content));
+      return modelReceipt(request, responseInfo, parseJsonContent(content, english));
     } catch (error) {
       Object.assign(error, responseInfo);
       throw error;

@@ -14,6 +14,15 @@ export function eventCalendarRange(record) {
     ? range : null;
 }
 
+export function legacyGoalCalendarDate(record) {
+  if ((record?.state_family ?? record?.stateFamily) !== 'goal') return '';
+  if (record.event_date || record.eventDate || record.event_start || record.eventStart
+    || record.event_end || record.eventEnd || eventCalendarRange(record)) return '';
+  const metadata = record.metadata;
+  const date = (metadata?.reportedStateDraft?.goalClaim ?? metadata?.goalClaim)?.deadlineDate;
+  return isValidCalendarDate(date) ? date : '';
+}
+
 /** Model material must not present internal ordering timestamps as calendar evidence. */
 export function modelCalendarFields(record, fields, sources = []) {
   const ownTimeKnown = sourceCalendarTimeKnown(record);

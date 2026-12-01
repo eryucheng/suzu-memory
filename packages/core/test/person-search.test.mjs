@@ -1,6 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MemoryRepository, listPersonFacts, openMemoryDatabase, searchPersonLexical } from '../src/index.mjs';
+import { MemoryRepository, listPersonFacts, openMemoryDatabase, prepareMemoryEmbeddingDocument,
+  searchPersonLexical, actorEntityId } from '../src/index.mjs';
+
+for (const scope of ['host-bound', 'fictional']) test(`search and embedding documents follow ${scope} participant names`, t => {
+  const database = openMemoryDatabase();
+  t.after(() => database.close());
+  const repo = new MemoryRepository(database);
+  const agentId = 'participants';
+  const world = scope === 'fictional' ? { reality: 'fictional', worldId: 'story', worldFrame: 'fictional' } : {};
+  const actor = (role, key, canonicalName) => scope === 'host-bound'
+    ? repo.ensureActorEntity({ agentId, actorRole: role, actorKey: key, displayName: canonicalName }).entity
+    : repo.upsertEntity({
+    id: actorEntityId(agentId, role, key, world), agentId, kind: role === 'agent' ? 'agent' : 'person',
+    canonicalName, metadata: { actorRole: role, actorKey: key, world },
+  });
+  const nate = actor('agent', 'nate', 'Nate');
+  const joanna = actor('user', 'joanna', 'Joanna');
+  const content = { text: 'Agent gave User a stuffed pup.', personSpans: [
+    { start_utf16: 0, end_utf16: 5, entity_id: nate.id },
+    { start_utf16: 11, end_utf16: 15, entity_id: joanna.id },
+  ] };
+  const memory = repo.upsertMemory({ agentId, kind: 'event', layer: 'episodic', content, ...world });
+  const search = phrase => repo.search(agentId, phrase, { indexedOnly: true, idsOnly: true });
+  const document = prepareMemoryEmbeddingDocument(repo, memory);
+  assert.deepEqual(search('Nate gave Joanna a stuffed pup'), [memory.id]);
+  assert.match(document.text, /Nate gave Joanna a stuffed pup/u);
+  repo.upsertEmbedding({ memoryId: memory.id, model: 'test-vectors', vector: [1, 0], contentHash: document.contentHash });
+
+  actor('agent', 'nate', 'Nathan');
+  assert.deepEqual(search('Nate gave Joanna'), []);
+  assert.deepEqual(search('Nathan gave Joanna'), [memory.id]);
+  assert.match(prepareMemoryEmbeddingDocument(repo, repo.getMemory(memory.id)).text, /Nathan gave Joanna/u);
+  assert.equal(repo.listEmbeddings(agentId, 'test-vectors').length, 0);
+  assert.equal(repo.getMemory(memory.id).content, content.text);
+});
 
 test('person search and reverse lookup reflect source-backed facts and late actor bindings', t => {
   const database = openMemoryDatabase();

@@ -1,8 +1,5 @@
 import { createExtractionEntityBinder } from './entity-bindings.mjs';
 import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   applyMemoryCandidate,
@@ -23,16 +20,7 @@ import {
 } from "./utterance-evidence.mjs";
 import { collectExtractionActors, resolveExtractionActor } from './participant-identity.mjs';
 import { checkExtractionSourceRefs, normalizeExtractionLanguage } from './prompt.mjs';
-import { normalizeExtractionTime } from './temporal-evidence.mjs';
-import { RELATIONSHIP_JUDGMENT_GUIDANCE } from './relationship-judgment.mjs';
-
-const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "system-prompt.md");
-
-export function loadLongTermExtractionSystemPrompt(systemPromptPath = DEFAULT_PROMPT_PATH) {
-  const prompt = fs.readFileSync(systemPromptPath, "utf8").trim();
-  return systemPromptPath === DEFAULT_PROMPT_PATH ? `${prompt}\n\n${RELATIONSHIP_JUDGMENT_GUIDANCE}` : prompt;
-}
+import { sourcedExtractionTime } from './temporal-evidence.mjs';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -805,11 +793,10 @@ function writeLongTermEvidence({
           }, referenced);
           continue;
         }
-        const statedTime = normalizeExtractionTime({
+        const time = sourcedExtractionTime({
           date: generated.eventDate, start: generated.eventStart, end: generated.eventEnd, range: generated.eventTimeRange,
           sourceRef: generated.eventTimeSourceRef,
-        }, timeZone);
-        const time = statedTime?.sourceRef && !generated.sourceRefs.includes(statedTime.sourceRef) ? null : statedTime;
+        }, timeZone, generated, findSourceMessage);
         generated = { ...generated, eventDate: time?.date || '', eventStart: time?.start || '', eventEnd: time?.end || '',
           ...(generated.eventTimeRange ? { eventTimeRange: time?.range || null } : {}),
           ...(generated.eventTimeSourceRef ? { eventTimeSourceRef: time?.sourceRef || '' } : {}) };

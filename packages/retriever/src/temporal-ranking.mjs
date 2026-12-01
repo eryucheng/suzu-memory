@@ -1,4 +1,4 @@
-import { calendarDateKey, eventCalendarRange, isStatefulMemoryKind, readReportedStateDraft, sourceCalendarTimeKnown } from '@suzu-memory/core';
+import { calendarDateKey, eventCalendarRange, isStatefulMemoryKind, legacyGoalCalendarDate, sourceCalendarTimeKnown } from '@suzu-memory/core';
 
 const DAY_MS = 86_400_000;
 const dayNumber = day => Date.parse(`${day}T00:00:00Z`) / DAY_MS;
@@ -12,14 +12,11 @@ export function memoryRecordedCalendarDate(node, timeZone) {
 }
 
 export function memoryCalendarDate(node, timeZone) {
-  const deadline = node.state_family === 'goal'
-    ? calendarDateKey(readReportedStateDraft(node).goalClaim?.deadlineDate, timeZone) : '';
-  if (deadline) return deadline;
-  if (node.metadata?.sourceTimeKnown === false) return '';
+  if (node.metadata?.sourceTimeKnown === false) return legacyGoalCalendarDate(node);
   if (node.kind === 'utterance') return calendarDateKey(node.event_start || node.recorded_at, timeZone);
   const eventDate = calendarDateKey(node.event_date || node.event_start, timeZone);
   if (isState(node)) {
-    return eventDate || memoryRecordedCalendarDate(node, timeZone);
+    return eventDate || legacyGoalCalendarDate(node) || memoryRecordedCalendarDate(node, timeZone);
   }
   return eventDate || (['event', 'episode'].includes(node.kind) ? '' : calendarDateKey(node.known_at || node.recorded_at, timeZone));
 }
@@ -39,10 +36,7 @@ function memoryCalendarExtents(node, timeZone) {
   if (range && !isState(node)) return [range];
   const date = memoryCalendarDate(node, timeZone);
   const dates = new Set([date]);
-  if (isState(node) && node.metadata?.sourceTimeKnown !== false) {
-    dates.add(calendarDateKey(node.event_date || node.event_start, timeZone));
-    dates.add(memoryRecordedCalendarDate(node, timeZone));
-  }
+  if (isState(node)) dates.add(memoryRecordedCalendarDate(node, timeZone));
   return [...(range ? [range] : []), ...[...dates].filter(Boolean).map(point)];
 }
 

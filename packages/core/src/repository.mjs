@@ -18,7 +18,7 @@ import { DEFAULT_MEMORY_TIME_ZONE, deriveEpisodeBoundary, isValidCalendarDate } 
 import { STATE_REPRESENTATION_LAYERS } from './state-read.mjs';
 import { normalizedSearchDocument, removeSearchRows, memoryConceptLabels, buildMemorySearchDocument, withSearchTransaction } from './search-index.mjs';
 import { cachedEmbeddingRows, decodeEmbeddingVector } from './embedding-cache.mjs';
-import { enqueueMemoryEmbeddingRefresh, withEmbeddingInputMutation } from './embedding-invalidation.mjs';
+import { enqueueMemoryEmbeddingRefresh, withEmbeddingInputMutation, withParticipantIndexUpdate } from './embedding-invalidation.mjs';
 import { eventContinuityFingerprint, invalidateEventContinuity, queueEventGoalEvaluations,
   revalidateEventGoalEvaluations, bindEventContradictionRationale } from './event-continuity-policy.mjs';
 import { enqueueStructureSummaryRefresh, finishOrganizationInputMutation } from './organization-invalidation.mjs';
@@ -34,7 +34,7 @@ import { currentEventSourceExecution, executionEventSourceView, assertEventSourc
 import { eventSourceInputEligible } from './event-source-contract.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { actorEntityId, storedPersonText, personEntity, hasPersonStorage, isPersonEntity, memoryTextFields, observedPersonSourceVersion, personFactSourceVersion, readMemoryPersonSpans, REPORTED_COUNTERPART_INDEX,
-  writeMemoryPersonSpans } from './person-storage.mjs';
+  isNamedParticipantRole, projectIndexedParticipantText, worldActorIdentity, writeMemoryPersonSpans } from './person-storage.mjs';
 import { normalizePersonStateDraft, ownsPersonFacts } from './person-facts.mjs';
 import { syncPersonProjection } from './person-projection.mjs';
 
@@ -564,7 +564,12 @@ function stateEvidenceWorldRows({ availableOnly = false } = {}) {
   const inferredWorld = `CASE WHEN observation.state_family='preference'
     AND json_extract(observation.scope_json, '$.currentRepresentationLayer')='inferred'
     THEN json_extract(observation.scope_json, '$.world') END`;
-  return `SELECT observation.*,
+  return `SELECT observation.*, evidence.status AS evidence_memory_status,
+    evidence.recorded_at AS evidence_memory_recorded_at,
+    (SELECT json_group_array(source_id ORDER BY source_id) FROM memory_state_observation_sources
+      WHERE agent_id = observation.agent_id AND observation_id = observation.id) AS source_ids_json,
+    (SELECT json_group_array(analysis_run_id ORDER BY analysis_run_id) FROM memory_state_observation_runs
+      WHERE agent_id = observation.agent_id AND observation_id = observation.id) AS analysis_run_ids_json,
     COALESCE(json_extract(${inferredWorld}, '$.reality'), semantic.reality, evidence.reality) AS evidence_world_reality,
     COALESCE(json_extract(${inferredWorld}, '$.worldId'), semantic.world_id, evidence.world_id) AS evidence_world_id,
     COALESCE(json_extract(${inferredWorld}, '$.worldFrame'), semantic.world_frame, evidence.world_frame) AS evidence_world_frame
@@ -589,14 +594,15 @@ function stateEvidenceWorldRows({ availableOnly = false } = {}) {
   ${availableOnly ? "WHERE observation.lifecycle <> 'current' OR evidence.status <> 'deleted'" : ""}`;
 }
 
-function normalizeStateEvidenceObservation(row, sourceIds = [], analysisRunIds = []) {
+function normalizeStateEvidenceObservation(row) {
   if (!row) return null;
-  const { evidence_world_reality, evidence_world_id, evidence_world_frame, ...stored } = row;
+  const { evidence_world_reality, evidence_world_id, evidence_world_frame, source_ids_json, analysis_run_ids_json,
+    evidence_memory_status, evidence_memory_recorded_at, ...stored } = row;
   return {
     ...stored,
     world: { reality: evidence_world_reality, worldId: evidence_world_id, worldFrame: evidence_world_frame },
-    sourceIds,
-    analysisRunIds,
+    sourceIds: parseJson(source_ids_json, []),
+    analysisRunIds: parseJson(analysis_run_ids_json, []),
     supersedesObservationId: clean(row.supersedes_observation_id),
     confidence: Number(row.confidence),
     scope: parseJson(row.scope_json, {}),
@@ -5050,16 +5056,7 @@ export class MemoryRepository {
     const row = this.database.prepare(`
       SELECT * FROM (${stateEvidenceWorldRows()}) WHERE agent_id = ? AND id = ?
     `).get(normalizedAgentId, normalizedObservationId);
-    if (!row) return null;
-    const sourceIds = this.database.prepare(`
-      SELECT source_id FROM memory_state_observation_sources
-      WHERE agent_id = ? AND observation_id = ? ORDER BY source_id ASC
-    `).all(normalizedAgentId, normalizedObservationId).map((item) => item.source_id);
-    const analysisRunIds = this.database.prepare(`
-      SELECT analysis_run_id FROM memory_state_observation_runs
-      WHERE agent_id = ? AND observation_id = ? ORDER BY analysis_run_id ASC
-    `).all(normalizedAgentId, normalizedObservationId).map((item) => item.analysis_run_id);
-    return normalizeStateEvidenceObservation(row, sourceIds, analysisRunIds);
+    return normalizeStateEvidenceObservation(row);
   }
 
   listStateEvidenceObservations(agentId, {
@@ -5068,6 +5065,8 @@ export class MemoryRepository {
     subjectKey = "",
     canonicalKey = "",
     memoryId = "",
+    memoryIds = null,
+    activeMemory = false,
     world = null,
     qualifications = [],
     lifecycles = ["current"],
@@ -5103,6 +5102,11 @@ export class MemoryRepository {
       clauses.push(`${column} = ?`);
       parameters.push(value);
     }
+    if (memoryIds !== null) {
+      clauses.push('memory_id IN (SELECT value FROM json_each(?))');
+      parameters.push(JSON.stringify(cleanStringList(memoryIds)));
+    }
+    if (activeMemory) clauses.push("evidence_memory_status = 'active'");
     if (normalizedQualifications.length) {
       clauses.push(`qualification IN (${normalizedQualifications.map(() => "?").join(", ")})`);
       parameters.push(...normalizedQualifications);
@@ -5122,11 +5126,14 @@ export class MemoryRepository {
       parameters.push(JSON.stringify([...sourceView.observationIds]));
     }
     const rows = this.database.prepare(`
-      SELECT id FROM (${stateEvidenceWorldRows({ availableOnly: true })})
+      SELECT * FROM (${stateEvidenceWorldRows({ availableOnly: true })})
       WHERE ${clauses.join(" AND ")}
       ORDER BY observed_at DESC, created_at DESC, id DESC LIMIT ?
     `).all(...parameters, limit === Infinity ? -1 : Math.min(1000, Math.max(1, Math.trunc(Number(limit) || 200))));
-    return rows.map((row) => this.getStateEvidenceObservation(normalizedAgentId, row.id));
+    return rows.map(row => ({
+      ...normalizeStateEvidenceObservation(row),
+      ...(activeMemory && { memoryRecordedAt: row.evidence_memory_recorded_at }),
+    }));
   }
 
   withdrawStateEvidenceObservation({ agentId, observationId } = {}) {
@@ -10627,37 +10634,42 @@ export class MemoryRepository {
         ...(existing && entityNameKey(existing.canonical_name) !== canonicalKey ? [existing.canonical_name] : []),
         ...(Array.isArray(aliases) ? aliases : [])].map(normalizedEntityName).filter((alias, index, values) =>
           alias && entityNameKey(alias) !== canonicalKey && values.findIndex(value => entityNameKey(value) === entityNameKey(alias)) === index);
-      const timestamp = nowIso();
-      this.database.prepare(`
-        INSERT INTO entities (
-          id, agent_id, kind, canonical_name, aliases_json,
-          metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          kind = excluded.kind,
-          canonical_name = excluded.canonical_name,
-          aliases_json = excluded.aliases_json,
-          metadata_json = excluded.metadata_json,
-          updated_at = excluded.updated_at
-      `).run(
-        entityId,
-        normalizedAgentId,
-        normalizedKind,
-        storedCanonicalName,
-        json(mergedAliases, []),
-        json({ ...(existing?.metadata || {}), ...metadata }, {}),
-        existing?.created_at || timestamp,
-        timestamp,
-      );
-      this.database.prepare('DELETE FROM entity_names WHERE entity_id = ?').run(entityId);
-      const indexName = this.database.prepare('INSERT INTO entity_names(entity_id, agent_id, kind, name_key) VALUES (?, ?, ?, ?)');
-      for (const key of entityNameKeys({ canonicalName: storedCanonicalName, aliases: mergedAliases })) indexName.run(entityId, normalizedAgentId, normalizedKind, key);
-      if (existing?.kind === 'concept' && (existing.canonical_name !== storedCanonicalName
-        || JSON.stringify(existing.aliases) !== JSON.stringify(mergedAliases))) {
-        const linked = this.database.prepare('SELECT DISTINCT memory_id FROM memory_entities WHERE entity_id=?').all(entityId);
-        for (const row of linked) this.syncSearch(row.memory_id);
-      }
-      return this.getEntity(normalizedAgentId, entityId);
+      const write = () => {
+        const timestamp = nowIso();
+        this.database.prepare(`
+          INSERT INTO entities (
+            id, agent_id, kind, canonical_name, aliases_json,
+            metadata_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            canonical_name = excluded.canonical_name,
+            aliases_json = excluded.aliases_json,
+            metadata_json = excluded.metadata_json,
+            updated_at = excluded.updated_at
+        `).run(
+          entityId,
+          normalizedAgentId,
+          normalizedKind,
+          storedCanonicalName,
+          json(mergedAliases, []),
+          json({ ...(existing?.metadata || {}), ...metadata }, {}),
+          existing?.created_at || timestamp,
+          timestamp,
+        );
+        this.database.prepare('DELETE FROM entity_names WHERE entity_id = ?').run(entityId);
+        const indexName = this.database.prepare('INSERT INTO entity_names(entity_id, agent_id, kind, name_key) VALUES (?, ?, ?, ?)');
+        for (const key of entityNameKeys({ canonicalName: storedCanonicalName, aliases: mergedAliases })) indexName.run(entityId, normalizedAgentId, normalizedKind, key);
+        if (existing?.kind === 'concept' && (existing.canonical_name !== storedCanonicalName
+          || JSON.stringify(existing.aliases) !== JSON.stringify(mergedAliases))) {
+          const linked = this.database.prepare('SELECT DISTINCT memory_id FROM memory_entities WHERE entity_id=?').all(entityId);
+          for (const row of linked) this.syncSearch(row.memory_id);
+        }
+        return this.getEntity(normalizedAgentId, entityId);
+      };
+      return existing && existing.canonical_name !== storedCanonicalName
+        && isNamedParticipantRole(worldActorIdentity(existing)?.role)
+        ? withParticipantIndexUpdate(this, normalizedAgentId, entityId, write) : write();
     });
   }
 
@@ -10757,11 +10769,21 @@ export class MemoryRepository {
       SELECT binding.entity_id AS entityId, role.memory_id AS memoryId, 'actor' AS source
       FROM requested CROSS JOIN actor_entity_bindings binding ON binding.entity_id=requested.id AND binding.agent_id=?
       CROSS JOIN memory_actor_roles role ON role.agent_id=binding.agent_id
-        AND role.actor_role=binding.actor_role AND role.actor_key=binding.actor_key)
+        AND role.actor_role=binding.actor_role AND role.actor_key=binding.actor_key
+      UNION
+      SELECT entity.id AS entityId, role.memory_id AS memoryId, 'actor' AS source
+      FROM requested CROSS JOIN entities entity ON entity.id=requested.id AND entity.agent_id=?
+      CROSS JOIN memory_actor_roles role ON role.agent_id=entity.agent_id
+        AND role.actor_role=json_extract(entity.metadata_json,'$.actorRole')
+        AND role.actor_key=json_extract(entity.metadata_json,'$.actorKey') AND role.role='speaker'
+      CROSS JOIN memory_nodes utterance ON utterance.id=role.memory_id AND utterance.kind='utterance'
+        AND utterance.world_id=json_extract(entity.metadata_json,'$.world.worldId')
+        AND utterance.world_frame=json_extract(entity.metadata_json,'$.world.worldFrame')
+      WHERE entity.kind IN ('person','agent'))
       SELECT refs.* FROM refs CROSS JOIN memory_nodes memory ON memory.id=refs.memoryId
       WHERE memory.agent_id=? ${stateClause} ${scope}
       ORDER BY entityId, memoryId, source`).all(JSON.stringify(ids),
-      ...Array(includeSpans ? 3 : 2).fill(clean(agentId)), ...parameters);
+      ...Array(includeSpans ? 4 : 3).fill(clean(agentId)), ...parameters);
   }
 
   getActorEntityBinding({ agentId, actorRole, actorKey }) {
@@ -10826,7 +10848,7 @@ export class MemoryRepository {
       && canonicalJson(existing.metadata, {}) === canonicalJson(normalizedMetadata, {})) {
       return existing;
     }
-    return this.transaction(() => {
+    const write = () => this.transaction(() => {
       const timestamp = nowIso();
       this.database.prepare(`
         INSERT INTO actor_entity_bindings (
@@ -10870,6 +10892,8 @@ export class MemoryRepository {
         actorKey: normalizedActorKey,
       });
     }, { savepoint: true });
+    return isNamedParticipantRole(normalizedActorRole) && existing?.display_name !== normalizedDisplayName
+      ? withParticipantIndexUpdate(this, normalizedAgentId, normalizedEntityId, write) : write();
   }
 
   ensureActorEntity({
@@ -12203,7 +12227,8 @@ export class MemoryRepository {
     }
     const retrievalContext = this.getCurrentMemoryRetrievalContext(memoryId);
     const conceptLabels = this.listMemoryConceptLabels({ agentId: memory.agent_id, memoryIds: [memory.id] }).get(memory.id);
-    const document = buildMemorySearchDocument(memory, { conceptLabels });
+    const participantText = projectIndexedParticipantText(this, memory);
+    const document = buildMemorySearchDocument(participantText ? { ...memory, ...participantText } : memory, { conceptLabels });
     const indexedContent = [
       document.content,
       retrievalContext?.context_text,
@@ -12216,7 +12241,7 @@ export class MemoryRepository {
         FROM memory_fts_rows search LEFT JOIN memory_fts fts ON fts.rowid=search.fts_rowid
         WHERE search.memory_id=? LIMIT 2`).all(memory.id);
       if (current.length === 1 && current[0].memory_id === memory.id && current[0].agent_id === memory.agent_id
-        && current[0].title === memory.title && current[0].content === indexedContent) {
+        && current[0].title === document.title && current[0].content === indexedContent) {
         if (current[0].lexical_text !== lexicalText) this.database.prepare('UPDATE memory_fts_rows SET lexical_text=? WHERE fts_rowid=?')
           .run(lexicalText, current[0].rowid);
         return;
@@ -12226,7 +12251,7 @@ export class MemoryRepository {
     const inserted = this.database.prepare(`
       INSERT INTO memory_fts (memory_id, agent_id, title, content)
       VALUES (?, ?, ?, ?)
-    `).run(memory.id, memory.agent_id, memory.title, indexedContent);
+    `).run(memory.id, memory.agent_id, document.title, indexedContent);
     if (indexedRows) {
       this.database.prepare(`INSERT INTO memory_fts_rows(fts_rowid,memory_id,agent_id,lexical_text) VALUES(?,?,?,?)`)
         .run(inserted.lastInsertRowid, memory.id, memory.agent_id, lexicalText);

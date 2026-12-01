@@ -2,7 +2,7 @@ import { entityLabelKey, entityLabelOccurs, entityNameKey } from './entity-ident
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { isCurrentEvidenceSource } from './memory-input.mjs';
 import { expandPersonFacts, personRoleCode, personRoleLabels } from './person-facts.mjs';
-import { isPersonEntity, personEntity, personWorldCompatible } from './person-storage.mjs';
+import { isPersonEntity, personEntity, personWorldCompatible, worldActorIdentity } from './person-storage.mjs';
 
 const hostRoles = { user: '用户', agent: '助手' };
 const uniqueNames = names => [...new Map(names.filter(Boolean).map(name => [entityNameKey(name), name])).values()];
@@ -101,6 +101,8 @@ export function createPersonFactView(repository, agentId, ids, options) {
       if (!entity) return [];
       const bindings = repository.listActorEntityBindings(agentId, { entityId })
         .filter(binding => Object.hasOwn(hostRoles, binding.actor_role));
+      const actor = !bindings.length && worldActorIdentity(entity);
+      if (actor) bindings.push({ actor_role: actor.role, entity_id: entity.id, display_name: entity.canonical_name });
       return [{ entity, bindings }];
     });
     if (members.flatMap(member => member.bindings).length > 1) {
@@ -110,7 +112,7 @@ export function createPersonFactView(repository, agentId, ids, options) {
   return { people, facts };
 }
 
-export function visiblePersonRoleLabels({ people, facts }, holderId) {
+export function visiblePersonRoleLabels({ people, facts }, holderId, language) {
   const roles = new Map();
   if (!holderId) return roles;
   const speaker = people.get(holderId)?.representative || holderId;
@@ -125,7 +127,8 @@ export function visiblePersonRoleLabels({ people, facts }, holderId) {
   }
   return new Map([...roles].flatMap(([id, codes]) => {
     if (codes.size !== 1) return [];
-    const [label] = personRoleLabels([...codes][0]);
+    const [code] = codes;
+    const label = language === 'en' ? code.replaceAll('_', ' ') : personRoleLabels(code)[0];
     return label ? [[id, label]] : [];
   }));
 }

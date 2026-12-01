@@ -612,7 +612,7 @@ test('state analysis splits a multi-task request at the default token target and
 
 test('chronological dependency sees the committed goal and preserves date at a local day boundary', async t => {
   const root=setupRequest({stateFamily:'goal',targetLabel:'交初稿',content:'我接下初稿了，最晚到下周三交。',
-    sourceAt:'2026-07-05T16:20:00Z',batchId:'goal'});
+    sourceAt:'2026-07-05T16:20:00Z',batchId:'goal',eventFields:{eventDate:'2026-07-15'}});
   t.after(()=>root.database.close());
   add(root,{stateFamily:'goal',suffix:'2',targetLabel:'取消初稿',content:'初稿现在不用交了，我把这项安排取消了。',
     sourceAt:'2026-07-06T18:30:00Z',batchId:'goal'});
@@ -622,8 +622,7 @@ test('chronological dependency sees the committed goal and preserves date at a l
     return stateJudgmentFixture(call,(task,data,index)=>{
       if(index===0){
         assert.match(taskEvidence(task,data)[0].occurredAt,/2026-07-06T00:20:00.000\+08:00/u);
-        return {row:{intent:'commitment',deadline:[{sourceId:task.sourceIds[0],relation:'on-or-before',unit:'week',
-          offset:1,weekday:3,month:null,day:null,date:null,boundary:'none'}]}};
+        return {row:{intent:'commitment'}};
       }
       assert.deepEqual(task.earlierTaskIds,['t1']);
       return {matchRef:'t1',row:{stance:'deny',phase:'cancelled',change:'cancel',intent:'commitment'},
@@ -633,7 +632,7 @@ test('chronological dependency sees the committed goal and preserves date at a l
   assert.equal(calls,1);
   const [create,cancel]=result.results.map(item=>item.proposal);
   const actual=root.repository.getMemory(create.resultMemoryId);
-  assert.equal(readReportedStateDraft(actual).goalClaim.deadlineDate,'2026-07-15');
+  assert.equal(actual.event_date,'2026-07-15');
   assert.equal(actual.state_phase,'cancelled');
   assert.equal(cancel.review_state,'pending');
   resolveReportedStateProposal(root.repository,{agentId,proposalId:cancel.id,action:'dismiss'});
@@ -1129,7 +1128,8 @@ for (const [dimension, content, value, expected] of [
 
 test('goal progress versions the latest wording and restores the original on withdrawal after confirmation', async t => {
   const config = { stateFamily: 'goal', targetLabel: '讲完三件夜班见闻' };
-  const root = setupRequest({ ...config, content: '我答应三天内讲完三件夜班见闻，还没开始。' });
+  const root = setupRequest({ ...config, content: '我答应 7 月 12 日前讲完三件夜班见闻，还没开始。',
+    eventFields: { eventDate: '2026-07-12' } });
   t.after(() => root.database.close());
   const initial = await judgeOne(root, () => ({ row: { intent: 'commitment' } }));
   const next = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z', content: '我先讲完了第一件，还剩两件。' });
@@ -1141,6 +1141,7 @@ test('goal progress versions the latest wording and restores the original on wit
   assert.equal(progress.state_phase, 'in_progress');
   assert.equal(progress.temporal_state, 'in_progress');
   assert.equal(progress.content, '已讲完第一件，还剩两件。');
+  assert.equal(progress.event_date, '2026-07-12');
   assert.equal(root.repository.getMemory(original).status, 'superseded');
   assert.ok(root.repository.findEdge({ agentId, fromMemoryId: progress.id, toMemoryId: original, relation: 'supersedes' }));
   resolveReportedStateProposal(root.repository, { agentId, proposalId: result.proposal.id, action: 'accept' });
@@ -1189,11 +1190,11 @@ test('goal progress versions a change of person and restores the prior person on
   assert.deepEqual(repository.listMemoryPersonSpans(first.id).content.map(span => span.entity_id), [first.person]);
 });
 
-test('identity values with the same stored wording keep their distinct person IDs', async t => {
+test('identity values keep distinct person IDs from both bare and delimited model references', async t => {
   const database = openMemoryDatabase(':memory:');
   t.after(() => database.close());
   const repository = new MemoryRepository(database);
-  const content = '我的紧急联系人有小林和小陈。';
+  const content = '我的紧急联系人有小林和小陈。联系人资料见表 P10。';
   const people = ['小林', '小陈'].map(name => ({ name, entity: repository.ensureActorEntity({
     agentId, actorRole: 'other', actorKey: name, displayName: name,
   }).entity }));
@@ -1207,8 +1208,8 @@ test('identity values with the same stored wording keep their distinct person ID
   });
   const result = await judgeOne(root, (task, input) => {
     const evidence = input.memories.find(item => task.memoryIds.includes(item.id));
-    const values = [...evidence.content.matchAll(/⟦P\d+⟧/gu)].map(([value]) => ({
-      value, scope: '', stance: 'affirm', sourceIds: [], change: 'add', priorValueRef: '',
+    const values = [...evidence.content.matchAll(/⟦(P\d+)⟧/gu)].map(([marked, bare], index) => ({
+      value: index === 0 ? bare : marked, scope: '', stance: 'affirm', sourceIds: [], change: 'add', priorValueRef: '',
     }));
     return { row: { value: '', values } };
   });
@@ -1216,6 +1217,26 @@ test('identity values with the same stored wording keep their distinct person ID
   const stored = repository.getMemory(result.proposal.resultMemoryId);
   assert.equal(readReportedStateDraft(stored).identityClaim.values.length, 2);
   assert.deepEqual(repository.listMemoryPersonSpans(stored.id).content.map(span => span.entity_id), people.map(({ entity }) => entity.id));
+});
+
+test('a single identity scope keeps the person ID alongside the stored text', async t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const person = repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: 'casey', displayName: 'Casey' }).entity;
+  const content = 'I live with Casey in Northfield.';
+  const start = content.indexOf('Casey');
+  const root = setupRequest({ database, repository, content, stateFamily: 'identity', targetLabel: 'Current residence',
+    targetSpec: { identityField: 'residence', fieldCardinality: 'single' },
+    personSpans: [{ start_utf16: start, end_utf16: start + 'Casey'.length, entity_id: person.id }] });
+  const result = await judgeOne(root, (task, input) => {
+    const evidence = input.memories.find(item => task.memoryIds.includes(item.id));
+    const [reference] = evidence.content.match(/⟦P\d+⟧/u);
+    return { row: { value: 'Northfield', scope: `while living with ${reference}` } };
+  });
+  assert.ok(result.proposal?.resultMemoryId, result.review?.reason);
+  const { identityClaim: { scope } } = readReportedStateDraft(repository.getMemory(result.proposal.resultMemoryId));
+  assert.equal(scope.valueScopePersonSpans?.[0].entity_id, person.id);
 });
 
 async function setupEventGoal(t, { relation = 'completes', content, crossSpace = false } = {}) {
@@ -1478,16 +1499,16 @@ test('an unchanged completed model checkpoint survives a write failure without p
   assert.equal(f.repository.listReportedStateProposals(agentId).length,1);
 });
 
-test('known absolute deadlines survive archival time uncertainty', async t=>{
-  const f=setupRequest({stateFamily:'goal',content:'最晚 2026 年 7 月 15 日交初稿。'});
+test('an explicitly dated goal survives archival time uncertainty', async t=>{
+  const f=setupRequest({stateFamily:'goal',content:'最晚 2026 年 7 月 15 日交初稿。',eventFields:{eventDate:'2026-07-15'}});
   t.after(()=>f.database.close());
   f.database.prepare('UPDATE source_records SET metadata_json=? WHERE id=?').run(JSON.stringify({sourceTimeKnown:false}),f.source.id);
   const result=await analyze(f,async call=>stateJudgmentFixture(call,(task,data)=>{
     assert.equal(taskEvidence(task,data)[0].occurredAt,null);
-    return {row:{deadline:[{sourceId:task.sourceIds[0],relation:'on-or-before',date:'2026-07-15',boundary:'none'}]}};
+    return {};
   }));
   const stored=f.repository.getMemory(result.proposal.resultMemoryId);
-  assert.equal(readReportedStateDraft(stored).goalClaim.deadlineDate,'2026-07-15');
+  assert.equal(stored.event_date,'2026-07-15');
 });
 
 test('a narrowing link with identical scope retains evidence and leaves the preceding version active', async t=>{
@@ -1645,16 +1666,32 @@ test('an opposite preference in a narrower context leaves the preference root ac
   const f = setupRequest({ targetLabel: '咖啡', content: '我喜欢喝咖啡。' });
   t.after(() => f.database.close());
   const original = await analyze(f, async call => stateJudgmentFixture(call));
-  const next = add(f, { suffix: '2', targetLabel: '咖啡', content: '只有睡前我不爱喝咖啡，会睡不着。',
+  const person = f.repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: 'lin', displayName: '小林' }).entity;
+  const content = '只有陪小林的时候我不爱喝咖啡。';
+  const start = content.indexOf('小林');
+  const next = add(f, { suffix: '2', targetLabel: '咖啡', content,
+    personSpans: [{ start_utf16: start, end_utf16: start + 2, entity_id: person.id }],
     sourceAt: '2026-07-11T00:00:00Z' });
-  const result = await analyze(next, async call => stateJudgmentFixture(call, task => {
+  const result = await analyze(next, async call => stateJudgmentFixture(call, (task, input) => {
     const matchRef = task.candidateIds[0];
-    return { matchRef, row: { stance: 'deny', change: 'narrow', scope: '睡前', scopeKind: 'context_only' },
+    const evidence = input.memories.find(item => task.memoryIds.includes(item.id));
+    const [, reference] = evidence.content.match(/⟦(P\d+)⟧/u);
+    return { matchRef, row: { stance: 'deny', change: 'narrow', scope: `陪${reference}的时候`, scopeKind: 'context_only' },
       links: [{ from: task.memoryIds[0], to: matchRef, relation: 'narrows', overlap: 'partial' }] };
   }));
   assert.equal(result.proposal?.action, 'add_scoped_exception');
   const exception = f.repository.getMemory(result.proposal.resultMemoryId);
   assert.equal(exception.status, 'active');
+  assert.equal(readReportedStateDraft(exception).preferenceClaim.scope.contextPersonSpans?.[0].entity_id, person.id);
+  const followup = add(f, { suffix: '3', targetLabel: '咖啡', content: '我今天又聊到咖啡了。', sourceAt: '2026-07-12T00:00:00Z' });
+  let modelInput;
+  await analyze(followup, async call => stateJudgmentFixture(call, (_task, input) => {
+    modelInput = input;
+    return { observations: [] };
+  }));
+  const scope = modelInput?.candidates.find(item => item.anchor.preferenceClaim?.scope.kind === 'context_only')?.anchor.preferenceClaim.scope;
+  assert.match(scope?.context, /陪⟦P\d+⟧的时候/u);
+  assert.ok(!JSON.stringify(modelInput).includes(person.id));
   resolveReportedStateProposal(f.repository, { agentId, proposalId: result.proposal.id, action: 'dismiss' });
   assert.equal(f.repository.getMemory(exception.id).status, 'deleted');
   assert.equal(f.repository.getMemory(original.proposal.resultMemoryId).status, 'active');

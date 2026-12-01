@@ -2,15 +2,21 @@ import { calendarArgumentFields, dateKeyInTimeZone, instantForLocalClock, isVali
   resolveCalendarArguments, sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { EXTRACTION_MODEL_SOURCE_REFERENCE } from './evidence-references.mjs';
 
-export const EXTRACTION_MODEL_CALENDAR_TIME = {
+export const extractionModelCalendarTime = language => ({
   type: 'object', additionalProperties: false, required: ['ref'],
   properties: {
-    ref: { ...EXTRACTION_MODEL_SOURCE_REFERENCE, description: '时间依据所在的正文消息或片段引用，属于本条证据。程序使用该消息的发言日。' },
-    ...calendarArgumentFields('发言日'),
-    spansRange: { type: 'boolean', description: '事件明确贯穿整个区间时填 true。区间内哪天发生还不确定时省略。' },
-    clock: { type: 'string', pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', description: '已确定到具体日且有明确钟点时填写当地 24 小时制 HH:mm。只说早晚或下午时为空。' },
+    ref: { ...EXTRACTION_MODEL_SOURCE_REFERENCE, description: language === 'en'
+      ? 'The message or fragment in this memory’s evidence that gives the time. The message date is the anchor.'
+      : '时间依据所在的正文消息或片段引用，属于本条证据。程序使用该消息的发言日。' },
+    ...calendarArgumentFields(language === 'en' ? 'message date' : '发言日', language),
+    spansRange: { type: 'boolean', description: language === 'en'
+      ? 'Use true when the event explicitly spans the entire range. Omit when the day within the range is unknown.'
+      : '事件明确贯穿整个区间时填 true。区间内哪天发生还不确定时省略。' },
+    clock: { type: 'string', pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', description: language === 'en'
+      ? 'Use the local 24-hour time HH:mm when the day and clock time are known. Omit when the source only says morning, afternoon, or evening.'
+      : '已确定到具体日且有明确钟点时填写当地 24 小时制 HH:mm。只说早晚或下午时为空。' },
   },
-};
+});
 
 export function resolveExtractionCalendarTime(value, message, timeZone) {
   if (!message) return null;
@@ -48,4 +54,21 @@ export function normalizeExtractionTime(value, timeZone) {
     ...(date ? { date } : {}), ...(start ? { start } : {}), ...(end ? { end } : {}),
     ...(range ? { range } : {}), ...(sourceRef ? { sourceRef } : {}),
   } : null;
+}
+
+export function sourcedExtractionTime(value, timeZone, { kind, temporalState, sourceRefs }, readMessage) {
+  const time = normalizeExtractionTime(value, timeZone);
+  if (!time || (time.sourceRef && !sourceRefs.includes(time.sourceRef))) return null;
+  if (kind !== 'event' || !['historical', 'completed'].includes(temporalState) || !readMessage) return time;
+  const startDate = time.range?.startDate || time.date || dateKeyInTimeZone(time.start, timeZone);
+  if (!startDate || !sourceRefs.length) return time;
+  let latestEvidence = -Infinity;
+  for (const ref of sourceRefs) {
+    const source = readMessage(ref);
+    if (!source || !sourceCalendarTimeKnown({ ...source, metadata: source.sourceMetadata ?? source.metadata })) return time;
+    const knownAt = Date.parse(source.knownAt || source.occurredAt || source.timestamp);
+    if (!Number.isFinite(knownAt)) return time;
+    latestEvidence = Math.max(latestEvidence, knownAt);
+  }
+  return startDate > dateKeyInTimeZone(latestEvidence, timeZone) ? null : time;
 }

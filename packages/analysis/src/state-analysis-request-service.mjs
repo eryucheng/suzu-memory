@@ -1,18 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertEventSourceExecutionCurrent, executionEventSourceView, appliedReportedStateMemory, dateKeyInTimeZone, eventGoalEvidenceIsCurrent, isStateAnalysisTargetComplete, ROOT_STATE_SCOPE_KEY,
-  materializeStateEvidenceMemory, memoryWorldScope, memoryWorldsCompatible,
+  isPreferenceBehaviorObservation, materializeStateEvidenceMemory, memoryWorldScope, memoryWorldsCompatible,
   PreferenceStateValidationError } from '@suzu-memory/core';
 import { resolveExtractedCandidateIdentity, fallbackStateAnalysisToProvisionalReview } from '@suzu-memory/extraction';
 import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
 import { STATE_FAMILY_POLICY, stateJudgmentLayer } from './state-family-policy.mjs';
-import { buildPreferenceEvidenceSnapshot, currentPreferenceBehavior, preferenceObservationProof } from './preference-snapshot.mjs';
+import { buildPreferenceEvidenceSnapshot, currentPreferenceBehavior } from './preference-snapshot.mjs';
 import { analysisSourceMaterial } from './source-material.mjs';
 import { isStateAnalysisBudgetError } from './request-budget.mjs';
 import { prepareStateMemoryCandidates, bindStateJudgmentTarget, stateCandidateView, readStateComparison } from './state-memory-candidates.mjs';
 import { proposeReportedStateFromReview } from './reported-state-persistence.mjs';
 import { withStateAnalysisExecution, withStateAnalysisExecutions, isStateAnalysisExecutionObsolete } from './state-analysis-execution.mjs';
-import { buildStateJudgmentBatch, createStateJudgmentBatch } from './state-judgment-batch.mjs';
+import { buildStateJudgmentBatch, createStateJudgmentBatch, stateJudgmentLanguage } from './state-judgment-batch.mjs';
 import { applyPreferenceJudgment, bindStateJudgment, formReportedState, resolveStateJudgmentMatch } from './state-judgment-engine.mjs';
 import { recordStateJudgment, previousIdentityValues, STATE_JUDGMENT_VERSION, stateJudgmentHash } from './state-judgment-storage.mjs';
 import { queueCounterpartRelationshipRequests } from './relationship-requests.mjs';
@@ -106,42 +106,43 @@ function appendPreferenceHistory(repository, request, snapshot, context) {
   const comparisonMemories = [];
   const sources = new Map(snapshot.sourceRecords.map(row => [row.id, row]));
   const sourceView = executionEventSourceView(repository, request.agent_id);
+  const include = item => {
+    if (seen.has(item.memory_id)) return false;
+    const requestId = item.payload.analysisRequest?.id;
+    const earlier = requestId && repository.getStateAnalysisRequest(request.agent_id, requestId);
+    if (!earlier || earlier.status !== 'completed') return false;
+    const material = evidenceSnapshot(repository, earlier, {}, { memoryIds: [item.memory_id], allowedSourceIds: item.sourceIds });
+    const [memory] = material.memories;
+    if (!memory || memory.sourceIds.length !== item.sourceIds.length
+      || memory.kind === 'utterance' && material.sourceRecords.some(source => source.content !== memory.content)) return false;
+    seen.add(item.memory_id);
+    comparisonMemories.push(memory);
+    for (const source of material.sourceRecords) if (!sources.has(source.id)) sources.set(source.id, source);
+    return true;
+  };
   for (const canonicalKey of keys) {
     const observations = repository.listStateEvidenceObservations(request.agent_id, { stateFamily: 'preference', canonicalKey,
       subjectRole: request.subject_role, subjectKey: request.subject_key, world: snapshot.world,
-      qualifications: ['qualified'], limit: 1000 })
-      .filter(item => !seen.has(item.memory_id) && currentPreferenceBehavior(repository, item, sourceView));
+      qualifications: ['qualified'], activeMemory: true, limit: 1000 })
+      .filter(item => !seen.has(item.memory_id) && isPreferenceBehaviorObservation(item, sourceView));
     const support = observations.filter(item => item.effective_direction === 'support').map(item => ({ item,
-      ...preferenceObservationProof(repository, item, sourceView), day: dateKeyInTimeZone(item.observed_at, repository.timeZone) }));
-    const contexts = new Set(), days = new Set(), sent = new Set();
-    const comparison = [];
-    // Preserve the strongest available proof for the existing thresholds
-    // within three supporting memories and one piece of counterevidence.
-    while (comparison.length < 3) {
-      const remaining = support.filter(row => !sent.has(row.item.memory_id));
-      const newContext = row => contexts.size < 2 && row.contextId && !contexts.has(row.contextId);
+      day: dateKeyInTimeZone(item.observed_at, repository.timeZone) }));
+    const contexts = new Set(), days = new Set(), tried = new Set();
+    const pick = predicate => support.find(row => {
+      if (tried.has(row.item.memory_id) || !predicate(row)) return false;
+      tried.add(row.item.memory_id);
+      return include(row.item);
+    });
+    for (let comparisons = 0; comparisons < 3; comparisons++) {
+      const newContext = ({ item }) => contexts.size < 2 && item.context_id && !contexts.has(item.context_id);
       const newDay = row => days.size < 2 && row.day && !days.has(row.day);
-      const next = (!comparison.length && remaining.find(row => row.signal === 'active_choice'))
-        || remaining.find(row => newContext(row) && newDay(row)) || remaining.find(newContext) || remaining.find(newDay) || remaining[0];
+      const next = (!comparisons && pick(row => row.item.signal === 'active_choice'))
+        || pick(row => newContext(row) && newDay(row)) || pick(newContext) || pick(newDay) || pick(() => true);
       if (!next) break;
-      sent.add(next.item.memory_id);
-      if (next.contextId) contexts.add(next.contextId);
+      if (next.item.context_id) contexts.add(next.item.context_id);
       if (next.day) days.add(next.day);
-      comparison.push(next.item);
     }
-    const counter = observations.find(item => item.effective_direction === 'opposition');
-    if (counter) comparison.push(counter);
-    for (const item of comparison) {
-      if (seen.has(item.memory_id)) continue;
-      const requestId = item.payload.analysisRequest?.id;
-      const earlier = requestId && repository.getStateAnalysisRequest(request.agent_id, requestId);
-      if (!earlier || earlier.status !== 'completed') continue;
-      const material = evidenceSnapshot(repository, earlier, {}, { memoryIds: [item.memory_id], allowedSourceIds: item.sourceIds });
-      if (!material.memories.length) continue;
-      seen.add(item.memory_id);
-      comparisonMemories.push(...material.memories);
-      for (const source of material.sourceRecords) if (!sources.has(source.id)) sources.set(source.id, source);
-    }
+    observations.find(item => item.effective_direction === 'opposition' && include(item));
   }
   snapshot.comparisonMemories = comparisonMemories;
   snapshot.sourceRecords = [...sources.values()];
@@ -152,6 +153,7 @@ async function prepareJob(options, request) {
   const snapshot = evidenceSnapshot(repository, request, snapshotOptions);
   const problem = validatePreflight(repository, request, snapshot);
   if (problem) return { problem };
+  const language = stateJudgmentLanguage(snapshot, request.state_family);
   snapshot.target = { ...snapshot.target, stateLabel: request.target_label,
     subjectLabel: request.metadata?.subjectName || request.subject_key, ...request.targetSpec,
     canonicalKey: request.metadata.originalCanonicalKey || request.canonical_key };
@@ -197,7 +199,7 @@ async function prepareJob(options, request) {
   ]);
   const material = analysisSourceMaterial({ ...snapshot, stateCandidates: [...candidates, ...comparisonMemories],
     semanticMemory: context.draft });
-  const job = { repository, request, snapshot, context, material, execution: analysisExecution };
+  const job = { repository, request, snapshot, context, material, language, execution: analysisExecution };
   const single = buildStateJudgmentBatch([job]).request;
   const checkpoint = analysisExecution.firstStage(single, snapshot);
   return { ...job, checkpoint, inputHash: stateJudgmentHash([single.input, single.schema, single.systemPrompt, material, request.input_hash]) };
@@ -283,7 +285,7 @@ function applyJudgment(options, job, judgment, generation) {
     const evidenceMaterial = analysisSourceMaterial({ ...snapshot,
       memories: snapshot.memories.map(({episodeIds,...memory})=>memory) }, { includeComparisons: false });
     const record = recordStateJudgment(repository, bound, judgment, match, snapshot, generation, evidenceMaterial);
-    const review = formReportedState(repository, bound, snapshot, judgment, match, record);
+    const review = formReportedState(repository, bound, snapshot, judgment, match, record, context.draft);
     const materialized = record.observations.map(observation => ({ observation,
       evidence: materializeStateEvidenceMemory(repository, observation) }));
     const hasReportEvidence = materialized.some(({ evidence }) => evidence?.kind === 'report');
@@ -294,7 +296,7 @@ function applyJudgment(options, job, judgment, generation) {
       // does not borrow an existing target until its identity is known.
       try {
         inferredPreference = applyPreferenceJudgment(repository, bound,
-          match.resolution === 'ambiguous' ? { ...judgment, formation: null } : judgment, snapshot.world);
+          match.resolution === 'ambiguous' ? { ...judgment, formation: null } : judgment, snapshot.world, snapshot);
         preferenceProposal = inferredPreference.proposal;
       } catch (error) {
         if (!(error instanceof PreferenceStateValidationError)) throw error;

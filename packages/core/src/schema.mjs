@@ -7,12 +7,15 @@ import { retireRedundantEventAssociations } from './association-graph.mjs';
 import { MemoryRepository } from './repository.mjs';
 import { structureKnownAt } from './structure-provenance.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
-import { prepareSchema59MemoryEmbeddingDocument as prepareMemoryEmbeddingDocument } from './retrieval-context.mjs';
+import { prepareMemoryEmbeddingDocument, prepareSchema59MemoryEmbeddingDocument } from './retrieval-context.mjs';
 import { migrateExtractedWorlds } from './schema-world-scopes.mjs';
 import { installAssociationChangeTracking } from './association-graph-changes.mjs';
 import { PERSON_REFERENCE_MIGRATION } from './schema-person-references.mjs';
+import { projectIndexedParticipantText, writeMemoryPersonSpans } from './person-storage.mjs';
+import { joinPersonText, slicePersonText } from './person-text.mjs';
+import { enqueueMemoryEmbeddingRefresh, withEmbeddingInputMutation } from './embedding-invalidation.mjs';
 
-export const SCHEMA_VERSION = 71;
+export const SCHEMA_VERSION = 74;
 
 export const MIGRATIONS = Object.freeze([
   {
@@ -2607,7 +2610,7 @@ export const MIGRATIONS = Object.freeze([
         if (queued.has(row.id)) continue;
         const memory = repository.getMemory(row.id);
         if (['', 'unknown', 'unspecified', 'not_applicable'].includes(String(memory.content ?? '').trim())) continue;
-        const { contentHash } = prepareMemoryEmbeddingDocument(repository, memory, { sourceView: null });
+        const { contentHash } = prepareSchema59MemoryEmbeddingDocument(repository, memory, { sourceView: null });
         if (row.first_hash === contentHash && row.last_hash === contentHash) continue;
         enqueueMemoryMaintenanceTasks({ repository, agentId: row.agent_id, batchId: 'stable-embedding-document-upgrade',
           memoryIds: [row.id], taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding] });
@@ -2756,5 +2759,76 @@ export const MIGRATIONS = Object.freeze([
       WHERE state_family = 'relationship' AND representation_layer = 'reported'
         AND json_type(metadata_json, '$.reportedStateProposalId') = 'text'
         AND json_type(metadata_json, '$.reportedStateDraft.evidenceObservationIds') = 'array';`,
+  },
+  {
+    version: 72, name: 'participant-names-in-search-documents',
+    apply(database) {
+      const repository = new MemoryRepository(database);
+      const candidates = database.prepare(`SELECT DISTINCT span.memory_id FROM memory_person_spans span
+        JOIN entities person ON person.id=span.entity_id AND person.agent_id=span.agent_id
+        WHERE json_extract(person.metadata_json, '$.actorRole') IN ('user','agent')
+          OR EXISTS (SELECT 1 FROM actor_entity_bindings binding WHERE binding.agent_id=span.agent_id
+            AND binding.entity_id=span.entity_id AND binding.actor_role IN ('user','agent'))`).all();
+      const stale = database.prepare('DELETE FROM memory_embeddings WHERE memory_id=? AND content_hash=?');
+      const hasEmbedding = database.prepare('SELECT 1 FROM memory_embeddings WHERE memory_id=? LIMIT 1');
+      repository.transaction(() => {
+        const refresh = [];
+        for (const { memory_id: id } of candidates) {
+          const memory = repository.getMemory(id);
+          if (memory.status === 'deleted' || !projectIndexedParticipantText(repository, memory)) continue;
+          repository.syncSearch(id);
+          if (hasEmbedding.get(id) && stale.run(id, prepareMemoryEmbeddingDocument(repository, memory, {
+            sourceView: null, includeParticipantNames: false,
+          }).contentHash).changes) {
+            refresh.push(memory);
+          }
+        }
+        enqueueMemoryEmbeddingRefresh(repository, refresh);
+      }, { savepoint: true });
+    },
+  },
+  {
+    version: 73, name: 'dated-recall-candidates',
+    sql: `
+      CREATE INDEX memory_nodes_utterance_time ON memory_nodes(agent_id, event_start, recorded_at) WHERE kind='utterance';
+      CREATE INDEX memory_nodes_episode_end ON memory_nodes(agent_id, event_end, event_start) WHERE kind='episode';
+      CREATE INDEX memory_nodes_calendar_range_end ON memory_nodes(agent_id, json_extract(metadata_json, '$.eventTimeRange.endDate'))
+        WHERE event_date IS NULL AND event_start IS NULL AND json_extract(metadata_json, '$.eventTimeRange.endDate') IS NOT NULL;
+      CREATE INDEX memory_nodes_legacy_goal_date ON memory_nodes(agent_id, COALESCE(
+        json_extract(metadata_json, '$.reportedStateDraft.goalClaim.deadlineDate'), json_extract(metadata_json, '$.goalClaim.deadlineDate')))
+        WHERE state_family='goal' AND event_date IS NULL AND event_start IS NULL;
+    `,
+  },
+  {
+    version: 74, name: 'identity-state-heading-person-references',
+    apply(database) {
+      const repository = new MemoryRepository(database);
+      const rows = database.prepare(`SELECT node.id,
+        json_extract(proposal.metadata_json, '$.target.subjectLabel') AS subject,
+        json_extract(proposal.metadata_json, '$.target.stateLabel') AS label
+        FROM memory_nodes node JOIN memory_reported_state_proposals proposal
+          ON proposal.agent_id=node.agent_id AND proposal.id=json_extract(node.metadata_json, '$.reportedStateProposalId')
+        WHERE node.state_family='identity' AND node.representation_layer='reported' AND node.status<>'deleted'
+          AND json_type(node.metadata_json, '$.reportedStateDraft.identityClaim.values')='array'
+          AND json_extract(node.metadata_json, '$.manuallyEdited') IS NOT 1`).all();
+      const changes = rows.flatMap(({ id, subject, label }) => {
+        const memory = repository.getMemory(id);
+        const oldHeading = [subject, label].map(value => String(value ?? '').trim()).filter(Boolean).join(' · ') + '：\n';
+        if (!memory.title || !memory.content.startsWith(oldHeading)) return [];
+        const spans = repository.listMemoryPersonSpans(id);
+        const body = slicePersonText({ text: memory.content, personSpans: spans.content }, oldHeading.length, memory.content.length);
+        return [{ memory, content: joinPersonText([{ text: memory.title, personSpans: spans.title }, ':\n', body]) }];
+      });
+      if (!changes.length) return;
+      const update = database.prepare(`UPDATE memory_nodes SET content=?, metadata_json=json_set(metadata_json, '$.personTextRevision',
+        COALESCE(json_extract(metadata_json, '$.personTextRevision'),0)+1) WHERE id=?`);
+      withEmbeddingInputMutation(repository, changes.map(({ memory }) => memory.id), () => {
+        for (const { memory, content } of changes) {
+          update.run(content.text, memory.id);
+          writeMemoryPersonSpans(repository, { ...memory, content: content.text }, { content: content.personSpans });
+          repository.syncSearch(memory.id);
+        }
+      });
+    },
   },
 ]);

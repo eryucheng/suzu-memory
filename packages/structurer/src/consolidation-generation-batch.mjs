@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs';
 import { mergeEventSourceMaterials, resolveModelOutput, markDecodedModelOutput } from '@suzu-memory/core';
-import { EVENT_CONTINUITY_SCHEMA, EVENT_CONTINUITY_MODEL_SCHEMA } from '@suzu-memory/analysis';
-import { prepareGenerationRequest, mergeGenerationMaterials, withGenerationReferences, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
+import { EVENT_CONTINUITY_SCHEMA, eventContinuityModelSchema } from '@suzu-memory/analysis';
+import { prepareGenerationRequest, mergeGenerationMaterials, withGenerationReferences } from './generation-input.mjs';
+import { organizationPromptResource, sharedOrganizationMaterialInstruction } from './organization-language.mjs';
 import { isMemoryBudgetError } from './budgeted-parts.mjs';
 import { MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, withStructureModelOutput } from './prompt.mjs';
 import { relationOutputSchema } from './relation-prompt.mjs';
@@ -21,26 +21,30 @@ function combinedSchema(calls, model = false) {
   };
 }
 
-const organizationCalls = [
-  { key: 'structure', request: withStructureModelOutput({ schema: MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA }) },
-  { key: 'relations', request: { schema: relationOutputSchema(null) } },
-  { key: 'continuity', request: { schema: EVENT_CONTINUITY_SCHEMA, modelSchema: EVENT_CONTINUITY_MODEL_SCHEMA } },
+const organizationCalls = language => [
+  { key: 'structure', request: withStructureModelOutput({ schema: MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA,
+    schemaName: 'memory-structure-memberships-v1', promptLanguage: language }) },
+  { key: 'relations', request: { schema: relationOutputSchema(null), modelSchema: relationOutputSchema(null, { language }) } },
+  { key: 'continuity', request: { schema: EVENT_CONTINUITY_SCHEMA, modelSchema: eventContinuityModelSchema(language) } },
 ];
-export const ORGANIZATION_DECISIONS_SCHEMA = combinedSchema(organizationCalls);
-const organizationModelSchema = combinedSchema(organizationCalls, true);
-const organizationPrompt = readFileSync(new URL('../resources/organization-system-prompt.md', import.meta.url), 'utf8').trim();
+export const ORGANIZATION_DECISIONS_SCHEMA = combinedSchema(organizationCalls('zh'));
+const organizationModelSchemas = { zh: combinedSchema(organizationCalls('zh'), true), en: combinedSchema(organizationCalls('en'), true) };
+const organizationPrompt = organizationPromptResource('organization-system-prompt');
 
-function combinedPrompt(calls, historicalPrefix) {
+function combinedPrompt(calls, historicalPrefix, language) {
+  const english = language === 'en';
+  const shared = sharedOrganizationMaterialInstruction(language);
   return [
-    "使用共享材料，分别完成以下任务。",
-    ...(historicalPrefix ? [SHARED_ORGANIZATION_MATERIAL] : []),
+    english ? 'Complete each of the following tasks using the shared material.' : '使用共享材料，分别完成以下任务。',
+    ...(historicalPrefix ? [shared] : []),
     ...(calls.length === 3
-      ? ['事件延续判断同一事项的进展和明确更正。归组保留尚待核实的不同说法。因果记录原话支持的独立影响。'] : []),
+      ? [english ? 'Continuity identifies progress and corrections on the same matter. Grouping preserves unresolved accounts. Causality records influences supported by the sources.'
+        : '事件延续判断同一事项的进展和明确更正。归组保留尚待核实的不同说法。因果记录原话支持的独立影响。'] : []),
     "",
     ...calls.map((call) => [
       `## ${call.key}`,
       clean(call.request.organizationPrompt ?? (historicalPrefix
-        ? call.request.systemPrompt.replace(`${SHARED_ORGANIZATION_MATERIAL}\n\n`, '') : call.request.systemPrompt)),
+        ? call.request.systemPrompt.replace(`${sharedOrganizationMaterialInstruction(call.request.promptLanguage)}\n\n`, '') : call.request.systemPrompt)),
     ].join("\n")),
   ].join("\n\n");
 }
@@ -96,7 +100,7 @@ function decodeConsolidationOutputs(output, calls, fixed) {
 }
 
 export function buildConsolidationRequest(calls, { sharedNewFirst = false, retrospectiveContext,
-  fixed = false, timeZone: projectTimeZone, baseMaterials, buildPersonModel } = {}) {
+  fixed = false, timeZone: projectTimeZone, baseMaterials, buildPersonModel, promptLanguage = calls[0]?.request.promptLanguage } = {}) {
   const continuity = calls.find(call => call.key === 'continuity');
   if (!fixed && calls.length === 1 && !continuity) return calls[0].request;
   const first = calls[0]?.request;
@@ -112,9 +116,10 @@ export function buildConsolidationRequest(calls, { sharedNewFirst = false, retro
     buildPersonModel: buildPersonModel || calls.find(call => call.request.buildPersonModel)?.request.buildPersonModel,
     input: JSON.stringify(material),
     ...(timeZone ? { timeZone } : {}),
-    systemPrompt: fixed ? organizationPrompt : combinedPrompt(calls, historicalPrefix),
+    systemPrompt: fixed ? organizationPrompt(promptLanguage) : combinedPrompt(calls, historicalPrefix, promptLanguage),
+    promptLanguage,
     schema: fixed ? ORGANIZATION_DECISIONS_SCHEMA : combinedSchema(calls),
-    modelSchema: fixed ? organizationModelSchema : combinedSchema(calls, true),
+    modelSchema: fixed ? organizationModelSchemas[promptLanguage === 'en' ? 'en' : 'zh'] : combinedSchema(calls, true),
     ...(fixed ? { allowPartialOutput: true } : {}),
     decodeModelOutput: output => decodeConsolidationOutputs(output, calls, fixed),
     schemaName: fixed ? ORGANIZATION_SCHEMA_NAME : continuity ? 'memory-organization-decisions-v3'

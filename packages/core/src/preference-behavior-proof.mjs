@@ -76,17 +76,22 @@ export function preferenceEvidenceContext(repository, memory, sources, episodeId
   };
 }
 
+export function isPreferenceBehaviorObservation(observation, sourceView = null) {
+  return observation?.state_family === 'preference' && observation.lifecycle === 'current'
+    && observation.qualification === 'qualified' && observation.scope.currentRepresentationLayer === 'inferred'
+    && PREFERENCE_BEHAVIOR_SIGNALS.includes(observation.signal) && observation.sourceIds.length > 0
+    && (!sourceView || sourceView.observationIds.has(observation.id)
+      && observation.sourceIds.every(id => sourceView.sourceIds.has(id)));
+}
+
 export function currentPreferenceBehavior(repository, observation, sourceView = null, memory = undefined) {
-  if (!observation || observation.state_family !== 'preference' || observation.lifecycle !== 'current'
-    || observation.qualification !== 'qualified' || observation.scope.currentRepresentationLayer !== 'inferred'
-    || !PREFERENCE_BEHAVIOR_SIGNALS.includes(observation.signal)
-    || sourceView && !sourceView.observationIds.has(observation.id)) return false;
+  if (!isPreferenceBehaviorObservation(observation, sourceView)) return false;
   if (memory === undefined) memory = repository.getMemory(observation.memory_id);
-  if (memory?.status !== 'active' || !observation.sourceIds.length) return false;
+  if (memory?.status !== 'active') return false;
   const sources = new Map(repository.listMemorySources(memory.id).map(source => [source.id, source]));
   return observation.sourceIds.every(id => {
     const source = sources.get(id);
-    return (!sourceView || sourceView.sourceIds.has(id)) && isCurrentEvidenceSource(memory, source)
+    return isCurrentEvidenceSource(memory, source)
       && (memory.kind !== 'utterance' || source.content === memory.content);
   });
 }

@@ -44,6 +44,147 @@ const searchCall = () => ({ role: 'assistant', content: null, tool_calls: [{ id:
   function: { name: 'suzu_memory_search', arguments: '{"query":"Cedar picnic"}' } }] });
 const answer = content => ({ message: { role: 'assistant', content }, usage: { prompt_tokens: 20, completion_tokens: 1 } });
 
+test('the provider receives the instructions, search tool and labels in the selected benchmark language', async t => {
+  const root = temporary(t), dataset = fixture(), [original] = dataset.samples;
+  const inputs = [
+    { id: 'en', question: 'Where was the cedar picnic?', quote: 'We had the cedar picnic at Lake Hill.', query: 'cedar picnic', expected: 'Lake Hill' },
+    { id: 'zh', question: '雪松野餐在哪里？', quote: '我们在湖山举行了雪松野餐。', query: '雪松野餐', expected: '湖山' },
+  ];
+  dataset.samples = inputs.map(({ id, question, quote, expected }) => ({
+    ...original, id, turns: [{ recordedAt: now, userMessage: { text: quote } }],
+    questions: [{ id: 'q1', question, reference: expected, cutoff: 1, now }],
+  }));
+  const extractionCalls = new Map(), memoryCalls = new Map();
+  for (const { id: language } of inputs) {
+    const result = await runNativeMemoryBenchmark({ dataset: { ...dataset, answerInstruction: '',
+      samples: dataset.samples.filter(sample => sample.id === language) }, language, config, outputDirectory: path.join(root, language),
+    fetchImpl: async (_url, { body: raw }) => {
+      const { messages, tools } = JSON.parse(raw);
+      if (!tools?.length) {
+        const source = messages.find(message => message.role === 'user')?.content || '';
+        const item = inputs.find(input => source.includes(input.quote));
+        if (item) extractionCalls.set(item.id, messages[0].content);
+        return fixtureFetch();
+      }
+      const item = inputs.find(input => messages.some(message => message.role === 'user' && message.content.includes(input.question)));
+      const previous = messages.at(-1);
+      const calls = memoryCalls.get(item.id) || [];
+      calls.push({ instructions: messages[0].content, question: messages[1].content,
+        tool: tools[0].function, result: previous.role === 'tool' ? previous.content : '' });
+      memoryCalls.set(item.id, calls);
+      const args = calls.length === 1 ? { query: item.query, order: 'recent' }
+        : calls.length === 2 ? { query: item.query, time: { unit: 'month', offset: 0, month: 10, topic: item.query } }
+          : { query: item.query, time: { date: '2026-10', topic: item.query } };
+      const message = calls.length === 4 ? answer(item.expected).message : {
+        ...searchCall(), tool_calls: [{ id: 'lookup', type: 'function', function: {
+          name: 'suzu_memory_search', arguments: JSON.stringify(args) } }],
+      };
+      return Response.json({ model: 'fixture', choices: [{ finish_reason: 'stop', message }] });
+    } });
+    assert.equal(result.summary.correct, 1, JSON.stringify(result.rows.map(row => row.failure)));
+  }
+  const [enTool, enError, enDateError, enResult] = memoryCalls.get('en');
+  const [zhTool, zhError, zhDateError, zhResult] = memoryCalls.get('zh');
+  assert.match(extractionCalls.get('en'), /-1 for the previous period/u);
+  assert.doesNotMatch(extractionCalls.get('en'), /\p{Script=Han}/u);
+  assert.match(extractionCalls.get('zh'), /上一个或昨天为 -1/u);
+  const schemaWithDescriptionLocations = language => JSON.parse(extractionCalls.get(language).split('\n').at(-1),
+    (key, value) => key === 'description' && typeof value === 'string' && value.trim() ? true : value);
+  assert.deepEqual(schemaWithDescriptionLocations('en'), schemaWithDescriptionLocations('zh'));
+  assert.match(enTool.instructions, /Answer the question/u);
+  assert.match(enTool.question, /^Current time: /u);
+  assert.match(zhTool.instructions, /根据已有的对话证据简洁作答/u);
+  assert.match(zhTool.question, /^当前时间：/u);
+  assert.match(enTool.tool.parameters.properties.time.properties.offset.description, /-1month for last month/u);
+  assert.match(enTool.tool.parameters.properties.time.properties.order.description, /time\.order/u);
+  assert.doesNotMatch(JSON.stringify(enTool.tool) + enError.result + enDateError.result + enResult.result, /\p{Script=Han}/u);
+  assert.match(enError.result, /Put order and topic inside time/u);
+  assert.match(enDateError.result, /time\.unit.*2023-05.*-1month/u);
+  assert.match(enResult.result, /Memory reference: m1[\s\S]*We had the cedar picnic at Lake Hill\./u);
+  assert.match(zhTool.tool.parameters.properties.time.properties.offset.description, /上个月用 -1month/u);
+  assert.match(zhError.result, /order 和 topic 填在 time 内/u);
+  assert.match(zhDateError.result, /time\.unit.*2023-05.*-1month/u);
+  assert.match(zhResult.result, /记忆编号：m1[\s\S]*我们在湖山举行了雪松野餐。/u);
+});
+
+test('English benchmark preparation and answering send no Chinese instructions or generated labels', async t => {
+  const root = temporary(t), dataset = fixture(), [sample] = dataset.samples;
+  const quote = 'I bought apples for the cedar picnic and booked the picnic shelter. I love apples.';
+  sample.turns = [{ recordedAt: now, userMessage: { text: quote } }];
+  sample.questions = [{ id: 'q1', question: 'What did Avery buy for the cedar picnic?', reference: 'Apples', cutoff: 1, now }];
+  const benchmarkConfig = { ...config, providers: { ...config.providers,
+    embedding: { baseUrl: 'https://embedding.test/v1', model: 'fixture-vectors', dimensions: 2, apiKey: 'fixture-key' } } };
+  const event = (title, content) => ({ title, content, classification: { category: 'event' },
+    subject: { name: 'Avery' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'historical',
+    revisionAction: 'add', evidence: ['M0001'], time: null, confidence: 0.98, importance: 0.8 });
+  const apples = event('Buy apples', 'Avery bought apples for the cedar picnic.');
+  const shelter = event('Book picnic shelter', 'Avery booked the picnic shelter.');
+  const preference = { ...apples, title: 'Likes apples', content: 'Avery loves apples.',
+    classification: { category: 'preference', key: 'likes-apples', label: 'apples' }, temporalState: 'current' };
+  const calls = [], violations = [];
+  const result = await runNativeMemoryBenchmark({ dataset, config: benchmarkConfig, outputDirectory: path.join(root, 'run'),
+    fetchImpl: async (url, init) => {
+      const request = JSON.parse(init.body);
+      const system = request.messages?.[0]?.content || '';
+      const properties = system.split('\n').at(-1)?.startsWith('{') ? JSON.parse(system.split('\n').at(-1)).properties : {};
+      const input = request.messages?.at(-1)?.content;
+      let phase, output;
+      if (new URL(url).pathname.endsWith('/embeddings')) {
+        phase = 'embedding';
+        output = { model: request.model, data: request.input.map((_, index) => ({ index, embedding: [0.6, 0.8] })) };
+      } else if (request.tools?.length) {
+        phase = 'answer';
+        output = request.messages.at(-1).role === 'tool' ? answer('Apples').message : searchCall();
+      } else if (properties.memories) {
+        phase = 'extraction';
+        output = { memories: [apples, { ...shelter, subject: { ref: 'P99' } }, preference] };
+      } else if (properties.structure) {
+        phase = 'organization';
+        const material = JSON.parse(input);
+        const [firstMemberId, secondMemberId] = material.memories.filter(row => row.kind === 'event').map(row => row.id);
+        output = { structure: { creations: firstMemberId && secondMemberId ? [{ kind: 'episode',
+          title: 'Cedar picnic preparation', content: '', firstMemberId, secondMemberId, additionalMemberIds: [],
+          confidence: 0.98, rationale: 'Both actions prepared the same picnic.', subjectRole: 'user', subjectKey: 'avery', actorRoles: [] }] : [], attachments: [] },
+        relations: { proposals: [] }, continuity: { matches: [] } };
+      } else if (properties.results && system.includes('validationError')) {
+        phase = 'repair';
+        const { candidates } = JSON.parse(input);
+        output = { results: candidates.map(({ candidateIndex }) => ({ candidateIndex, status: 'repaired', memories: [shelter] })) };
+      } else if (properties.results) {
+        phase = 'state';
+        const { tasks } = JSON.parse(input);
+        output = { results: tasks.map(({ taskId, memoryIds }) => ({ taskId, matchRef: '', links: [], formation: [],
+          observations: memoryIds.map(memoryId => ({ memoryId, sourceIds: [], verdict: 'assertion', targetMatch: 'exact',
+            subjectMatch: 'same', basis: 'self_report', stance: 'affirm', time: 'current', change: 'none',
+            value: 'Avery loves apples.', scope: '', confidence: 0.98, reason: 'Direct statement.',
+            scopeKind: 'exact_object', signal: 'none' })) })) };
+      } else if (properties.title && properties.content) {
+        phase = 'summary';
+        output = { title: 'Cedar picnic preparation', content: 'Avery bought apples and booked the shelter for the cedar picnic.' };
+      } else {
+        throw new Error('The test provider received an unhandled request.');
+      }
+      calls.push(phase);
+      const chinese = JSON.stringify(request).match(/.{0,40}\p{Script=Han}.{0,40}/u);
+      if (chinese) violations.push([phase, chinese[0]]);
+      if (phase === 'embedding') return Response.json(output);
+      const message = phase === 'answer' ? output : { role: 'assistant', content: JSON.stringify(output) };
+      return Response.json({ model: request.model, choices: [{ finish_reason: 'stop', message }] });
+    } });
+  assert.deepEqual(violations, []);
+  assert.equal(result.summary.correct, 1, JSON.stringify(result.rows.map(row => row.failure)));
+  for (const phase of ['extraction', 'repair', 'state', 'organization', 'summary', 'embedding', 'answer']) {
+    assert.ok(calls.includes(phase), `Missing provider request for ${phase}: ${calls.join(', ')}`);
+  }
+  assert.ok(result.rows[0].retrievals.some(page => page.records.some(record => record.text.includes('cedar picnic'))));
+  const reader = createMemoryServiceFromConfig(benchmarkConfig, { overrides: {
+    dataRoot: path.join(root, 'run', 'samples', sha(sample.id), 'memory'), agentId: 'benchmark', readOnly: true } });
+  try {
+    const { items } = reader.listMemories({ kinds: ['episode'] });
+    assert.ok(items.some(memory => memory.content === 'Avery bought apples and booked the shelter for the cedar picnic.'));
+  } finally { await reader.close(); }
+});
+
 test('checkpoint readers run concurrently without database copies, future history, or gold answers in model input; resume makes no calls', async t => {
   const root = temporary(t), output = path.join(root, 'run'), snapshots = [], ids = [], hashes = new Map();
   let active = 0, peak = 0;
@@ -277,9 +418,10 @@ test('CLI completes a control run and closes progress service without leaving a 
   const data = fixture(); data.samples[0].questions = data.samples[0].questions.slice(0, 1);
   fs.writeFileSync(file, JSON.stringify(data)); fs.writeFileSync(configuration, JSON.stringify(config));
   const result = await runMemoryBenchmarkCli({ args: ['--dataset', file, '--config', configuration,
-    '--output', path.join(root, 'run'), '--modes', 'no-memory', '--progress'],
+    '--output', path.join(root, 'run'), '--language', 'zh', '--modes', 'no-memory', '--progress'],
     complete: async () => answer('A'), stdout: { write: text => output.push(text) } });
   assert.equal(result.summary.correct, 1);
+  assert.equal(result.settings.language, 'zh');
   const url = output.find(text => text.startsWith('进度：')).trim().slice(3);
   await assert.rejects(fetch(url));
   assert.ok(!fs.existsSync(path.join(root, 'run', 'run.lock')));

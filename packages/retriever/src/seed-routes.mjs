@@ -133,15 +133,16 @@ function priorContribution(node) {
 
 // Share base lexical scores only within one query and node snapshot. Route
 // admission, priors and adjustments are still calculated by each caller.
-export function createSeedLexicalScorer(preparedQuery, { includeQuestions = false, conceptLabels = new Map() } = {}) {
+export function createSeedLexicalScorer(preparedQuery, { includeQuestions = false, conceptLabels = new Map(), participantText } = {}) {
   const scores = new WeakMap();
   const exactShortTopics = new Set(preparedQuery.exactShortTopics);
   const prepare = node => {
     let entry = scores.get(node);
     if (!entry) {
-      const content = node.content;
+      const text = participantText?.get(node.id);
+      const content = text?.content ?? node.content;
       const statements = node.kind === 'utterance' ? utteranceStatements(content) : null;
-      const document = buildMemorySearchDocument(node, {
+      const document = buildMemorySearchDocument(text ? { ...node, ...text } : node, {
         content: statements && !includeQuestions ? statements.text : content, conceptLabels: conceptLabels.get(node.id),
       });
       const lexical = lexicalScore(preparedQuery, [node.event_date, document.title, document.content].filter(Boolean).join('\n'));
