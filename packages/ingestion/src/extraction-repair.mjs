@@ -237,7 +237,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
     const { memories } = output;
     const confirmedEntities = memories.flatMap(memory => memory.entityMentions || []);
     for (const { ref, kind, name, aliases, evidence } of confirmedEntities) {
-      const anchor = evidence && { sourceRef: evidence.sourceRef, quote: evidence.quote };
+      const anchor = evidence && { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote };
       declarations.set(ref, { ref, kind, name, aliases, ...(anchor && { evidence: anchor }) });
     }
     const before = repaired.length;

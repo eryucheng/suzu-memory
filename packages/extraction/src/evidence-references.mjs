@@ -1,6 +1,8 @@
 const boundaries = /[，,。？！!?；;\n]/u;
 const brackets = new Map([['“', '”'], ['「', '」'], ['『', '』'], ['（', '）'], ['(', ')'], ['《', '》'], ['[', ']']]);
 export const EXTRACTION_MODEL_SOURCE_REFERENCE = { type: 'string', pattern: '^M[0-9]{4}(?:\\.[1-9][0-9]*)?$' };
+const evidenceReferencePattern = new RegExp(EXTRACTION_MODEL_SOURCE_REFERENCE.pattern, 'u');
+export const isExtractionEvidenceReference = ref => typeof ref === 'string' && evidenceReferencePattern.test(ref);
 
 export const EXTRACTION_MODEL_EVIDENCE = {
   type: 'array',
@@ -47,6 +49,20 @@ export function formatExtractionEvidence(text, sourceRef, references) {
     references.set(sourceRef + '.' + ordinal, sourceRef);
     return '〔' + ordinal + '〕' + fragment;
   }).join('');
+}
+
+export function locateExtractionEvidence(sourceRef, findMessage) {
+  const [messageRef, ordinal] = sourceRef.split('.');
+  const message = findMessage(messageRef);
+  if (!message) return;
+  const text = String(message.text);
+  if (!ordinal) return { message, text, offset: 0 };
+  const fragments = splitEvidenceFragments(text);
+  const index = Number(ordinal) - 1;
+  const fragment = fragments[index];
+  if (fragment === undefined) return;
+  const offset = fragments.slice(0, index).reduce((start, part) => start + part.length, 0);
+  return { message, text: fragment, offset };
 }
 
 /** Resolve whole-message and fragment references to the same archived source. */

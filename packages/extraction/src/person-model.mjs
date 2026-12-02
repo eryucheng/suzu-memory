@@ -4,6 +4,7 @@ import { actorEntityId, createPersonModelCodec, createPersonFactView, listPerson
   KINSHIP_ROLE_ALIASES, personNameTerms, mergePersonModelTables, normalizePersonText, decodePersonText, encodePersonText } from '@suzu-memory/core';
 import { collectExtractionActors, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { extractionRelationshipComparison, readExtractionRelationships } from './relationship-judgment.mjs';
+import { locateExtractionEvidence } from './evidence-references.mjs';
 
 const real = { reality: 'real' };
 const realWorldKey = personWorldKey(real);
@@ -254,14 +255,15 @@ export function mapExtractionDraft(draft, model, { toWire = false } = {}) {
 
 export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId }) {
   const evidence = declaration.evidence;
-  const anchor = evidence && findMessage(evidence.sourceRef);
+  const location = evidence && locateExtractionEvidence(evidence.sourceRef, findMessage);
+  const anchor = location?.message;
   const first = sources[0];
   const inWindow = anchor && first && anchor.archiveWindowId === first.archiveWindowId
     && personWorldKey(extractedMemoryWorld(candidate, anchor)) === personWorldKey(extractedMemoryWorld(candidate, first));
-  const eligible = evidence ? (inWindow ? [anchor] : []) : sources;
+  const eligible = evidence ? (inWindow ? [location] : []) : sources.map(message => ({ message, text: String(message.text), offset: 0 }));
   const labels = [declaration.name, ...declaration.aliases];
-  const mentions = label => eligible.flatMap(message =>
-    [...entityLabelMatches(String(message.text), label)].map(range => ({ message, ...range })));
+  const mentions = label => eligible.flatMap(({ message, text, offset }) =>
+    [...entityLabelMatches(text, label)].map(({ start, end }) => ({ message, start: start + offset, end: end + offset })));
   const label = evidence?.quote || labels.find(label => mentions(label).length);
   const english = personModel?.language === 'en';
   if (!label || !labels.some(name => [...entityLabelMatches(entityLabelKey(label), entityLabelKey(name))].length)) {
@@ -277,8 +279,10 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
   const aliases = declaration.aliases.filter(name => [...entityLabelMatches(String(message.text), name)].length);
   const fingerprint = [agentId, message.id || message.memoryRef, message.timestamp, message.text, personWorldKey(world), declaration.kind, start, end];
   const entityId = known || 'entity-' + createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex').slice(0, 24);
+  const fragmentRef = evidence?.sourceRef !== message.memoryRef ? evidence?.sourceRef : undefined;
   return { ...declaration, aliases, entityId, world, ...(known && { known: true }),
-    evidence: { sourceRef: message.memoryRef, quote: message.text.slice(start, end), start_utf16: start, end_utf16: end } };
+    evidence: { sourceRef: message.memoryRef, quote: message.text.slice(start, end), start_utf16: start, end_utf16: end,
+      ...(fragmentRef && { fragmentRef }) } };
 }
 
 export function extractionPersonText(value, codec, declarations) {

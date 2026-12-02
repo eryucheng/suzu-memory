@@ -25,7 +25,8 @@ import {
 import { collectExtractionActors, extractionParticipantNameKey, resolveExtractionActor, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { createExtractionPersonModel, anchorExtractionPerson, extractionPersonText } from './person-model.mjs';
 import { extractionModelCalendarTime, sourcedExtractionTime, resolveExtractionCalendarTime } from './temporal-evidence.mjs';
-import { decodeExtractionEvidence, formatExtractionEvidence, EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE } from './evidence-references.mjs';
+import { decodeExtractionEvidence, formatExtractionEvidence, isExtractionEvidenceReference, locateExtractionEvidence,
+  EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE } from './evidence-references.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 import { RELATIONSHIP_JUDGMENT, relationshipJudgmentGuidance, normalizeExtractionRelationshipJudgment,
   validateExtractionRelationshipJudgment } from './relationship-judgment.mjs';
@@ -704,14 +705,16 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     validationError = error;
   }
   if (!Array.isArray(parsed.memories)) throw new Error(say('memories 必须是数组。', 'memories must be an array.'));
-  const { byRef: entityByRef, errors: entityErrors, tableError } = extractionEntityTable(parsed.entities, entityBindings, Boolean(failures), english);
+  const messagesByRef = messages ? new Map(messages.map(message => [message.memoryRef, message])) : null;
+  const { byRef: entityByRef, errors: entityErrors, tableError } = extractionEntityTable(parsed.entities, {
+    bindings: entityBindings, inspect: Boolean(failures), english, findMessage: messagesByRef && (ref => messagesByRef.get(ref)),
+  });
   const getEntity = ref => {
     const entity = entityByRef.get(ref);
     const issue = entityErrors.get(ref) || (!entity && tableError);
     if (issue) throw issue;
     return entity;
   };
-  const messagesByRef = messages ? new Map(messages.map(message => [message.memoryRef, message])) : null;
   const normalizeMemory = normalize ? extractionMemoryNormalizer(context, entityByRef, messagesByRef) : null;
   const properties = LONG_TERM_EXTRACTION_SCHEMA.properties.memories.items.properties;
   const optionalFields = ['entityRefs', 'time', 'evidence', 'sourceRefs'];
@@ -862,7 +865,7 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     ...(Array.isArray(parsed.causalExcerpts) ? { causalExcerpts: parsed.causalExcerpts } : {}), memories } };
 }
 
-function extractionEntityTable(value, bindings = new Map(), inspect = false, english = false) {
+function extractionEntityTable(value, { bindings = new Map(), inspect = false, english = false, findMessage } = {}) {
   const byRef = new Map(bindings);
   const errors = new Map();
   if (value == null) return { byRef, errors };
@@ -881,18 +884,26 @@ function extractionEntityTable(value, bindings = new Map(), inspect = false, eng
         || !Array.isArray(entity.aliases) || entity.aliases.some(alias => typeof alias !== 'string' || !clean(alias))) {
         throw new Error(english ? `entities[${index}] is invalid.` : `entities[${index}] 无效。`);
       }
-      if (entity.evidence != null) {
-        exactFields(entity.evidence, ['sourceRef', 'quote'], [], 'entities.evidence', english);
-        if (typeof entity.evidence.sourceRef !== 'string' || !/^M[0-9]{4}$/u.test(entity.evidence.sourceRef)
-          || typeof entity.evidence.quote !== 'string' || !entity.evidence.quote.trim()) {
-          throw new Error(english ? 'A new person needs a valid source reference and quotation.' : '新人物原话锚点无效。');
+      let evidence = entity.evidence;
+      if (evidence != null) {
+        exactFields(evidence, ['sourceRef', 'quote'], [], 'entities.evidence', english);
+        const { sourceRef, quote } = evidence;
+        if (!isExtractionEvidenceReference(sourceRef) || typeof quote !== 'string' || !quote.trim()) {
+          throw new Error(english ? 'Entity evidence requires a valid source reference and quotation.' : '实体原话锚点无效。');
+        }
+        if (findMessage) {
+          const location = locateExtractionEvidence(sourceRef, findMessage);
+          if (!location?.text.includes(quote)) {
+            throw new Error(english ? `The entity quotation must appear verbatim in ${sourceRef}.` : `实体引文应逐字出现在所引用的 ${sourceRef} 中。`);
+          }
+          if (!PERSONAL_ENTITY_KINDS.has(entity.kind)) evidence = { sourceRef: location.message.memoryRef, quote };
         }
       }
       refs.add(ref);
       const known = bindings.get(ref);
       if (!known) {
         byRef.set(ref, { ref, kind: entity.kind, name: clean(entity.name), aliases: [...new Set(entity.aliases.map(clean))],
-          ...(entity.evidence && { evidence: entity.evidence }) });
+          ...(evidence && { evidence }) });
       } else {
         if (known.kind !== entity.kind) throw new Error(`Entity ${ref} has type ${known.kind}; use a new reference for a different type.`);
         const names = new Set([known.name, ...known.aliases].map(entityNameKey));

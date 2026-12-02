@@ -347,7 +347,7 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
     const currentRefs = sourceIsCurrent ? new Set(messages.filter(sourceIsCurrent).map(message => message.memoryRef)) : null;
     const valid = (parsedOutput?.memories || []).filter(memory => !currentRefs || memory.sourceRefs.every(ref => currentRefs.has(ref)));
     const established = new Map(valid.flatMap(memory => memory.entityMentions || []).map(({ ref, kind, name, aliases, evidence }) =>
-      [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.sourceRef, quote: evidence.quote } }) }]));
+      [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote } }) }]));
     let repair = { memories: [], recoveredCount: 0, rejected: [], failures: [], returnedCount: 0, generations: [], state: null };
     const candidates = failures.map(({ candidate, index, error }) => {
       const entities = extractionEntityDeclarationsFor([candidate], inspected.entities, established);

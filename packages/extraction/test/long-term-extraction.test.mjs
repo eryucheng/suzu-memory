@@ -25,6 +25,7 @@ import {
   loadLongTermExtractionSystemPrompt,
   collectExtractionActors, createExtractionPersonModel,
   detectExtractionLanguage,
+  inspectGeneratedLongTermExtraction,
   parseGeneratedLongTermExtraction,
   normalizeGeneratedLongTermExtraction,
   resolveExtractionParticipant,
@@ -704,6 +705,66 @@ test('each semantic category retains its domain kind without a second classifica
     assert.equal(memory.revisionAction, 'update');
     assert.equal(memory.canonicalKey, category === 'event' ? '' : 'same-fact');
   }
+});
+
+const shadowSource = { id: 'adoption', role: 'user', speaker: 'Lin', timestamp: '2026-10-12T11:00:00Z',
+  text: 'I adopted a puppy. Her name is Shadow!' };
+const shadowDeclaration = { ref: 'E1', kind: 'animal', name: 'Shadow', aliases: [],
+  evidence: { sourceRef: 'M0001.2', quote: 'Her name is Shadow!' } };
+const shadowMemory = { classification: { category: 'event' }, subject: { name: 'Lin' }, actors: [],
+  title: 'Adopted Shadow', content: 'Lin adopted a puppy named Shadow.', entityRefs: ['E1'],
+  reality: 'real', evidenceMode: 'explicit', temporalState: 'historical', time: null,
+  confidence: 1, importance: 0.6, evidence: ['M0001.1', 'M0001.2'] };
+
+test('entity evidence in a numbered fragment resolves to the original message in the archive', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const identity = { companionId: 'owner', primaryUserId: 'lin', primaryUserName: 'Lin' };
+  const built = buildLongTermExtractionInput({ identity, repository, messages: [shadowSource] });
+  const { output } = inspectGeneratedLongTermExtraction({ entities: [shadowDeclaration], memories: [shadowMemory] }, built);
+  assert.equal(output.memories.length, 1);
+  const [memory] = output.memories;
+  assert.deepEqual(memory.sourceRefs, ['M0001']);
+  assert.equal(memory.entityMentions[0].evidence.sourceRef, 'M0001');
+  const archived = archiveLongTermEvidence({ repository, agentId: 'owner', identity,
+    messages: built.messages, generatedMemories: output.memories, batchId: 'adoption' });
+  const [{ memoryId, status }] = archived.candidateResults;
+  assert.equal(status, 'created');
+  assert.equal(repository.listMemorySources(memoryId)[0].content, shadowSource.text);
+  assert.ok(repository.listMemoryEntities(memoryId).some(entity => entity.kind === 'animal' && entity.canonical_name === 'Shadow'));
+});
+
+test('entity evidence requires a verbatim quote in the cited fragment or message', () => {
+  const built = buildLongTermExtractionInput({ messages: [shadowSource] });
+  const { entityRefs, ...independent } = shadowMemory;
+  const otherMemory = { ...independent, title: 'Adopted a puppy', content: 'Lin adopted a puppy.', evidence: ['M0001.1'] };
+  const supported = { ...shadowDeclaration, evidence: { sourceRef: 'M0001', quote: shadowDeclaration.evidence.quote } };
+  assert.equal(parseGeneratedLongTermExtraction({ entities: [supported], memories: [shadowMemory] }, built).memories.length, 1);
+  for (const [sourceRef, quote] of [
+    ['M0001.1', shadowDeclaration.evidence.quote],
+    ['M0001.3', shadowDeclaration.evidence.quote],
+    ['M0002.2', shadowDeclaration.evidence.quote],
+    ['M0001', 'Her name is Luna!'],
+  ]) {
+    const entities = [{ ...shadowDeclaration, evidence: { sourceRef, quote } }];
+    assert.throws(() => parseGeneratedLongTermExtraction({ entities, memories: [shadowMemory] }, built));
+    const { output, failures } = inspectGeneratedLongTermExtraction({ entities, memories: [shadowMemory, otherMemory] }, built);
+    assert.deepEqual(failures.map(failure => failure.index), [0]);
+    assert.deepEqual(output.memories.map(memory => memory.content), [otherMemory.content]);
+  }
+});
+
+test('a person cited in a fragment keeps the occurrence selected within the message', () => {
+  const text = 'Mira called first. Mira called again.';
+  const built = buildLongTermExtractionInput({ messages: [{ ...shadowSource, id: 'calls', text }] });
+  const entities = [{ ref: 'E1', kind: 'person', name: 'Mira', aliases: [], evidence: { sourceRef: 'M0001.2', quote: 'Mira' } }];
+  const memories = [{ ...shadowMemory, subject: { ref: 'E1' }, title: 'Second call', content: 'Mira called again.', evidence: ['M0001.2'] }];
+  const [memory] = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  const { sourceRef, quote, start_utf16: start, end_utf16: end } = memory.entityMentions[0].evidence;
+  assert.equal(sourceRef, 'M0001');
+  assert.equal(start, text.lastIndexOf('Mira'));
+  assert.equal(text.slice(start, end), quote);
 });
 
 
