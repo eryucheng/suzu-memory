@@ -1097,8 +1097,8 @@ test('recovers malformed provider output in extraction and repair and bills each
   const corrected = generatedEventCandidate({ sourceRefs: ['M0001'] });
   const [memory] = extractionModelFixture([corrected]);
   const repairResult = { results: [{ candidateIndex: 0, status: 'repaired', memories: [memory] }] };
-  const requests = [];
-  const generator = createOpenAiCompatibleStructuredGenerator({
+  const requests = [], modelSchemas = [];
+  const native = createOpenAiCompatibleStructuredGenerator({
     connection: { baseUrl: 'https://example.test', model: 'fixture', apiKey: 'fixture' },
     fetchImpl: async (_url, { body }) => {
       const request = JSON.parse(body);
@@ -1110,6 +1110,10 @@ test('recovers malformed provider output in extraction and repair and bills each
       });
     },
   });
+  const generator = Object.assign(request => {
+    modelSchemas.push(request.modelSchema);
+    return native(request);
+  }, native);
   const charges = [];
   const result = await withUsageRecorder(charge => charges.push(charge), () => processPendingCompanionEvents({
     repository, agentId: AGENT_ID, identity: IDENTITY, generator, now: new Date('2026-08-04T02:05:00.000Z'),
@@ -1118,14 +1122,14 @@ test('recovers malformed provider output in extraction and repair and bills each
   assert.equal(requests.length, 3);
   assert.equal(Buffer.byteLength(initialReply), 15);
   assert.deepEqual(requests.map(request => request.max_tokens), [32_768, 32_768, 32_768]);
-  const initialSchema = JSON.parse(requests[0].messages[0].content.split('\n').at(-1)).properties.memories.items;
-  const repairSchema = JSON.parse(requests[1].messages[0].content.split('\n').at(-1)).properties.results.items.anyOf
+  const initialSchema = modelSchemas[0].properties.memories.items;
+  const repairSchema = modelSchemas[1].properties.results.items.anyOf
     .find(branch => branch.properties.memories).properties.memories.items;
   const habitFields = schema => Object.keys(schema.properties.classification.anyOf
     .find(branch => branch.properties.category.enum.includes('habit')).properties);
   const { sourceRefs, ...repairFields } = repairSchema.properties;
   const { evidence, ...initialFields } = initialSchema.properties;
-  assert.deepEqual(repairFields, initialFields);
+  assert.deepEqual(new Set(Object.keys(repairFields)), new Set(Object.keys(initialFields)));
   const classificationFor = (schema, category) => schema.properties.classification.anyOf
     .find(branch => branch.properties.category.enum.includes(category));
   assert.equal(Object.hasOwn(classificationFor(initialSchema, 'habit').properties, 'revisionAction'), false);

@@ -107,11 +107,10 @@ test('relative event dates and ranges flow from the model response through archi
     connection: { baseUrl: 'https://example.test', model: 'fixture', apiKey: 'fixture' },
     fetchImpl: async (_url, { body }) => {
       calls++;
-      const schema = JSON.parse(JSON.parse(body).messages[0].content.split('\n').at(-1));
-      const range = schema.properties.memories.items.properties.time.anyOf.find(branch => branch.properties?.through);
-      assert.ok(!Object.hasOwn(range.properties, 'unit'));
-      assert.match('1week', new RegExp(range.properties.through.properties.offset.pattern, 'u'));
-      assert.equal(range.properties.through.properties.weekday.maximum, 7);
+      const system = JSON.parse(body).messages[0].content;
+      assert.doesNotMatch(system, /\bunit\??: /u);
+      assert.match(system, /through\?: \{[\s\S]*?weekday\?: integer \(1–7\)/u);
+      assert.ok(system.includes(JSON.stringify('^(-?\\d+)(day|week|month|year)$')));
       return Response.json({ choices: [{ finish_reason: 'stop',
         message: { content: JSON.stringify({ memories: drafts }) } }] });
     },
@@ -289,8 +288,7 @@ test('a single extraction archives independent facts and their conditions from a
       const speaker = Object.entries(requestPeople(source)).find(([, labels]) => labels.includes('Mio'))?.[0];
       assert.ok(speaker);
       assert.ok(source.includes(speaker + '：〔1〕林岚雨天爱听老爵士，〔2〕晴天少听。〔3〕她吃辣就胃疼。'));
-      const schema = JSON.parse(packet.messages[0].content.split('\n').at(-1));
-      assert.equal(schema.properties.memories.items.properties.evidence.type, 'array');
+      assert.match(packet.messages[0].content, /\bevidence: Array<SourceRef> \(≥1 items\)/u);
       const memories = facts.map(({ category, key, content, evidence }) => ({
         title: content, content, classification: { category, key, label: content, target: null },
         subject: { ref: 'E1' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'current',

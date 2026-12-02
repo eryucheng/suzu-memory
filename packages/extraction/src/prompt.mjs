@@ -26,7 +26,7 @@ import { collectExtractionActors, extractionParticipantNameKey, resolveExtractio
 import { createExtractionPersonModel, anchorExtractionPerson, extractionPersonText } from './person-model.mjs';
 import { extractionModelCalendarTime, sourcedExtractionTime, resolveExtractionCalendarTime } from './temporal-evidence.mjs';
 import { decodeExtractionEvidence, formatExtractionEvidence, isExtractionEvidenceReference, locateExtractionEvidence,
-  EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE } from './evidence-references.mjs';
+  EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE, EXTRACTION_MODEL_SOURCE_REFERENCE } from './evidence-references.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 import { RELATIONSHIP_JUDGMENT, relationshipJudgmentGuidance, normalizeExtractionRelationshipJudgment,
   validateExtractionRelationshipJudgment } from './relationship-judgment.mjs';
@@ -44,6 +44,7 @@ const GENERATED_ACTOR_ROLES = MEMORY_ACTOR_ROLES.filter(role => !['subject', 'sp
 const PERSONAL_ENTITY_KINDS = new Set(['person', 'agent']);
 const ACTOR_ENTITY_KINDS = new Set([...PERSONAL_ENTITY_KINDS, 'animal', 'organization']);
 const GENERATED_EVIDENCE_MODES = EVIDENCE_MODES.filter(mode => ['explicit', 'observed', 'inferred'].includes(mode));
+const personReferencePattern = /^[PE][1-9][0-9]*$/u;
 const objectSchema = properties => ({ type: 'object', additionalProperties: false,
   properties, required: Object.keys(properties) });
 const description = (zh, en) => ({ zh, en });
@@ -340,26 +341,152 @@ const englishModelSchema = localizeSchema(modelExtractionSchema, 'en');
 englishModelSchema.properties.memories.items.properties.time.anyOf[0] = extractionModelCalendarTime('en');
 export const extractionModelSchema = language => language === 'en' ? englishModelSchema : LONG_TERM_EXTRACTION_MODEL_SCHEMA;
 
-function initialExtractionModelSchema(language) {
+const initialCategoryNotes = {
+  event: null,
+  reflection: null,
+  identity: description('个人身份和生平，包括本人的婚恋状态。', 'Biographical facts, including the subject’s own romantic or marital status.'),
+  belief: description('独立信念或观点。', 'An independent belief or view.'),
+  relationship: description('个人看法与共同确认的关系分别记录。', 'Record individual views and mutual relationships separately.'),
+  affective_association: description('与明确诱因相联的情绪。', 'Emotion tied to a trigger, including changes over time.'),
+  preference: description('喜恶或选择倾向', 'likes, dislikes or choices'),
+  habit: null,
+  disposition: null,
+  value: description('重视的原则', 'principles the subject values'),
+  plan: null,
+  commitment: null,
+  open_loop: description('待跟进的事项', 'matter awaiting follow-up'),
+  capability: description('知识、技能、熟练度和适用条件', 'knowledge or skill, proficiency and conditions'),
+  self_concept: description('对自我、角色或人生的理解', 'how the subject sees themselves, their roles or life story'),
+  condition: description('现实处境、需求或约束', 'current or past conditions, needs or constraints'),
+};
+
+function applyDescriptions(properties, notes, language) {
+  for (const [field, note] of Object.entries(notes)) {
+    if (note) properties[field].description = note[language];
+    else delete properties[field].description;
+  }
+}
+
+function describeInitialClassification(classification, person, language) {
+  delete classification.description;
+  for (const { properties } of classification.anyOf) {
+    const categories = properties.category.enum;
+    const notes = categories.filter(category => initialCategoryNotes[category]);
+    if (!notes.length) delete properties.category.description;
+    else properties.category.description = categories.length === 1 ? initialCategoryNotes[categories[0]][language]
+      : notes.map(category => `${category}=${initialCategoryNotes[category][language]}`).join(language === 'en' ? '. ' : '，');
+    switch (categories[0]) {
+      case 'event':
+        properties.revisionAction.description = description('更正用 correct，取消用 cancel，普通新增可填 null。',
+          'correct for corrections, cancel for cancellations, null for a new event.')[language];
+        break;
+      case 'reflection':
+        applyDescriptions(properties, { key: description('同一反思用同一个键，新反思可留空。', 'Stable key, empty for a new reflection.'),
+          target: description('明确谈到的对象，缺失时填 null。', 'Object explicitly discussed, null when unclear.') }, language);
+        break;
+      case 'identity':
+        applyDescriptions(properties.target.properties, {
+          identityField: description('occupation 包括曾任职业。', 'occupation includes past jobs.'),
+          fieldCardinality: description('婚恋用 single，可并存用 multi_item，经历顺序用 sequence。',
+            'single for romantic status, multi_item for coexisting values, sequence for a chronology.'),
+        }, language);
+        break;
+      case 'relationship': {
+        const target = properties.target.properties;
+        target.counterpart = person;
+        applyDescriptions(target, {
+          dimension: description('人际界限用 boundary，同事等关系用 other。', 'boundary for interpersonal limits, other for coworkers and similar roles.'),
+          roleCode: description('对端的亲属角色，其他情况填空。', 'Kinship role of the counterpart, empty otherwise.'),
+        }, language);
+        applyDescriptions(target.judgment.properties, {
+          matchRef: description('对应关系的 R 编号，新增填空，归属不明填 ambiguous。', 'Matching R reference, empty for new, ambiguous when unresolved.'),
+          value: description('关系的称谓或主张。', 'Form of address or relationship claim.'),
+          scope: description('适用范围，未指定时填空。', 'Scope, empty when unspecified.'),
+        }, language);
+        break;
+      }
+    }
+    const objectTarget = properties.target?.properties?.object ?? properties.target?.properties?.trigger
+      ?? properties.target?.anyOf?.[0]?.properties?.object;
+    if (objectTarget) {
+      objectTarget.title = 'ObjectTarget';
+      objectTarget.anyOf = [person, objectTarget.anyOf.at(-1)];
+      objectTarget.description = properties.target?.properties?.trigger
+        ? description('地点示例：{"target":{"trigger":{"world":"公园"}}}。',
+          'Place example: {"target":{"trigger":{"world":"the park"}}}.')[language]
+        : description('非人物对象用 world。', 'Use world for a non-person target.')[language];
+    }
+  }
+}
+
+function initialExtractionModelSchema(language, useDefaultPrompt) {
   const schema = structuredClone(extractionModelSchema(language));
-  const item = schema.properties.memories.items;
+  const { entities, memories } = schema.properties;
+  const entity = entities.items.properties;
+  entity.evidence.properties.sourceRef = { ...EXTRACTION_MODEL_SOURCE_REFERENCE, title: 'SourceRef' };
+  entity.evidence.properties.quote.description = description('同一字面措辞填入 name 或 aliases。',
+    'Use this exact wording in name or aliases.')[language];
+  const item = memories.items;
   const { classification, subject, sourceRefs: _sourceRefs, ...fields } = item.properties;
   item.properties = { classification, subject, evidence: localizeSchema(EXTRACTION_MODEL_EVIDENCE, language), ...fields };
   item.required = item.required.map(field => field === 'sourceRefs' ? 'evidence' : field);
+  const [calendar, date, unknown] = fields.time.anyOf;
+  fields.time.anyOf = [calendar, date, unknown];
+  if (!useDefaultPrompt) return schema;
+
+  delete memories.description;
+  delete entities.description;
+  applyDescriptions(entity, { aliases: description('原文提供的其他名称。', 'Other names from the source.'),
+    evidence: description('本窗口内的字面姓名或称谓。', 'Literal name or form of address from this window.') }, language);
+  const modelPerson = fields.actors.items.properties.person;
+  modelPerson.title = 'Person';
+  modelPerson.anyOf[0].title = 'PersonRef';
+  modelPerson.anyOf[0].properties.ref.title = 'ParticipantRef';
+  modelPerson.anyOf[1].title = 'NamedPerson';
+  subject.anyOf = [modelPerson, subject.anyOf.at(-1)];
+  describeInitialClassification(classification, modelPerson, language);
+  applyDescriptions(item.properties, {
+    subject: description('人物表用 {"ref":"P1"}，已声明的人、动物或组织用 {"ref":"E1"}，原文名称用 {"name":"…"}。',
+      'Use {"ref":"P1"} for a listed person, {"ref":"E1"} for a declared person, animal or organization, or {"name":"…"} for a literal name.'),
+    evidence: description('先列核心证据，再列其他支持消息。', 'Primary evidence first, then other supporting messages.'),
+    title: null,
+    content: description('title 和 content 中用 ⟦P1⟧ 指称人物表中的人。', 'Use ⟦P1⟧ for listed people in title and content.'),
+    entityRefs: null,
+    actors: null,
+    reality: description('创作交流为 real，作品情节为 fictional，梦境为 dream。', 'real for creating or discussing a work, fictional for its events, dream for dream events.'),
+    evidenceMode: description('explicit 原文明示，observed 直接观察，inferred 基于证据推断。', 'explicit = stated, observed = directly observed, inferred = reversible inference.'),
+    time: null,
+  }, language);
+  delete fields.actors.items.properties.role.description;
+  applyDescriptions(calendar.properties, {
+    ref: description('本条内提供时间依据的证据。', 'Evidence reference that anchors the time.'),
+    date: description('YYYY、YYYY-MM、YYYY-MM-DD，或含首尾的 2023-05..2023-07。', 'YYYY, YYYY-MM, YYYY-MM-DD or inclusive range 2023-05..2023-07.'),
+    offset: description('相对发言日。本周 0week，上月 -1month，下周 1week。', 'Relative to the message date. 0week for this week, -1month for last month, 1week for next week.'),
+    weekday: description('配合 week 偏移，周一=1 到周日=7。上周五指发言日前最近的周五。',
+      'With week offsets, Monday=1 through Sunday=7. For last Friday, choose the latest Friday before the message date.'),
+    month: description('配合 year 偏移选择月份。', 'Select a month within a year offset.'),
+    day: description('配合 month 偏移，或 year 偏移加 month。', 'Select a day within a month offset, or a year offset with month.'),
+    boundary: description('选周期首日或末日。整个周期时省略。', 'Select the first or last day of a period. Omit for the whole period.'),
+    through: description('区间结束，含结束日，字段和基准同起点。', 'Inclusive end of a range, with the same fields and anchor as the start.'),
+    spansRange: description('事件贯穿整个区间时填 true。', 'Use true when the event spans the whole range.'),
+    clock: description('now 取发言时刻。明确钟点用当地 HH:mm 加日期。', 'now takes the message timestamp. Use local HH:mm with a date for a stated time.'),
+  }, language);
   return schema;
 }
-const initialModelSchemas = { zh: initialExtractionModelSchema('zh'), en: initialExtractionModelSchema('en') };
+const initialModelSchemas = { zh: initialExtractionModelSchema('zh', true), en: initialExtractionModelSchema('en', true) };
+const customPromptModelSchemas = { zh: initialExtractionModelSchema('zh', false), en: initialExtractionModelSchema('en', false) };
 
 export function buildLongTermExtractionRequest({ systemPrompt, ...source }) {
   const built = buildLongTermExtractionInput(source);
   const english = built.promptLanguage === 'en';
+  const suppliedPrompt = clean(systemPrompt);
   return { built, request: {
     input: built.input,
     modelInput: built.modelInput,
-    systemPrompt: clean(systemPrompt) || loadLongTermExtractionSystemPrompt(english ? ENGLISH_PROMPT_PATH : undefined),
+    systemPrompt: suppliedPrompt || loadLongTermExtractionSystemPrompt(english ? ENGLISH_PROMPT_PATH : undefined),
     promptLanguage: built.promptLanguage,
     schema: LONG_TERM_EXTRACTION_SCHEMA,
-    modelSchema: initialModelSchemas[built.promptLanguage],
+    modelSchema: (suppliedPrompt ? customPromptModelSchemas : initialModelSchemas)[built.promptLanguage],
     schemaName: 'long-term-memory-extraction-v4',
     timeZone: built.timeZone,
     extractionContext: built,
@@ -536,7 +663,7 @@ function requireEnum(value, allowed, path, english = false) {
 
 function validatePerson(value, path, { scope = false, world = false, english = false } = {}) {
   exactFields(value, [], ['ref', 'name', ...(scope ? ['scope'] : []), ...(world ? ['world'] : [])], path, english);
-  if (Object.hasOwn(value, 'ref') && Object.keys(value).length === 1 && typeof value.ref === 'string' && /^[PE][1-9][0-9]*$/u.test(value.ref)) return;
+  if (Object.hasOwn(value, 'ref') && Object.keys(value).length === 1 && typeof value.ref === 'string' && personReferencePattern.test(value.ref)) return;
   if (Object.hasOwn(value, 'name') && Object.keys(value).length === 1 && typeof value.name === 'string' && clean(value.name)) return;
   if (world && Object.keys(value).length === 1 && typeof value.world === 'string' && clean(value.world)) return;
   if (scope && Object.keys(value).sort().join() === 'name,scope'
@@ -590,6 +717,28 @@ function stateDraftKey(category, label, candidate) {
   return 'state-draft-' + createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24);
 }
 
+function decodePersonReference(value) {
+  if (typeof value === 'string') return personReferencePattern.test(value) ? { ref: value } : value;
+  if (value && Object.hasOwn(value, 'ref') && typeof value.ref === 'string' && personReferencePattern.test(value.ref)
+    && Object.hasOwn(value, 'name') && Object.keys(value).length === 2) return { ref: value.ref };
+  return value;
+}
+
+function decodeTargetPeople(target) {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return target;
+  const decoded = { ...target };
+  for (const field of ['object', 'counterpart', 'trigger']) if (Object.hasOwn(decoded, field)) {
+    decoded[field] = decodePersonReference(decoded[field]);
+  }
+  const claim = decoded.judgment?.samePerson;
+  if (claim && typeof claim === 'object' && Object.hasOwn(claim, 'person') && Array.isArray(claim.anchors)) {
+    decoded.judgment = { ...decoded.judgment, samePerson: { ...claim, person: decodePersonReference(claim.person),
+      anchors: claim.anchors.map(anchor => anchor && Object.hasOwn(anchor, 'person')
+        ? { ...anchor, person: decodePersonReference(anchor.person) } : anchor) } };
+  }
+  return decoded;
+}
+
 function restoreMemoryFields(memory) {
   const category = memory.classification?.category;
   if (typeof category !== 'string' || !Object.hasOwn(CATEGORIES, category)) return memory;
@@ -622,6 +771,8 @@ function restoreMemoryFields(memory) {
     delete classification.target;
     delete candidate.target;
   }
+  if (Object.hasOwn(candidate, 'subject')) candidate.subject = decodePersonReference(candidate.subject);
+  if (Object.hasOwn(classification, 'target')) classification.target = decodeTargetPeople(classification.target);
   if (!stateful) {
     delete classification.label;
     delete candidate.label;
@@ -645,9 +796,11 @@ function restoreMemoryFields(memory) {
   }
   candidate.reality ??= 'real';
   if (!Object.hasOwn(candidate, 'actors')) candidate.actors = [];
-  if (Array.isArray(candidate.actors)) candidate.actors = candidate.actors.map(actor =>
-    actor && typeof actor === 'object' && !Array.isArray(actor) && !Object.hasOwn(actor, 'confidence')
-      ? { ...actor, confidence: candidate.confidence } : actor);
+  if (Array.isArray(candidate.actors)) candidate.actors = candidate.actors.map(actor => {
+    if (!actor || typeof actor !== 'object' || Array.isArray(actor)) return actor;
+    return { ...actor, ...(Object.hasOwn(actor, 'person') && { person: decodePersonReference(actor.person) }),
+      ...(!Object.hasOwn(actor, 'confidence') && { confidence: candidate.confidence }) };
+  });
   candidate.time ??= null;
   if (typeof candidate.time === 'string' && extractionDate.test(candidate.time)) candidate.time = { date: candidate.time };
   return candidate;

@@ -6,6 +6,7 @@ import { prepareRelationGeneration } from '../src/relation-service.mjs';
 import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
 import { readUsageEvents } from '@suzu-memory/usage-ledger';
 import { createTestDirectory } from '../../../test/support/suite-resources.mjs';
+import { modelOutputContract } from '../../../test/support/model-output-fields.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
@@ -277,21 +278,15 @@ test('native consolidation shares full evidence and restores references without 
       content: 'The venue closure caused Lin to cancel the museum visit.', firstMemberId: incoming.id, secondMemberId: old.id, additionalMemberIds: [],
       subjectRole: 'user', subjectKey: 'r1', actorRoles: [], confidence: 0.9, rationale: 'The closure and cancellation describe the same visit.' }],
       attachments: proposals.map(({ operation, rationale, ...item }) => item) };
-    const schema = JSON.parse(wire.messages[0].content.split('\n').at(-1)).properties;
-    const creations = schema.structure.properties.creations.items.properties;
-    assert.deepEqual(creations.firstMemberId?.enum, [incoming.id], 'Creation must offer only the selected incoming members.');
-    assert.deepEqual(creations.secondMemberId.enum, [old.id]);
-    assert.ok(schema.structure.properties.creations.items.required.includes('firstMemberId'));
-    assert.ok(schema.structure.properties.creations.items.required.includes('secondMemberId'));
-    const targets = schema.structure.properties.attachments.items.anyOf;
-    assert.equal(targets.length, 1); assert.deepEqual(targets[0].properties.targetMemoryId.enum, [container.id]);
-    assert.deepEqual(targets[0].properties.memberIds.items.enum, [incoming.id], 'Existing members must not be offered as additions.');
-    assert.equal(targets[0].properties.decisions, undefined);
-    assert.ok(!JSON.stringify(JSON.parse(wire.messages[0].content.split('\n').at(-1))).includes('"skip"'));
-    const causal = schema.relations.properties.proposals.items.properties;
-    assert.deepEqual(new Set(Object.keys(causal)), new Set(['relation', 'fromMemoryId', 'toMemoryId', 'evidenceSourceIds', 'confidence', 'rationale', 'scope']));
-    assert.deepEqual(causal.fromMemoryId.enum, [incoming.id, old.id]);
-    assert.deepEqual(causal.toMemoryId.enum, [incoming.id, old.id]);
+    const contract = modelOutputContract(wire);
+    const selected = JSON.stringify(incoming.id), prior = JSON.stringify(old.id);
+    assert.ok(contract.includes(`firstMemberId: ${selected}`), 'Creation must offer only the selected incoming members.');
+    assert.ok(contract.includes(`secondMemberId: ${prior}`));
+    assert.ok(contract.includes(`targetMemoryId: ${JSON.stringify(container.id)}`));
+    assert.ok(contract.includes(`memberIds: Array<${selected}>`), 'Existing members must not be offered as additions.');
+    assert.doesNotMatch(contract, /\bdecisions\??: |"skip"/u);
+    assert.ok(contract.includes(`fromMemoryId: ${selected} | ${prior}`));
+    assert.ok(contract.includes(`toMemoryId: ${selected} | ${prior}`));
     assert.deepEqual(input.selectionScope.relations,
       { currentMemoryIds: [incoming.id], historicalMemoryIds: [old.id], includeCurrentPairs: false });
     return Response.json({ model: wire.model, choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }],
@@ -644,8 +639,7 @@ test('retrospective attachments join old evidence to a topic already containing 
       calls++; const wire = JSON.parse(init.body), material = JSON.parse(wire.messages[1].content);
       const older = material.historicalMaterial.memories.find(item => item.eventDate === '2026-10-20'), target = material.candidateContainers[0];
       assert.ok(target.memberIds.includes(material.memories[0].id));
-      const [attachment] = JSON.parse(wire.messages[0].content.split('\n').at(-1)).properties.structure.properties.attachments.items.anyOf;
-      assert.deepEqual(attachment.properties.memberIds.items.enum, [older.id]);
+      assert.ok(modelOutputContract(wire).includes(`memberIds: Array<${JSON.stringify(older.id)}>`));
       return Response.json({ model: 'fixture', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
           structure: { creations: [], attachments: [{ targetMemoryId: target.id, title: '', content: summary,
             memberIds: [older.id], confidence: 0.9 }] },

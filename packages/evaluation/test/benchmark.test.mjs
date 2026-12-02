@@ -1,4 +1,5 @@
 import { extractionModelFixture } from '../../../test/support/extraction-fixtures.mjs';
+import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -88,9 +89,9 @@ test('the provider receives the instructions, search tool and labels in the sele
   assert.match(extractionCalls.get('en'), /0day/u);
   assert.doesNotMatch(extractionCalls.get('en'), /\p{Script=Han}/u);
   assert.match(extractionCalls.get('zh'), /0day/u);
-  const schemaWithDescriptionLocations = language => JSON.parse(extractionCalls.get(language).split('\n').at(-1),
-    (key, value) => key === 'description' && typeof value === 'string' && value.trim() ? true : value);
-  assert.deepEqual(schemaWithDescriptionLocations('en'), schemaWithDescriptionLocations('zh'));
+  const outputShape = language => modelOutputContract({ system: extractionCalls.get(language) })
+    .replace(/\/\*[^]*?\*\//gu, '').replace(/[\s,]+/gu, '');
+  assert.equal(outputShape('en'), outputShape('zh'));
   assert.match(enTool.instructions, /Answer the question/u);
   assert.match(enTool.question, /^Current time: /u);
   assert.match(zhTool.instructions, /根据已有的对话证据简洁作答/u);
@@ -126,7 +127,7 @@ test('English benchmark preparation and answering send no Chinese instructions o
     fetchImpl: async (url, init) => {
       const request = JSON.parse(init.body);
       const system = request.messages?.[0]?.content || '';
-      const properties = system.split('\n').at(-1)?.startsWith('{') ? JSON.parse(system.split('\n').at(-1)).properties : {};
+      const fields = modelOutputFields(request);
       const input = request.messages?.at(-1)?.content;
       let phase, output;
       if (new URL(url).pathname.endsWith('/embeddings')) {
@@ -135,10 +136,10 @@ test('English benchmark preparation and answering send no Chinese instructions o
       } else if (request.tools?.length) {
         phase = 'answer';
         output = request.messages.at(-1).role === 'tool' ? answer('Apples').message : searchCall();
-      } else if (properties.memories) {
+      } else if (fields.has('memories')) {
         phase = 'extraction';
         output = { memories: [apples, { ...shelter, subject: { ref: 'P99' } }, preference] };
-      } else if (properties.structure) {
+      } else if (fields.has('structure')) {
         phase = 'organization';
         const material = JSON.parse(input);
         const [firstMemberId, secondMemberId] = material.memories.filter(row => row.kind === 'event').map(row => row.id);
@@ -146,11 +147,11 @@ test('English benchmark preparation and answering send no Chinese instructions o
           title: 'Cedar picnic preparation', content: '', firstMemberId, secondMemberId, additionalMemberIds: [],
           confidence: 0.98, rationale: 'Both actions prepared the same picnic.', subjectRole: 'user', subjectKey: 'avery', actorRoles: [] }] : [], attachments: [] },
         relations: { proposals: [] }, continuity: { matches: [] } };
-      } else if (properties.results && system.includes('validationError')) {
+      } else if (fields.has('results') && system.includes('validationError')) {
         phase = 'repair';
         const { candidates } = JSON.parse(input);
         output = { results: candidates.map(({ candidateIndex }) => ({ candidateIndex, status: 'repaired', memories: [shelter] })) };
-      } else if (properties.results) {
+      } else if (fields.has('results')) {
         phase = 'state';
         const { tasks } = JSON.parse(input);
         output = { results: tasks.map(({ taskId, memoryIds }) => ({ taskId, matchRef: '', links: [], formation: [],
@@ -158,7 +159,7 @@ test('English benchmark preparation and answering send no Chinese instructions o
             subjectMatch: 'same', basis: 'self_report', stance: 'affirm', time: 'current', change: 'none',
             value: 'Avery loves apples.', scope: '', confidence: 0.98, reason: 'Direct statement.',
             scopeKind: 'exact_object', signal: 'none' })) })) };
-      } else if (properties.title && properties.content) {
+      } else if (fields.has('title') && fields.has('content')) {
         phase = 'summary';
         output = { title: 'Cedar picnic preparation', content: 'Avery bought apples and booked the shelter for the cedar picnic.' };
       } else {
@@ -248,7 +249,7 @@ test('incremental checkpoints retain extracted memory and send each core source 
   const report = await runMemoryBenchmark({ dataset, config, outputDirectory: output,
     fetchImpl: async (_url, init) => {
       const request = JSON.parse(init.body);
-      assert.ok(JSON.parse(request.messages[0].content.split('\n').at(-1)).properties.memories, 'The request carries the extraction schema.');
+      assert.ok(modelOutputFields(request).has('memories'), 'The request carries the extraction contract.');
       const sources = [...request.messages.at(-1).content.matchAll(/^\[M\d+\] (.+)$/gmu)].map(match => match[1]);
       assert.ok(sources.length, request.messages.at(-1).content.slice(0, 1600));
       extracted.push(...sources);

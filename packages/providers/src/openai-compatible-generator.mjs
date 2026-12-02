@@ -1,5 +1,6 @@
 import { boundedInteger, responseHeader, providerHttpMessage, requestCompatibleJson } from './openai-compatible-transport.mjs';
 import { normalizeOpenAiCompatibleBaseUrl, openAiCompatibleEndpoint } from './openai-compatible-url.mjs';
+import { renderModelContract } from './model-contract.mjs';
 
 export const DEFAULT_GENERATION_MAX_OUTPUT_TOKENS = 32_768;
 
@@ -122,8 +123,9 @@ export function createOpenAiCompatibleStructuredGenerator({
 
   const buildPayload = ({ input, modelInput, systemPrompt, promptLanguage, schema, modelSchema, maxOutputTokens: requestOutputLimit } = {}) => {
     const schemaInstruction = promptLanguage === 'en'
-      ? 'Return a JSON object using the following JSON Schema:' : '按以下 JSON Schema 返回一个 JSON 对象：';
-    const system = `${clean(systemPrompt)}\n\n${schemaInstruction}\n${JSON.stringify(modelSchema ?? schema ?? {})}`;
+      ? 'Return one JSON object matching Output. ? marks optional keys. Choose one alternative at |. Objects allow only listed keys unless ... is shown.'
+      : '按 Output 返回一个 JSON 对象。? 表示可选字段，| 分隔的形式选一种。对象按列出的字段填写，... 表示允许其他字段。';
+    const system = `${clean(systemPrompt)}\n\n${schemaInstruction}\n${renderModelContract(modelSchema ?? schema ?? {})}`;
     const content = String(modelInput ?? input ?? '');
     const maxTokens = boundedInteger(requestOutputLimit, outputLimit, 1, outputLimit);
     const payload = { ...extraBody, model, temperature: 0, max_tokens: maxTokens };

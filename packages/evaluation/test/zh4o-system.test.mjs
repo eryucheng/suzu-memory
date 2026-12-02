@@ -1,10 +1,10 @@
 import { extractionModelFixture } from '../../../test/support/extraction-fixtures.mjs';
+import { modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { isDeepStrictEqual } from "node:util";
 import { openMemoryDatabase } from "@suzu-memory/core";
 import { ChatHostMemoryAdapter } from '@suzu-memory/host-adapter';
 import { MemoryService } from '@suzu-memory/service';
@@ -12,13 +12,15 @@ import { ZH4O_ANSWER_SCHEMA, buildZh4oAnswerRequest,
   createZh4oEventPlan, assertZh4oEventsHaveNoGoldLabels, loadZh4oDataset,
   runZh4oMemorySystemBenchmark, aggregateZh4oReports } from "../src/index.mjs";
 
-const requestSchema = body => JSON.parse(body.messages[0].content.split('\n').at(-1));
-const isAnswerSchema = schema => isDeepStrictEqual(schema, ZH4O_ANSWER_SCHEMA);
-const isExtractionSchema = schema => Boolean(schema?.properties?.memories);
-function isExtractionOrRepairSchema(schema) {
-  const properties = schema?.properties;
-  return isExtractionSchema(schema) || Boolean(properties?.entities && properties.results);
-}
+const isAnswer = fields => fields.size === 1 && fields.has('choice');
+const isExtraction = fields => fields.has('memories');
+const isExtractionOrRepair = fields => isExtraction(fields) || fields.has('entities') && fields.has('results');
+
+const emptyResults = {
+  memories: [], results: [], creations: [], attachments: [], proposals: [], matches: [], summaries: [],
+  structure: { creations: [], attachments: [] }, relations: { proposals: [] }, continuity: { matches: [] },
+  title: '', content: '',
+};
 
 function fixture(t, sessions) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "suzu-memory-evaluation-test-"));
@@ -47,15 +49,11 @@ function fixture(t, sessions) {
       maximumTransportAttempts: 1, extraBody: { configured_marker: "preserved" } } } };
   const requests = [];
   const fetchImpl = async (url, options) => {
-    const body = JSON.parse(options.body), schema = requestSchema(body);
-    requests.push({ url: String(url), body, schema });
-    const minimal = value => value.enum ? value.enum[0] : value.type === "object"
-      ? Object.fromEntries((value.required || []).map(key => [key, minimal(value.properties[key])]))
-      : value.type === "array" ? [] : value.type === "boolean" ? false
-      : ["number", "integer"].includes(value.type) ? (value.minimum || 0) : "";
-    const output = isAnswerSchema(schema)
+    const body = JSON.parse(options.body), fields = modelOutputFields(body);
+    requests.push({ url: String(url), body, fields });
+    const output = isAnswer(fields)
       ? { choice: body.messages[1].content.includes("苹果味汽水") && body.messages[1].content.indexOf("苹果味汽水") < body.messages[1].content.indexOf("题目：") ? "B" : "A" }
-      : minimal(schema);
+      : Object.fromEntries(Object.entries(emptyResults).filter(([field]) => fields.has(field)));
     return Response.json({ model: "configured-model", choices: [{ message: { content: JSON.stringify(output) } }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
   };
   return { directory, datasetPath, config, requests, fetchImpl,
@@ -78,8 +76,7 @@ function eventExtractionFetch(f) {
       return Response.json({ model: 'fixture-vectors', data: texts.map((_, index) => ({ index, embedding: [1, 0] })),
         usage: { prompt_tokens: texts.length } });
     }
-    const schema = requestSchema(body);
-    if (!isExtractionSchema(schema)) return f.fetchImpl(url, options);
+    if (!isExtraction(modelOutputFields(body))) return f.fetchImpl(url, options);
     const output = { memories: [{ kind: 'event', title: '赵齐找到金色书签', content: '赵齐在图书馆找到了金色的书签。',
       subjectRole: 'user', subjectName: '赵齐', actorRoles: [], canonicalKey: '', stateFamily: 'not_applicable',
       stateLabel: '', reality: 'real', evidenceMode: 'explicit', temporalState: 'current', revisionAction: 'add',
@@ -99,7 +96,7 @@ function questionFixture(f, count, intercept = () => undefined) {
   const calls = [];
   return { calls, options: { ...f.options, control: 'none', fetchImpl: async (url, options) => {
     const body = JSON.parse(options.body);
-    if (isAnswerSchema(requestSchema(body))) {
+    if (isAnswer(modelOutputFields(body))) {
       const input = body.messages[1].content;
       const ordinal = Number(input.match(/第(\d+)题/u)?.[1]);
       const control = input.startsWith('题目：');
@@ -309,7 +306,7 @@ test('authentication failure aborts promptly and resume preserves prior results,
   const resumed = await runZh4oMemorySystemBenchmark({ ...run.options, resumeReport: JSON.parse(JSON.stringify(aborted)),
     fetchImpl: async (url, options) => {
       const body = JSON.parse(options.body);
-      assert.ok(isAnswerSchema(requestSchema(body)), 'resume must not repeat memory preparation');
+      assert.ok(isAnswer(modelOutputFields(body)), 'resume must not repeat memory preparation');
       resumedCalls.push(Number(body.messages[1].content.match(/第(\d+)题/u)[1]));
       return f.fetchImpl(url, options);
     } });
@@ -368,7 +365,7 @@ test("configured host pipeline supplies actual memory context, keeps parameters 
   assert.equal(report.samples[0].effectiveDefaults.retrieval.maximumContextChars, 4321);
   assert.equal(report.samples[0].imported, 5);
   assert.equal(fs.existsSync(f.config.databasePath), false);
-  const answers = f.requests.filter(request => isAnswerSchema(request.schema));
+  const answers = f.requests.filter(request => isAnswer(request.fields));
   assert.ok(answers[0].body.messages[1].content.startsWith(report.results[0].context.context));
   assert.doesNotMatch(answers[0].body.messages[1].content, /2000-\d{2}-\d{2}/);
   assert.ok(!answers[0].body.messages[1].content.includes("[召回片段"));
@@ -377,7 +374,7 @@ test("configured host pipeline supplies actual memory context, keeps parameters 
   assert.ok(f.requests.every(request => request.body.model === "configured-model" && request.body.max_tokens === 1024
     && request.body.configured_marker === "preserved"));
   assert.ok(f.requests.every(request => !JSON.stringify(request.body).includes("PRIVATE_GOLD_MUST_NOT_LEAK")));
-  assert.ok(f.requests.filter(request => !isAnswerSchema(request.schema))
+  assert.ok(f.requests.filter(request => !isAnswer(request.fields))
     .every(request => !request.body.messages[1].content.includes("赵齐喜欢什么")));
   assert.deepEqual(ZH4O_ANSWER_SCHEMA.properties.choice.enum, ["A", "B", "C", "D"]);
   assert.doesNotMatch(buildZh4oAnswerRequest({ question: { question: "测试 A 甲 B 乙 C 丙 D 丁" } }).systemPrompt, /A 到 E/);
@@ -393,7 +390,7 @@ test("retained database reruns only read-only recall and answers without any mai
   assert.equal(rerun.diagnostics.degradedSamples, 0, JSON.stringify(rerun.samples));
   assert.equal(rerun.samples[0].imported, 0);
   assert.equal(rerun.samples[0].maintenanceCalls, 0);
-  assert.ok(f.requests.every(request => isAnswerSchema(request.schema)));
+  assert.ok(f.requests.every(request => isAnswer(request.fields)));
   assert.equal(databaseSnapshot(first.database.sampleDatabases[0]), before);
   await assert.rejects(runZh4oMemorySystemBenchmark(f.options), /Sample database exists/);
   assert.equal(databaseSnapshot(first.database.sampleDatabases[0]), before);
@@ -530,11 +527,11 @@ test('the configured benchmark and usage wrappers preserve the unified organizat
     { speaker: '白羽岚', dia_id: 'S1:2', text: '我记住了这些书签。' },
   ] });
   const original = eventExtractionFetch(f), calls = [];
-  const isCombinedOrganization = properties => Boolean(properties.structure?.properties?.creations && properties.relations);
+  const isCombinedOrganization = fields => fields.has('structure') && fields.has('relations');
   const fetchImpl = async (url, options) => {
-    const body = JSON.parse(options.body), schema = requestSchema(body);
-    calls.push(schema.properties);
-    if (isCombinedOrganization(schema.properties)) {
+    const body = JSON.parse(options.body), fields = modelOutputFields(body);
+    calls.push(fields);
+    if (isCombinedOrganization(fields)) {
       const input = JSON.parse(body.messages[1].content);
       const matches = (input.continuityEvents || []).map(({ memoryId }) => ({ memoryId, resolution: 'new',
         candidateId: '', relation: '', rationale: '另一枚书签。' }));
@@ -544,7 +541,7 @@ test('the configured benchmark and usage wrappers preserve the unified organizat
         }) } }], usage: { prompt_tokens: 20, completion_tokens: 2 } });
     }
     const response = await original(url, options);
-    if (!isExtractionSchema(schema)) return response;
+    if (!isExtraction(fields)) return response;
     const payload = await response.json(), result = payload.choices[0].message;
     const output = JSON.parse(result.content), template = output.memories[0];
     output.memories = Array.from({ length: 20 }, (_, index) => ({ ...template,
@@ -556,7 +553,7 @@ test('the configured benchmark and usage wrappers preserve the unified organizat
   const report = await runZh4oMemorySystemBenchmark({ ...f.options, fetchImpl, control: 'none' });
   assert.equal(report.diagnostics.degradedSamples, 0, JSON.stringify(report.samples));
   assert.equal(report.samples[0].finalProgress.failures, 0);
-  assert.equal(calls.some(properties => Object.hasOwn(properties, 'creations') || Object.hasOwn(properties, 'matches')), false);
+  assert.equal(calls.some(fields => fields.has('creations') || fields.has('matches')), false);
   const database = openMemoryDatabase(report.database.sampleDatabases[0], { readOnly: true });
   try {
     const plans = database.prepare('SELECT metadata_json, trigger_ids_json FROM memory_consolidation_runs').all();
@@ -630,15 +627,15 @@ test('nonempty event continuity receives no synthetic calendar dates at the mode
   f.config.providers.embedding = { baseUrl: 'https://fixture.invalid/v1', model: 'fixture-vectors', dimensions: 2, apiKeyEnv: 'TEST_MEMORY_KEY' };
   const base = eventExtractionFetch(f), continuityInputs = [];
   const fetchImpl = async (url, options) => {
-    const body = JSON.parse(options.body), schema = requestSchema(body);
-    if (isExtractionSchema(schema)) {
+    const body = JSON.parse(options.body), fields = modelOutputFields(body);
+    if (isExtraction(fields)) {
       const response = await base(url, options), data = await response.json();
       const memories = JSON.parse(data.choices[0].message.content).memories;
       memories.push({ ...memories[0], title: '赵齐找到银色书签', content: '赵齐在阅览室找到了银色书签。', sourceRefs: ['M0003'] });
       data.choices[0].message.content = JSON.stringify({ memories });
       return Response.json(data);
     }
-    if (!schema?.properties?.continuity) return base(url, options);
+    if (!fields.has('continuity')) return base(url, options);
     const input = JSON.parse(body.messages[1].content);
     continuityInputs.push(input);
     const output = { structure: { creations: [], attachments: [] }, relations: { proposals: [] },
@@ -660,8 +657,8 @@ test('nonempty event continuity receives no synthetic calendar dates at the mode
 test("persistent extraction failure retains original input but excludes every question in that sample", async t => {
   const f = fixture(t), fetch = f.fetchImpl;
   const report = await runZh4oMemorySystemBenchmark({ ...f.options, fetchImpl: (url, options) => {
-    const schema = requestSchema(JSON.parse(options.body));
-    if (isExtractionOrRepairSchema(schema)) return Response.json({ error: { message: "temporary" } }, { status: 503 });
+    const fields = modelOutputFields(JSON.parse(options.body));
+    if (isExtractionOrRepair(fields)) return Response.json({ error: { message: "temporary" } }, { status: 503 });
     return fetch(url, options);
   } });
   assert.equal(report.diagnostics.degradedSamples, 1);
@@ -669,7 +666,7 @@ test("persistent extraction failure retains original input but excludes every qu
   assert.equal(report.scores.exactChoiceAccuracy, null);
   assert.ok(report.results.every(row => row.scoringEligible === false));
   assert.ok(fs.existsSync(report.database.sampleDatabases[0]));
-  assert.ok(!f.requests.some(request => isAnswerSchema(request.schema)));
+  assert.ok(!f.requests.some(request => isAnswer(request.fields)));
 });
 
 test('a recovered extraction outage stays in diagnostics and the sample remains scored', async t => {
@@ -704,7 +701,7 @@ for (const stage of ['runSemanticMaintenance', 'runEmbeddingMaintenance']) test(
   assert.equal(report.scores.completed, 2);
   assert.ok(report.samples[0].maintenanceFailures.length > 0);
   assert.match(JSON.stringify(report.samples[0].maintenanceFailures), /FIXTURE_MAINTENANCE_FAILURE/);
-  assert.ok(f.requests.some(request => isAnswerSchema(request.schema)));
+  assert.ok(f.requests.some(request => isAnswer(request.fields)));
   const plan = createZh4oEventPlan(loadZh4oDataset(f.datasetPath)[0], report.dataset.sha256);
   const manifest = JSON.parse(fs.readFileSync(path.join(f.options.workDirectory, 'samples', plan.agentId, 'benchmark.json'), 'utf8'));
   assert.equal(manifest.degraded, false);
@@ -785,7 +782,7 @@ test('full conversation controls receive every source turn without recall trunca
     { speaker: '白羽岚', dia_id: 'S1:2', text: '原文末尾确认。' + '乙'.repeat(1000) },
   ], session_2: [{ speaker: '赵齐', dia_id: 'S2:1', text: '第二次会话的完整尾句。' }] });
   const report = await runZh4oMemorySystemBenchmark({ ...f.options, control: 'both' });
-  const controls = f.requests.filter(request => isAnswerSchema(request.schema)
+  const controls = f.requests.filter(request => isAnswer(request.fields)
     && request.body.messages[1].content.includes('会话 1：'));
   assert.equal(controls.length, 2);
   const source = loadZh4oDataset(f.datasetPath)[0];
@@ -846,8 +843,8 @@ test('quarantined over-budget input remains in the scored sample and its diagnos
 test('invalid extraction output falls back to raw evidence but remains scored', async t => {
   const f = fixture(t);
   const report = await runZh4oMemorySystemBenchmark({ ...f.options, control: 'none', fetchImpl: (url, options) => {
-    const schema = requestSchema(JSON.parse(options.body));
-    if (!isExtractionOrRepairSchema(schema)) return f.fetchImpl(url, options);
+    const fields = modelOutputFields(JSON.parse(options.body));
+    if (!isExtractionOrRepair(fields)) return f.fetchImpl(url, options);
     return Response.json({ model: 'configured-model', choices: [{ message: { content: JSON.stringify({ memories: 'invalid' }) } }] });
   } });
   assert.equal(report.diagnostics.degradedSamples, 0);
@@ -916,11 +913,11 @@ test('a completed database can resume from its earlier preparation checkpoint wi
     else throw new Error('interrupt after preparation');
   } }), /interrupt after preparation/);
   assert.ok(preparing);
-  const extractionBefore = f.requests.filter(request => isExtractionOrRepairSchema(request.schema)).length;
+  const extractionBefore = f.requests.filter(request => isExtractionOrRepair(request.fields)).length;
   const resumed = await runZh4oMemorySystemBenchmark({ ...options, resumeReport: preparing });
   assert.equal(resumed.status, 'completed');
   assert.equal(resumed.samples[0].preparationPending, undefined);
-  assert.equal(f.requests.filter(request => isExtractionOrRepairSchema(request.schema)).length, extractionBefore);
+  assert.equal(f.requests.filter(request => isExtractionOrRepair(request.fields)).length, extractionBefore);
 });
 
 test('missing code identity fails before creating a benchmark database or contacting a provider', async t => {

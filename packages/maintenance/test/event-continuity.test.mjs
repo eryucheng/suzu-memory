@@ -470,8 +470,7 @@ test('event matching uses local references and binds all active evidence without
         assert(row.sources.every((source, i) => source.id !== sources[i].id));
       }
       calls++;
-      const required = JSON.parse(payload.messages[0].content.split('\n').at(-1)).properties.matches.items.required;
-      assert.deepEqual(required, ['memoryId', 'resolution', 'candidateId', 'relation', 'rationale']);
+      assert.match(payload.messages[0].content, /\bmatches: Array<[\s\S]*?\bmemoryId: [\s\S]*?\bresolution: [\s\S]*?\bcandidateId: [\s\S]*?\brelation: [\s\S]*?\brationale: /u);
       const match = matched(memory, candidate);
       return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ matches: [match] }) } }] });
     },
@@ -514,11 +513,9 @@ test('explicit event candidates preserve mixed-space evidence and reuse the repa
           assert.match(memoryId, eventRef);
           assert.ok(candidateIds.length && candidateIds.every(id => eventRef.test(id) && id !== memoryId));
         }
-        const { memoryId, candidateId } = JSON.parse(payload.messages[0].content.split('\n').at(-1)).properties.matches.items.properties;
-        for (const reference of [memoryId, candidateId]) {
-          assert.equal(reference.type, 'string');
-          assert.ok(!Object.hasOwn(reference, 'pattern'));
-        }
+        const system = payload.messages[0].content;
+        assert.match(system, /\bmemoryId: nonempty string\b(?! matching)/u);
+        assert.match(system, /\bcandidateId: string\b(?! matching)/u);
         if (++calls === 1) {
           assert.equal(wire.memories.find(memory => memory.worldId === 'different-room').worldFrame, 'relational');
         } else {

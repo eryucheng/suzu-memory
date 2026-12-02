@@ -3,6 +3,7 @@ import test from 'node:test';
 import path from 'node:path';
 import os from 'node:os';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
+import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 import { countModelTokens, measureModelInputTokens, MODEL_TOKEN_BUDGETS, locateCausalExcerpt, MemoryRepository, openMemoryDatabase, organizationInputIsCurrent, proposeMemoryStructure,
   readOrganizationInput, readStructureSummaryMaterial, resolveMemoryStructureProposal,
   resolveReportedStateProposal, structureSummaryNeedsRefresh, listPersonFacts, runImmediateMemoryMaintenance,
@@ -366,7 +367,7 @@ for (const creationCount of [10, 11]) test(`automatic membership stores ${creati
     connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture',
       maximumTransportAttempts: 1 },
     fetchImpl: async (_url, { body }) => {
-      const payload = JSON.parse(body), input = JSON.parse(payload.messages[1].content), modelSchema = JSON.parse(payload.messages[0].content.split('\n').at(-1));
+      const payload = JSON.parse(body), input = JSON.parse(payload.messages[1].content);
       let output;
       if (input.groups) {
         assert.equal(input.groups.length, projects.length);
@@ -375,8 +376,6 @@ for (const creationCount of [10, 11]) test(`automatic membership stores ${creati
           content: input.memories.filter(memory => group.memberIds.includes(memory.id)).map(memory => memory.content).join(' '),
         }]));
       } else {
-        assert.ok(!Object.hasOwn(modelSchema.properties.creations, 'maxItems'));
-        assert.ok(!Object.hasOwn(modelSchema.properties.attachments, 'maxItems'));
         const reference = (items, title) => {
           const item = items.find(entry => entry.title === title);
           assert.ok(item, `Missing model reference for ${title}`);
@@ -397,6 +396,11 @@ for (const creationCount of [10, 11]) test(`automatic membership stores ${creati
   const generator = Object.assign(async request => {
     calls.push(request.schemaName);
     assertMemoryTaskRequest(request);
+    const { creations, attachments } = (request.modelSchema || request.schema).properties;
+    if (creations && attachments) {
+      assert.equal(creations.maxItems, undefined);
+      assert.equal(attachments.maxItems, undefined);
+    }
     const generation = await native(request);
     validateMemoryTaskOutput(request, generation.output);
     return generation;
@@ -1173,12 +1177,12 @@ for (const fault of ['invalid JSON', 'branch decode']) test(`a malformed organiz
   const provider = createOpenAiCompatibleStructuredGenerator({ connection: {
     baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture',
   }, fetchImpl: async (_url, { body }) => {
-    const payload = JSON.parse(body), modelSchema = JSON.parse(payload.messages[0].content.split('\n').at(-1));
+    const payload = JSON.parse(body);
     const input = JSON.parse(payload.messages[1].content);
     assert.equal(payload.max_tokens, 32_768);
     const { maximumReservedOutputTokens, templateTokens, maximumRequestTokens } = MODEL_TOKEN_BUDGETS.organization;
     assert.ok(provider.measureInputTokens(currentRequest, countModelTokens) + maximumReservedOutputTokens + templateTokens <= maximumRequestTokens);
-    shapes.add(JSON.stringify(modelSchema));
+    shapes.add(modelOutputContract(payload));
     system.add(payload.messages[0].content);
     received.push(JSON.parse(currentRequest.input).retrospectiveContext.triggerMemoryIds);
     tasks.push(input.tasks);
@@ -1300,7 +1304,7 @@ for (const missing of ['structure', 'relations', 'truncated tail']) test(`DeepSe
         assert.deepEqual(payload.response_format, { type: 'json_object' });
         assert.equal(payload.tools, undefined);
         assert.equal(payload.tool_choice, undefined);
-        assert.ok(payload.messages[0].content.includes(JSON.stringify(current.modelSchema)));
+        assert.deepEqual(modelOutputFields(payload), new Set(Object.keys(current.modelSchema.properties)));
         const memories = [...(input.historicalMaterial?.memories || []), ...input.memories];
         const id = title => memories.find(memory => memory.title === title).id;
         const structure = { creations: [{ kind: 'episode', title: 'Visit', content: '', firstMemberId: id('closed'), secondMemberId: id('cancelled'),
@@ -1460,13 +1464,12 @@ for (const fullFits of [true, false]) test(fullFits ? 'a full causal source uses
   const generator = createOpenAiCompatibleStructuredGenerator({
     connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture' },
     fetchImpl: async (_url, { body }) => {
-      const payload = JSON.parse(body), input = JSON.parse(payload.messages[1].content), modelSchema = JSON.parse(payload.messages[0].content.split('\n').at(-1));
-      const combined = Object.hasOwn(modelSchema.properties, 'structure');
-      const schema = combined ? modelSchema.properties.relations : modelSchema;
+      const payload = JSON.parse(body), input = JSON.parse(payload.messages[1].content);
+      const combined = modelOutputFields(payload).has('structure');
       const memories = [...(input.historicalMaterial?.memories || []), ...input.memories];
       const sources = [...(input.historicalMaterial?.sourceRecords || []), ...input.sourceRecords];
       assert.equal(sources.length, 1);
-      const excerpted = Object.hasOwn(schema.properties, 'needsFullEvidence');
+      const excerpted = /\bneedsFullEvidence\??: /u.test(modelOutputContract(payload));
       assert.equal(sources[0].content, excerpted ? excerpt : content);
       assert.equal(Boolean(sources[0].excerpt), excerpted);
       requests.push({ combined, excerpted });

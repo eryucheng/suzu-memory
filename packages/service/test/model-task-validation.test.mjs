@@ -6,6 +6,7 @@ import { MEMORY_STRUCTURE_OUTPUT_SCHEMA, MEMORY_RELATION_OUTPUT_SCHEMA } from '@
 import { MEMORY_RETRIEVAL_CONTEXT_PROPOSAL_SCHEMA, MEMORY_RETRIEVAL_CONTEXT_CRITIC_SCHEMA } from '@suzu-memory/embedding-indexer';
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '../src/index.mjs';
 import { createOpenAiCompatibleStructuredGenerator } from '../../providers/src/index.mjs';
+import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 
 test('relation contracts accept scoped explanatory relations', () => {
   const legacy = { relation: 'causes', fromMemoryId: 'a', toMemoryId: 'b', evidenceSourceIds: ['s'], confidence: 0.9,
@@ -22,18 +23,20 @@ test('relation contracts accept scoped explanatory relations', () => {
 test('extraction contracts retain typed targets without replicating the common memory body', async () => {
   const request = { schemaName: 'long-term-memory-extraction-v4', schema: LONG_TERM_EXTRACTION_SCHEMA };
   const original = structuredClone(request.schema);
-  let wireSchema;
+  let payload;
   const generator = createOpenAiCompatibleStructuredGenerator({
     connection: { baseUrl: 'https://api.example.test', model: 'fixture', apiKey: 'secret' },
     fetchImpl: async (_url, options) => {
-      wireSchema = JSON.parse(JSON.parse(options.body).messages[0].content.split('\n').at(-1));
+      payload = JSON.parse(options.body);
       return { ok: true, json: async () => ({ choices: [{ message: { content: '{"memories":[]}' } }] }) };
     },
   });
   await generator(request);
   assert.deepEqual(request.schema, original);
-  assert.deepEqual(wireSchema, original);
-  assert.equal(Object.hasOwn(wireSchema.properties.memories.items, 'anyOf'), false);
+  assert.deepEqual(modelOutputFields(payload), new Set(Object.keys(original.properties)));
+  const contract = modelOutputContract(payload);
+  assert.equal(contract.match(/\bclassification: /gu).length, 1);
+  assert.equal(contract.match(/\btemporalState: /gu).length, 1);
   const base = { title: '小林负责蓝色书架', content: '小林负责蓝色书架。',
     subject: { name: '小林' }, actors: [], reality: 'real', evidenceMode: 'explicit',
     temporalState: 'current', revisionAction: 'add', time: null, confidence: 0.9, importance: 0.5, sourceRefs: ['M0001'] };
@@ -112,7 +115,7 @@ test('extraction contracts retain typed targets without replicating the common m
   assert.throws(() => validateMemoryTaskOutput(request, { entities: [entityWithoutKind], memories: [withEntity] }),
     { code: 'MEMORY_TASK_SCHEMA_INVALID' });
   await generator(repair);
-  assert.deepEqual(wireSchema, repair.schema);
+  assert.deepEqual(modelOutputFields(payload), new Set(Object.keys(repair.schema.properties)));
   assert.throws(() => assertMemoryTaskRequest({ ...request, schemaName: 'long-term-memory-extraction-v2' }), /Unknown Memory task/);
 });
 

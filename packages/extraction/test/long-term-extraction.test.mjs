@@ -1,6 +1,7 @@
 import { stateJudgmentFixture } from '../../analysis/test/state-judgment-fixture.mjs';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
 import { extractionModelFixture } from '../../../test/support/extraction-fixtures.mjs';
+import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 import assert from "node:assert/strict";
 import { processStateAnalysisRequest } from "@suzu-memory/analysis";
 import { retrieveMemories } from "@suzu-memory/retriever";
@@ -148,14 +149,12 @@ test('extraction requires the memory world and derives actor confidence', async 
     fetchImpl: async (_url, { body }) => {
       calls++;
       const payload = JSON.parse(body);
-      const modelSchema = JSON.parse(payload.messages[0].content.split('\n').at(-1));
-      assert.ok(!Object.hasOwn(modelSchema.properties, 'causalExcerpts'));
-      const item = modelSchema.properties.memories.items;
-      assert.ok(item.required.includes('reality'));
-      assert.equal(item.properties.reality.type, 'string');
-      assert.deepEqual(item.properties.reality.enum, [...REALITY_STATES, 'dream']);
-      assert.deepEqual(new Set(item.properties.actors.items.required), new Set(['role', 'person']));
-      assert.deepEqual(new Set(Object.keys(item.properties.actors.items.properties)), new Set(['role', 'person']));
+      const contract = modelOutputContract(payload);
+      assert.deepEqual(modelOutputFields(payload), new Set(['entities', 'memories']));
+      assert.ok(contract.includes(`reality: ${[...REALITY_STATES, 'dream'].map(value => JSON.stringify(value)).join(' | ')}`));
+      const actors = contract.slice(contract.indexOf('actors: Array<'), contract.indexOf('reality: '));
+      assert.match(actors, /\brole: .*\bperson: /su);
+      assert.doesNotMatch(actors, /\bconfidence\??: /u);
       return Response.json({ choices: [{ message: { content: JSON.stringify({ entities: null, memories: [{ ...draft, entityRefs: null }] }) } }] });
     },
   });
@@ -629,6 +628,51 @@ test('event action defaults preserve explicit actions and keep cancellation, sta
   const saved = { ...preference, evidence: ['M0001'] };
   assert.deepEqual(parseGeneratedLongTermExtraction({ memories: [saved] }, { messages: built.messages }).memories[0].sourceRefs, ['M0001']);
   assert.throws(() => parseGeneratedLongTermExtraction({ memories: [{ ...saved, sourceRefs: ['M0002'] }] }, built), /evidence/u);
+});
+
+test('first extraction describes calendar arguments and still accepts legacy absolute event times', () => {
+  const { built, request } = buildLongTermExtractionRequest({ timeZone: 'UTC', messages: [
+    { id: 'museum', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'My museum visit was yesterday at 13:00.' },
+  ] });
+  const timeOptions = request.modelSchema.properties.memories.items.properties.time.anyOf;
+  assert.ok(timeOptions.some(option => option.properties?.ref && option.properties?.through && option.properties?.clock));
+  assert.ok(timeOptions.some(option => option.type === 'string' && option.pattern));
+  assert.ok(timeOptions.some(option => option.type === 'null'));
+  assert.ok(timeOptions.every(option => !option.properties?.start && !option.properties?.end));
+  const event = { classification: { category: 'event' }, title: 'Museum visit', content: 'Lin visited the museum.',
+    subject: { name: 'Lin' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'completed',
+    time: { date: '2026-08-03', start: '2026-08-03T13:00:00Z', end: '2026-08-03T14:00:00Z' },
+    confidence: 1, importance: 0.5, sourceRefs: ['M0001'] };
+  const { memories: [memory] } = normalizeGeneratedLongTermExtraction({ memories: [event] }, built);
+  assert.deepEqual([memory.eventDate, memory.eventStart, memory.eventEnd],
+    ['2026-08-03', '2026-08-03T13:00:00.000Z', '2026-08-03T14:00:00.000Z']);
+});
+
+test('first extraction normalizes person references before the wire and identity checks', () => {
+  const { request, built } = buildLongTermExtractionRequest({ identity: { companionId: 'host', primaryUserId: 'lin', primaryUserName: 'Lin' },
+    messages: [{ id: 'walk', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'I walked with Mina after lunch.' }] });
+  const base = { classification: { category: 'event' }, title: 'Walk', content: 'Lin walked with Mina.',
+    actors: [{ role: 'participant', person: 'E1' }], subject: { ref: 'P2', name: 'Lin' },
+    reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null,
+    confidence: 1, importance: 0.5, evidence: ['M0001'] };
+  const entities = [{ ref: 'E1', kind: 'person', name: 'Mina', aliases: [], evidence: { sourceRef: 'M0001', quote: 'Mina' } }];
+  const memories = [base, { ...base, subject: 'E1', actors: [{ role: 'participant', person: 'P2' }] }, {
+    ...base, subject: 'P2', classification: { category: 'relationship', target: { counterpart: 'E1', dimension: 'trust' } },
+  }];
+  const parsed = validateMemoryTaskOutput(request, { entities, memories }).memories;
+  assert.deepEqual(parsed.map(memory => memory.subject), [{ ref: 'P2' }, { ref: 'E1' }, { ref: 'P2' }]);
+  assert.deepEqual(parsed[0].actors[0].person, { ref: 'E1' });
+  assert.deepEqual(parsed[2].classification.target.counterpart, { ref: 'E1' });
+  const normalized = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  assert.equal(normalized[0].subjectKey, 'lin');
+  assert.equal(normalized[1].subjectEntityRef, 'E1');
+  for (const subject of ['P99', 'Mina', { ref: 'P99', name: 'Lin' }, { ref: 'P2', name: 'Lin', scope: 'shared' }]) {
+    assert.throws(() => validateMemoryTaskOutput(request, { entities, memories: [{ ...base, subject }] }));
+  }
+  const named = [{ ...entities[0], name: "Lin's friend" }];
+  assert.throws(() => normalizeGeneratedLongTermExtraction({ entities: named, memories: [base] }, built), /quoted anchor must match/u);
+  named[0].aliases = ['Mina'];
+  assert.equal(normalizeGeneratedLongTermExtraction({ entities: named, memories: [base] }, built).memories.length, 1);
 });
 
 test('extraction preserves the explicitly named kinship counterpart', () => {

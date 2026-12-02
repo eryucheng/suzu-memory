@@ -35,6 +35,35 @@ function response(payload, { status = 200, headers = {} } = {}) {
   };
 }
 
+test('model contract preserves ordered fields, shared shapes and output constraints', async () => {
+  const object = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
+  const reference = { ...object({ ref: { type: 'string', pattern: '^P[1-9]\\d*$' } }), title: 'PersonRef' };
+  const schema = object({ actor: reference, related: { type: 'array', items: reference, minItems: 1, maxItems: 2, uniqueItems: true },
+    status: { type: ['string', 'null'], enum: ['known', null] },
+    note: { type: 'string', minLength: 1, description: 'Use the source wording.' },
+    score: { type: 'number', minimum: 0, maximum: 1 },
+  }, ['actor', 'related', 'status', 'score']);
+  const modelSchema = structuredClone(schema);
+  const original = structuredClone(modelSchema);
+  let payload;
+  const generate = createOpenAiCompatibleStructuredGenerator({ connection: { baseUrl: 'https://fixture.test', apiKey: 'fixture', model: 'fixture' },
+    fetchImpl: async (_url, init) => {
+      payload = JSON.parse(init.body);
+      return response({ choices: [{ message: { content: '{"actor":{"ref":"P1"},"related":[{"ref":"P2"}],"status":null,"score":1}' } }] });
+    } });
+  const request = { promptLanguage: 'en', systemPrompt: 'Read the source.', input: 'evidence',
+    schema: { ...schema, properties: { ...schema.properties, serverOnly: { type: 'string' } } }, modelSchema };
+  await generate(request);
+  const system = payload.messages[0].content;
+  assert.match(system, /PersonRef = \{ ref: [A-Za-z]+ \}/u);
+  assert.ok(system.includes(JSON.stringify(reference.properties.ref.pattern)));
+  assert.equal(system.match(/\^P\[1-9\]/gu).length, 1);
+  assert.match(system, /Output = \{\n  actor: PersonRef\n  related: Array<PersonRef> \(1–2 items\) \(unique\)\n  status: "known" \| null\n  note\?: nonempty string \/\* Use the source wording\. \*\/\n  score: number \(0–1\)\n\}/u);
+  assert.doesNotMatch(system, /serverOnly|"required"|additionalProperties/u);
+  assert.deepEqual(payload.response_format, { type: 'json_object' });
+  assert.deepEqual(modelSchema, original);
+});
+
 test('the provider reports interrupted success bodies as network errors and never retries 501', async () => {
   let calls = 0;
   const makeGenerator = fetchImpl => createOpenAiCompatibleStructuredGenerator({
@@ -207,7 +236,7 @@ test("OpenAI-compatible generator requests JSON and returns the shared generator
   assert.deepEqual(request.body.response_format, { type: "json_object" });
   assert.equal(request.body.tools, undefined);
   assert.equal(request.body.tool_choice, undefined);
-  assert.deepEqual(JSON.parse(request.body.messages[0].content.split('\n').at(-1)), { type: "object", required: ["analyses"] });
+  assert.match(request.body.messages[0].content, /Output = \{\n  analyses: any\n  \.\.\.\n\}/u);
   assert.deepEqual(result.output, { analyses: [] });
   assert.deepEqual(result.usage, { prompt_tokens: 12, completion_tokens: 4 });
   assert.equal(result.model, "deepseek-chat");
@@ -253,7 +282,7 @@ test("Anthropic-compatible generation reads JSON across text blocks", async () =
   assert.ok(request.body.system.startsWith("choose\n\n"));
   assert.equal(request.body.tools, undefined);
   assert.equal(request.body.tool_choice, undefined);
-  assert.deepEqual(JSON.parse(request.body.system.split('\n').at(-1)), schema);
+  assert.match(request.body.system, /Output = \{\n  choice: string\n\}/u);
   assert.deepEqual(result.output, { choice: "A" });
   assert.equal(result.metadata.schemaName, "answer-v2");
 });
