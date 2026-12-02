@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "sourceSha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
   "corrections": [
     {
@@ -57,6 +57,741 @@
       "before": { "answer": "January 9, 2023" },
       "after": { "answer": "January 9, 2024" },
       "reason": "D24:3 的发言日期是 2024 年 1 月 10 日，Evan 说昨天与朋友出门喝多了。"
+    },
+    {
+      "sampleId": "conv-26",
+      "questionIndex": 5,
+      "before": { "answer": "The sunday before 25 May 2023" },
+      "after": { "answer": "Saturday, May 20, 2023" },
+      "reason": "D2:1（2023-05-25，周四）中 Melanie 说慈善跑发生在上周六。向前最近的周六是 5 月 20 日。"
+    },
+    {
+      "sampleId": "conv-26",
+      "questionIndex": 37,
+      "before": { "evidence": ["D8:6; D9:17"] },
+      "after": { "evidence": ["D8:6", "D9:17"] },
+      "reason": "D8:6 展示了 Melanie 一家画的棕榈树日落，D9:17 说又画了一张类似的。原表把两个编号写在同一个字符串里。"
+    },
+    {
+      "sampleId": "conv-26",
+      "questionIndex": 72,
+      "before": { "evidence": ["D17:3"] },
+      "after": { "evidence": ["D17:3", "D17:4"] },
+      "reason": "在 D17:3 Caroline 问她认识的人有没有领养过孩子，D17:4 Melanie 回答一位朋友上一年（2022 年）领养。原证据只引用了问题。"
+    },
+    {
+      "sampleId": "conv-26",
+      "questionIndex": 132,
+      "before": { "evidence": ["D16:7"] },
+      "after": { "evidence": ["D16:7", "D16:8"] },
+      "reason": "D16:7 是 Caroline 问 Melanie，D16:8 才是 Melanie 明确回答 Seven years now。"
+    },
+    {
+      "sampleId": "conv-26",
+      "questionIndex": 138,
+      "before": { "question": "What kind of painting did Caroline share with Melanie on October 13, 2023?" },
+      "after": { "question": "What kind of painting did Melanie share with Caroline on October 13, 2023?" },
+      "reason": "D17:14 是 Melanie 分享自己的抽象画，图像说明提到蓝色背景。"
+    },
+    {
+      "sampleId": "conv-30",
+      "questionIndex": 31,
+      "before": { "question": "How long did it take for Jon to open his studio?", "answer": "six months", "evidence": ["D1:2", "D15:13"] },
+      "after": { "question": "How much time was there between Jon announcing that he would start his own business and the scheduled official opening of his dance studio?", "answer": "Five months (January 20 to June 20, 2023)", "evidence": ["D1:2", "D15:5", "D15:13"] },
+      "reason": "D1:2 于 2023-01-20 宣布要创业。D15:5、D15:13 在 2023-06-19 说正式开幕定在明天。两日期相隔五个月。"
+    },
+    {
+      "sampleId": "conv-30",
+      "questionIndex": 44,
+      "before": { "evidence": ["D1:26"] },
+      "after": { "evidence": ["D1:24", "D1:25"] },
+      "reason": "D1:24 是 Jon 的舞者照片。D1:25 由 Gina 说 dancers are graceful。原 D1:26 是 Jon 的后续发言。"
+    },
+    {
+      "sampleId": "conv-30",
+      "questionIndex": 47,
+      "before": { "evidence": ["D3:2"] },
+      "after": { "evidence": ["D3:3", "D3:4"] },
+      "reason": "D3:3 中 Jon 说 Gina 找到了 perfect spot，D3:4 Gina 确认。原 D3:2 说的是批发商答应合作。"
+    },
+    {
+      "sampleId": "conv-30",
+      "questionIndex": 57,
+      "before": { "question": "What advice does Gina give to Jon about running a successful business?" },
+      "after": { "question": "What advice does Jon give Gina about running a successful business?" },
+      "reason": "D7:5 的发言人是 Jon，建议 Gina 建立客户关系、让品牌出众并保持积极。"
+    },
+    {
+      "sampleId": "conv-30",
+      "questionIndex": 63,
+      "before": { "question": "What kind of professional experience did Gina get accepted for on May 23, 2023?" },
+      "after": { "question": "What kind of professional experience did Gina tell Jon she had been accepted for on May 27, 2023?" },
+      "reason": "D12:1 于 2023-05-27 说刚获时尚实习录取。对话提供发言日期，未说明 5 月 23 日录取。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 5,
+      "before": { "evidence": ["D3:15"] },
+      "after": { "evidence": ["D3:14"] },
+      "reason": "D3:14（2023-01-01）中 Maria 说上月在海滩拍照。原 D3:15 是 John 回应自己小时候拍过海滩照片。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 48,
+      "before": { "answer": "The sunday before 3` July 2023" },
+      "after": { "answer": "The Sunday before July 31, 2023 (July 30, 2023)" },
+      "reason": "D26:4 发言日为 2023-07-31。John 说第一次出警发生在此前的周日，标答的日期含反引号笔误。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 62,
+      "before": { "question": "How many dogs has Maria adopted from the dog shelter she volunteers at?", "answer": "two", "evidence": ["D30:1", "D31:2"] },
+      "after": { "question": "Which of Maria’s two puppies did she explicitly say she adopted from a shelter?", "answer": "Shadow", "evidence": ["D31:2", "D31:4"] },
+      "reason": "Maria 在 D31:2 说新来的狗从收容所领养，D31:4 报出名字 Shadow。D30:1 只说两周前有了 Coco，未说明来自收容所。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 63,
+      "before": { "question": "How many weeks passed between Maria adopting Coco and Shadow?", "answer": "two weeks", "evidence": ["D30:1", "D31:2"] },
+      "after": { "question": "When did Maria say she got Coco and adopted Shadow, relative to the dates she spoke?", "answer": "Coco about two weeks before August 11, 2023, and Shadow the week before August 13, 2023.", "evidence": ["D30:1", "D31:2", "D31:4"] },
+      "reason": "D30:1（2023-08-11）说 Coco 是两周前来的。D31:2（2023-08-13）称上周从收容所领养，D31:4 说名字是 Shadow。两个近似表达不能确定两次领养相差整两周。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 68,
+      "before": { "question": "What type of workout class did Maria start doing in December 2023?" },
+      "after": { "question": "What type of workout class did Maria start doing in December 2022?" },
+      "reason": "D1:3 属于 2022-12-17 的会话。Maria 当时说刚开始练 aerial yoga。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 74,
+      "before": { "question": "Why did Maria sit with the little girl at the shelter event in February 2023?" },
+      "after": { "question": "Why did Maria sit with the little girl she described while talking about volunteering on January 28, 2023?" },
+      "reason": "D5:10 于 2023-01-28 就已经回顾这件事。原题面把事件写到二月。"
+    },
+    {
+      "sampleId": "conv-41",
+      "questionIndex": 129,
+      "before": { "evidence": ["D25:14"] },
+      "after": { "evidence": ["D25:13", "D25:14"] },
+      "reason": "D25:13 中 John 说不同课程让锻炼更有趣。D25:14 是 Maria 认同并说自己也想试。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 3,
+      "before": { "answer": "the week before 21Janury, 2022" },
+      "after": { "answer": "The week before January 21, 2022" },
+      "reason": "D1:3 中 Nate 于 2022-01-21 说上周赢了首场电子游戏锦标赛。原标答把 January 写成 Janury。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 24,
+      "before": { "answer": "The weekend after 3June, 2022." },
+      "after": { "answer": "Two weekends later, as planned on June 3, 2022." },
+      "reason": "D14:20 的原话是 two weekends later，标答只写下一个周末。D16:2 确认聚会后来办了，未给出日期。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 25,
+      "before": { "question": "When did Joanna hike with her buddies?" },
+      "after": { "question": "For which weekend did Joanna say she was planning a hike with her friends on June 3, 2022?" },
+      "reason": "D14:19 在 2022-06-03 说这个周末将和朋友徒步。所引对话记录的是安排。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 34,
+      "before": { "question": "What book recommendations has Joanna given to Nate?", "answer": "\"Little Women\",'A Court of Thorns andRoses'.", "evidence": ["D3:17", "D19:14", "D19:16"] },
+      "after": { "question": "Which film did Joanna call a must-see, and which fantasy book series did she approve when Nate showed it to her?", "answer": "Little Women (film) and A Court of Thorns and Roses (book series)", "evidence": ["D3:17", "D19:14", "D19:15", "D19:16"] },
+      "reason": "D3:17 中 Joanna 说 watched Little Women，推荐的是影片。D19:15 是 Nate 提出具体奇幻书系，Joanna 在 D19:16 认可。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 35,
+      "before": { "question": "When did Nate take time off to chill with his pets?", "answer": "The weekend of 22August, 2022." },
+      "after": { "question": "For which weekend did Nate say he planned to take time off to spend with his pets?", "answer": "August 27–28, 2022." },
+      "reason": "D19:9 于周一 2022-08-22 说 this weekend 计划休息陪宠物，所指周末是 8 月 27–28 日。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 38,
+      "before": { "question": "When did Joanna make a desert with almond milk?" },
+      "after": { "question": "When did Joanna make a dessert with almond milk?" },
+      "reason": "D21:9 明确写 dessert with almond milk。题面 desert 是沙漠。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 43,
+      "before": { "question": "How long did it take for Joanna to finish writing her book?", "answer": "four months" },
+      "after": { "question": "When did Joanna report recently starting her book and finishing its writing?", "answer": "On July 10, 2022, she said she had recently started. On October 6, 2022, she said she had finished the writing the week before." },
+      "reason": "D17:14（2022-07-10）只说 recently started。D22:9（2022-10-06）说上周已写完。原话提供两次汇报的日期与相对时间，没有给出四个月的实际工期。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 54,
+      "before": { "question": "When was Joanna's second movie script shown on the big screens?", "answer": "The Sunday before 25October, 2022.", "evidence": ["D25:1"] },
+      "after": { "question": "When was the movie script Joanna discussed on October 25, 2022, first shown on the big screen?", "answer": "Sunday, October 23, 2022", "evidence": ["D25:2"] },
+      "reason": "D25:2 说自己参与创作的又一部作品上周日首次上映，未指明它是她写的第二部剧本。原 D25:1 是 Nate 的问候。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 58,
+      "before": { "evidence": ["D2:14", "D9:12", "D9:14", "D10:11", "D19:17", "D27:23", "D10:19"] },
+      "after": { "evidence": ["D2:14", "D9:12", "D9:14", "D10:11", "D19:17", "D27:23", "D20:15"] },
+      "reason": "原 D10:19 在对话中不存在。实际建议使用无奶人造黄油或椰子油的是 Nate 的 D20:15。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 88,
+      "before": { "answer": "\"Eternal Sunshineof the Spotless Mind\"", "evidence": ["D1:18", "D", "D1:20"] },
+      "after": { "answer": "Eternal Sunshine of the Spotless Mind", "evidence": ["D1:16", "D1:18", "D1:20"] },
+      "reason": "D1:16、D1:18、D1:20 围绕同一部关于记忆与关系的电影，并称其为最爱之一。标答 Sunshineof 少了空格，原证据中的 D 无法指向发言。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 119,
+      "before": { "question": "What does Nate feel he could do when out in cool places like Whispering Falls?" },
+      "after": { "question": "What does Joanna feel she could do when out in cool places like Whispering Falls?" },
+      "reason": "D11:13 说在这样的地方感觉能写一整部电影的人是 Joanna。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 120,
+      "before": { "question": "What creative activity does Nate joke about pursuing after being inspired by their hikes with Jo?" },
+      "after": { "question": "What creative pursuit did Nate joke about when suggesting a future hike together with Joanna?" },
+      "reason": "D11:16 说 we should go together sometime，接着说或许自己也会构思并发表剧本。这是在提议未来同行。"
+    },
+    {
+      "sampleId": "conv-42",
+      "questionIndex": 141,
+      "before": { "evidence": ["D17:2"] },
+      "after": { "evidence": ["D17:1", "D17:2"] },
+      "reason": "D17:2 提到 Joanna 自驾出行时 Nate 正在赢比赛。D17:1 说明这是电子游戏锦标赛。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 6,
+      "before": { "answer": "June 2023" },
+      "after": { "answer": "July 2023" },
+      "reason": "John 在 D3:1（2023-07-16）说上周得到职业生涯最高的 40 分。所指上周仍在七月。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 18,
+      "before": { "evidence": ["D1:14", "D2:7", "D4:7", "D5:15", "D:11:26", "D20:21", "D26:36"] },
+      "after": { "evidence": ["D1:14", "D2:7", "D4:7", "D5:15", "D11:26", "D20:21", "D26:36"] },
+      "reason": "D11:26 中 Tim 称《The Alchemist》是他的最爱之一。原编号 D:11:26 多出一个冒号。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 24,
+      "before": { "question": "Where was John between August 11 and August 15 2023?", "evidence": ["D6:1", "D6:3", "D7:1"] },
+      "after": { "question": "Which city did John say he had just visited in his August 11, 2023, conversation?", "evidence": ["D6:1", "D6:3"] },
+      "reason": "D6:1、D6:3 于 2023-08-11 回顾去了芝加哥。D7:1 只说旅行后于 15 日见到队友。原题的 11 至 15 日全段没有在芝加哥的证据。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 55,
+      "before": { "question": "When did John start playing professionally?", "answer": "May, 2023", "evidence": ["D1:3", "D21:4"] },
+      "after": { "question": "How long did John say he had been playing professionally as of December 6, 2023?", "answer": "Just under a year", "evidence": ["D21:4"] },
+      "reason": "D21:4 在 2023-12-06 明说 just under a year。D1:3（2023-05-21）说签了新队，没有把加入新队定为职业生涯起点。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 68,
+      "before": { "answer": "Januarty 5, 2024" },
+      "after": { "answer": "January 5, 2024" },
+      "reason": "D28:1 于 2024-01-07（周日）说周五收到留学项目录取消息。原标答把 January 写成 Januarty。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 74,
+      "before": { "question": "What aspects of the Harry Potter universe will be discussed in John's fan project collaborations?" },
+      "after": { "question": "What aspects of the Harry Potter universe will be discussed in Tim’s fan project collaborations?" },
+      "reason": "D1:15 John 向 Tim 提问，D1:16 是 Tim 介绍自己的粉丝项目合作。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 86,
+      "before": { "question": "What did John share with the person he skyped about?" },
+      "after": { "question": "What did Tim discuss with the Harry Potter fan he spoke to over Skype?" },
+      "reason": "D5:1 是 Tim 向 John 说自己通过 Skype 联系了粉丝，聊到角色与合作的可能性。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 113,
+      "before": { "question": "Which basketball team does Tim support?", "evidence": ["D12:21"] },
+      "after": { "question": "Which basketball team does John explicitly say is his team?", "evidence": ["D12:20"] },
+      "reason": "D12:20 中 John 说 The Wolves are my team for sure。D12:21 的 Tim 只评价球队表现。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 135,
+      "before": { "question": "How does Tim stay motivated during difficult study sessions?" },
+      "after": { "question": "How does John stay motivated during difficult study sessions?" },
+      "reason": "D18:6 是 John 说自己可视化目标与成功来保持动力。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 136,
+      "before": { "question": "What did Tim say about his injury on 16 November, 2023?" },
+      "after": { "question": "What did John say about his injury on November 16, 2023?" },
+      "reason": "D18:10 发言的是 John。他告诉 Tim 医生说伤势不太严重。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 164,
+      "before": { "question": "What language does Tim know besides German?" },
+      "after": { "question": "What language does John know besides German?" },
+      "reason": "D27:6 中 John 说自己懂一点德语和西班牙语，谈话对象是 Tim。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 165,
+      "before": { "question": "What book did Tim get in Italy that inspired him to cook?" },
+      "after": { "question": "What book did John get in Italy that inspired him to cook?" },
+      "reason": "D27:4 是 John 讲意大利旅行及买的书给他烹饪灵感。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 166,
+      "before": { "question": "What is John's favorite book series?" },
+      "after": { "question": "What is Tim's favorite book series?" },
+      "reason": "D27:19 直接把 Harry Potter 称为最爱的书的人是 Tim。"
+    },
+    {
+      "sampleId": "conv-43",
+      "questionIndex": 176,
+      "before": { "question": "What was Johns's reaction to sealing the deal with the beverage company?" },
+      "after": { "question": "What was John's reaction to sealing the deal with the beverage company?" },
+      "reason": "D29:6 是名为 John 的发言人回应签约，题面 Johns 多了 s。"
+    },
+    {
+      "sampleId": "conv-44",
+      "questionIndex": 5,
+      "before": { "answer": "first week of May 2023" },
+      "after": { "answer": "The week of April 24–30, 2023" },
+      "reason": "Audrey 在 D4:1（2023-05-03，周三）说上周徒步时看到蜂鸟。上一自然周是 4 月 24–30 日。"
+    },
+    {
+      "sampleId": "conv-44",
+      "questionIndex": 10,
+      "before": { "question": "When did Audrey's positive reinforcement training course for dogs take place?", "evidence": ["D6:2"] },
+      "after": { "question": "For which month had Audrey signed up for the positive reinforcement training workshop she described on May 11, 2023?", "evidence": ["D6:2", "D6:4"] },
+      "reason": "D6:2 是 2023-05-11 报名下月工坊的消息，D6:4 明确课程是正向强化训练。报名记录支持计划月份。"
+    },
+    {
+      "sampleId": "conv-44",
+      "questionIndex": 55,
+      "before": { "question": "When did Andrew make his dogs a fun indoor area?", "answer": "few days before November 22, 2023" },
+      "after": { "question": "On what date did Andrew describe getting a bed, toys and puppy pads for his dogs’ safe haven?", "answer": "November 22, 2023" },
+      "reason": "D28:12 的会话日期是 2023-11-22。Andrew 说已买床、玩具和尿垫，形容为狗狗的安全空间。原话没有报出布置完成日，题面以他说明此事的日期为准。"
+    },
+    {
+      "sampleId": "conv-44",
+      "questionIndex": 57,
+      "before": { "answer": "few days before November 2023", "evidence": ["D28:6"] },
+      "after": { "answer": "A few days before November 22, 2023.", "evidence": ["D28:6", "D28:8"] },
+      "reason": "D28:6 属于 2023-11-22，Andrew 说 the other day 又领养了一只狗。D28:8 确认名字 Scout。参照点是 11 月 22 日的发言。"
+    },
+    {
+      "sampleId": "conv-44",
+      "questionIndex": 58,
+      "before": { "question": "What did Audrey eat for dinner on October 24, 2023?" },
+      "after": { "question": "What did Audrey say she would order for dinner on October 24, 2023?" },
+      "reason": "D25:14 说 gonna order some sushi for tonight，支持当晚计划吃寿司。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 11,
+      "before": { "question": "How was John feeling on April 10, 2022?" },
+      "after": { "question": "How was John feeling on April 18, 2022?" },
+      "reason": "D6:7（2022-04-20）中 John 说两天前想独自亲近大自然。对应 4 月 18 日。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 29,
+      "before": { "question": "When did James depart for his trip to Canada?" },
+      "after": { "question": "When was James planning to depart for his trip to Canada?" },
+      "reason": "D16:9 于 2022-07-09 说后天晚上将出发。2022-07-11 是买票后说的计划日期。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 31,
+      "before": { "answer": "19 days" },
+      "after": { "answer": "Nine days (July 11 to July 20, 2022)" },
+      "reason": "D16:9（2022-07-09）中 James 说后天离开，D16:13 说计划 7 月 20 日回来。7 月 11 日到 20 日相隔九天。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 32,
+      "before": { "question": "Where was James at on July 12, 2022?" },
+      "after": { "question": "What was James’s planned destination when he said he would leave on July 11, 2022?" },
+      "reason": "D16:9 说明已经买飞机票，目的地是多伦多，计划 7 月 11 日晚出发。原题问 7 月 12 日的实际所在地。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 37,
+      "before": { "question": "When did John spend time with his sister and dogs?" },
+      "after": { "question": "When did James spend time with his sister and dogs?" },
+      "reason": "D17:28（2022-07-22）中 James 说昨天和自己的姐姐以及狗在一起。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 38,
+      "before": { "evidence": ["D4:36", "D18:1", "D18:7"] },
+      "after": { "evidence": ["D13:3", "D18:1", "D18:7"] },
+      "reason": "D13:3 是 John 宣布得到理想工作。D18:1、D18:7 记录离开 IT 工作及电竞志向。原 D4:36 在对话中不存在。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 46,
+      "before": { "question": "When did John and James meet at McGee's bar?" },
+      "after": { "question": "For which date did John and James arrange to meet at McGee’s Pub?" },
+      "reason": "D21:18 在 2022-08-26 说 see you tomorrow at McGee's Pub，直接说明约定日期。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 50,
+      "before": { "question": "When did James start taking cooking classes?" },
+      "after": { "question": "When did James say he signed up for a cooking class?" },
+      "reason": "D23:13 于 2022-09-04 说两天前报名，另外提到了第一课的经历。9 月 2 日是报名日期。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 53,
+      "before": { "question": "How long did it take for James to complete his Witcher-inspired game?", "answer": "six months", "evidence": ["D6:1", "D27:2"] },
+      "after": { "question": "When did James tell John he had released his first game and describe The Witcher 3’s inspiration?", "answer": "October 13, 2022", "evidence": ["D27:2", "D27:6"] },
+      "reason": "D27:2、D27:6 同在 2022-10-13，James 说已经发布首款游戏并讲到《巫师 3》的启发。原 D6:1 是 John 聊编程课，不能给 James 的成品确定六个月工期。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 61,
+      "before": { "question": "What was James' big moment with Samantha in October 2023?" },
+      "after": { "question": "What was James's big moment with Samantha in October 2022?" },
+      "reason": "James 在 D29:8 和 D29:10（2022-10-31）报告与 Samantha 决定同住并已在 McGee 酒吧附近租房。"
+    },
+    {
+      "sampleId": "conv-47",
+      "questionIndex": 62,
+      "before": { "question": "How long did James and Samantha date for before deciding to move in together?", "answer": "nearly three months", "evidence": ["D19:14", "D29:8", "D29:10"] },
+      "after": { "question": "How long was it from when Samantha agreed to be James’s girlfriend until he reported that they had decided to move in together?", "answer": "58 days, or about two months", "evidence": ["D23:1", "D29:8"] },
+      "reason": "D23:1（2022-09-04）说昨天 Samantha 同意成为他的女朋友。D29:8 在 2022-10-31 报告两人已决定同住。两时间点相隔 58 天。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 46,
+      "before": { "question": "How long did Jolene work on the robotics project given to her by her Professor?", "answer": "four months", "evidence": ["D3:1", "D12:10", "D13:1"] },
+      "after": { "question": "How much time passed between Jolene reporting that her professor had given her the robotics project and reporting that she had finished it?", "answer": "Four months and five days (February 1 to June 6, 2023).", "evidence": ["D3:1", "D13:1"] },
+      "reason": "D3:1 于 2023-02-01 说项目已经在做。D13:1 于 6 月 6 日报告上月完成。可精确比较两次汇报日，两条消息没有给出实际动工与完工日。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 55,
+      "before": { "evidence": ["D2:24", "D2:28", "D16:6"] },
+      "after": { "evidence": ["D14:4", "D14:6", "D16:5", "D16:6"] },
+      "reason": "D14:4、D14:6 记录上一年得到 Seraphim，D16:5–6 记录 Susie 是两年前领养。原证据 D2:28 在说 Jolene 从小学习打游戏。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 78,
+      "before": { "question": "Where did Jolene and her partner spend most of September 2023?", "evidence": ["D2:1"] },
+      "after": { "question": "Where did Jolene and her partner go for the meditation retreat she described in September 2023?", "evidence": ["D27:1"] },
+      "reason": "D27:1 记录去普吉岛，并说静修为期几周。原 D2:1 是一月谈 Deborah 父亲离世，静修记录也无法确定九月过半都在当地。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 81,
+      "before": { "question": "When did the Deboran and Jolene agree to go surfing?", "evidence": ["D29:34"] },
+      "after": { "question": "For which month did Deborah and Jolene plan to go surfing?", "evidence": ["D29:30", "D29:33", "D29:34"] },
+      "reason": "D29:34 于 2023-09-17 说计划下个月，再确认具体时间。原题把 Deborah 写成 Deboran。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 87,
+      "before": { "answer": "Thailand, Brazil" },
+      "after": { "answer": "Indonesia (Bali) and Brazil (Rio de Janeiro)" },
+      "reason": "D6:10 中 Deborah 讲自己去过巴厘岛，D23:18 讲去过里约热内卢。巴厘岛属于印度尼西亚。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 115,
+      "before": { "question": "What activity does Deborah incorporate into her daily routine after going for a morning jog in the park?", "answer": "spending time with loved ones" },
+      "after": { "question": "Which activity did Deborah say she would add to her daily routine after trying it for the first time?", "answer": "Going for a morning jog in a nearby park." },
+      "reason": "D7:18 中 this 指刚提到的第一次在附近公园晨跑。与亲友共度晚间时光是她另外描述的日常。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 123,
+      "before": { "question": "What did Jolene and Anna discuss while watching the sunset by the sea?" },
+      "after": { "question": "What did Deborah and Anna discuss while watching the sunset by the sea?" },
+      "reason": "D10:17 的发言人是 Deborah，她说 Anna and I 一起看海边日落并谈话。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 155,
+      "before": { "question": "What habits does Jolene practice to feel balanced?" },
+      "after": { "question": "What habits does Deborah say help her feel balanced?" },
+      "reason": "D20:12 是 Deborah 说瑜伽、冥想、散步、保持正念都帮助自己。D20:11 中 Jolene 说自己想多做瑜伽、冥想。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 174,
+      "before": { "question": "Why did Jolene have to reschedule their meeting with Deborah on September 8, 2023?", "answer": "Jolene already had plans" },
+      "after": { "question": "Why did Deborah say the proposed meeting time would not work for her on September 8, 2023?", "answer": "Deborah already had plans." },
+      "reason": "D26:15 是 Deborah 说自己当天已有安排。Jolene 在 D26:16 接着说会找个更方便的时间。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 179,
+      "before": { "question": "What did Jolene recently play that she described to Deb?" },
+      "after": { "question": "What game did Deborah describe having played recently to Jolene?" },
+      "reason": "D27:12 是 Deborah 向 Jolene 描述自己玩的游戏，并分享游戏照片。"
+    },
+    {
+      "sampleId": "conv-48",
+      "questionIndex": 188,
+      "before": { "question": "What outdoor activity did Jolene suggest doing together with Deborah?", "evidence": ["D29:27"] },
+      "after": { "question": "What outdoor activity did Deborah suggest doing together with Jolene?", "evidence": ["D29:25", "D29:26", "D29:27"] },
+      "reason": "D29:25 分享冲浪照，D29:26 的 Jolene 说没尝试过，D29:27 的 Deborah 发起一起试试的提议。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 4,
+      "before": { "question": "Which hobby did Sam take up in May 2023?" },
+      "after": { "question": "Which hobby did Sam say he was thinking about taking up in May 2023?" },
+      "reason": "D1:11 原话是 Nothing so far, but I was thinking about trying painting。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 23,
+      "before": { "question": "When did Sam start working out at the gym?" },
+      "after": { "question": "When did Sam say he planned to start going to the gym regularly?" },
+      "reason": "D4:15 在 2023-07-27 说从明天开始去健身房。D9:1 八月另有新饮食运动习惯的汇报。原证据直接支持 7 月 28 日是计划日期。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 24,
+      "before": { "question": "What significant event happened in Sam's life towards the end of summer 2023?", "answer": "He fell in love with a Canadian woman" },
+      "after": { "question": "What happened to Evan on the trip to Canada he told Sam about on August 7, 2023?", "answer": "He went to Canada and met a Canadian woman he developed strong feelings for." },
+      "reason": "D5:1 是 Evan 在 2023-08-07 向 Sam 讲上周到加拿大并遇到一位使自己心动的加拿大女性。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 31,
+      "before": { "evidence": ["D9:1 D4:4 D4:6"] },
+      "after": { "evidence": ["D9:1", "D4:4", "D4:6"] },
+      "reason": "D9:1 是 Sam 说坚持饮食和运动，D4:4、D4:6 是 Evan 分享自己的改善经历。三个编号原先连成一个字符串。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 38,
+      "before": { "evidence": ["D22:1 D22:2 D9:10 D9:11"] },
+      "after": { "evidence": ["D22:1", "D22:2", "D9:10", "D9:11"] },
+      "reason": "D22:1、D22:2 和 D9:10、D9:11 是两人的徒步与放松经历。原证据用一个字符串连写四个编号。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 43,
+      "before": { "answer": "every three months" },
+      "after": { "answer": "No fixed interval is stated. Sam reported appointments in May, August, and early October 2023." },
+      "reason": "D2:6、D7:2、D12:1 分别在五月、八月和十月初提到检查。八月到十月初相隔不到三个月，原话没有说固定每三个月。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 46,
+      "before": { "evidence": ["D21:18 D21:22 D11:15 D11:19"] },
+      "after": { "evidence": ["D2:11", "D10:7", "D11:15", "D11:19"] },
+      "reason": "D2:11 和 D10:7 由 Evan 说画画有助于缓解压力。D11:15、D11:19 是 Sam 谈写作。原证据连写编号并引用了谈钥匙的 D21:22。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 53,
+      "before": { "question": "When did Evan and Sam decide to paint together?" },
+      "after": { "question": "For when did Evan and Sam schedule their painting session when they spoke on September 11, 2023?" },
+      "reason": "D10:12–14 均在 2023-09-11，两人在这一天决定并约在下周六画画。原题问的是决定日期。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 54,
+      "before": { "answer": "heart palpitations, twisted ankle, twisted ankle" },
+      "after": { "answer": "Heart palpitations and knee injuries (a twist and an injury while playing basketball)." },
+      "reason": "D3:1 是心悸。D9:2 明说 twisted my knee，D11:2 说打篮球弄伤 knee。标答写成了两次脚踝受伤。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 60,
+      "before": { "question": "Which new activity does Sam take up in October 2023?", "evidence": ["D13:8"] },
+      "after": { "question": "Which new activity did Sam say he and his friend were about to try on the lake in October 2023?", "evidence": ["D13:8", "D13:10"] },
+      "reason": "D13:8 说没试过，D13:10 说和朋友正准备在湖上尝试划皮划艇。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 66,
+      "before": { "answer": "end of October 2023" },
+      "after": { "answer": "October 2023" },
+      "reason": "D16:10 在 2023-11-09 说上个月失业。原话没有把发生时间缩到十月底。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 102,
+      "before": { "question": "What dish did Sam make on 18 August, 2023 that turned out flavorful?", "evidence": ["D7:4"] },
+      "after": { "question": "What dish did Sam make on August 14, 2023 that turned out flavorful?", "evidence": ["D7:4", "D7:6"] },
+      "reason": "D7:4 于 2023-08-15 说 last night 做了烤菜，照片是三文鱼与蔬菜。D7:6 说味道很好。原题日期是 8 月 18 日。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 103,
+      "before": { "question": "What kind of recipe did Evan request from Sam on 19 August, 2023?" },
+      "after": { "question": "What kind of recipe did Evan request from Sam on August 15, 2023?" },
+      "reason": "D7:7 在 2023-08-15 明说要在餐食中多加蔬菜并请求对应菜谱。8 月 19 日另一次提问是请 Sam 分享喜欢的健康菜谱。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 106,
+      "before": { "question": "What did Evan start painting years ago due to being inspired by a friend's gift?" },
+      "after": { "question": "What scene was shown in the painting a friend gave Evan that inspired him to start painting?" },
+      "reason": "D8:14 的画是朋友送给 Evan 的礼物，图片描述为森林景色。他说这幅画激励自己开始画画，题面原先把礼物画的主题归成了他的创作题材。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 108,
+      "before": { "question": "What type of landscapes does Evan love painting the most?" },
+      "after": { "question": "What landscape was depicted in the painting Evan shared when he said he loves painting landscapes?" },
+      "reason": "D8:20 说喜欢画风景，附图是海上日落。原话没有把这个题材说成最喜欢的一类。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 113,
+      "before": { "evidence": ["D10:8"] },
+      "after": { "evidence": ["D10:8", "D10:9", "D10:10"] },
+      "reason": "D10:8 中 Sam 提到可能会试试画画。D10:9 是 Evan 直接建议尝试并表示愿意帮忙，D10:10 记录 Sam 同意。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 123,
+      "before": { "question": "What adventurous theme is emerging in Evan's life as mentioned by Sam?" },
+      "after": { "question": "What recurring activity did Evan say was becoming a theme in his life?" },
+      "reason": "D14:2 由 Evan 对 Sam 说 helping tourists is becoming a recurring theme in my life。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 130,
+      "before": { "question": "How did Sam suggest Evan view the setback with his broken Prius?", "evidence": ["D18:5"] },
+      "after": { "question": "What opportunity did Evan see in the setback with his broken Prius?", "evidence": ["D18:4", "D18:5"] },
+      "reason": "D18:4 Sam 泛指挫折可能带来机会。D18:5 才是 Evan 具体说可以探索其他活动和出行方式。"
+    },
+    {
+      "sampleId": "conv-49",
+      "questionIndex": 144,
+      "before": { "question": "What did Evan share with Sam after their hiking trip?" },
+      "after": { "question": "What photo did Sam share when telling Evan about the hiking trip he took with friends?" },
+      "reason": "D22:1 是 Sam 讲跟朋友徒步，并分享一个人站在岩石上望向山谷的照片。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 16,
+      "before": { "question": "When did Dave take a trip to mountainous regions?" },
+      "after": { "question": "For which month did Dave book a trip to a mountainous region?" },
+      "reason": "D8:10 于 2023-06-09 说订了下个月的山区旅行。所引原话记录了预订和计划月份。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 31,
+      "before": { "question": "Where was Dave in the last two weeks of August 2023?", "evidence": ["D14:1", "D17:1"] },
+      "after": { "question": "In which city did Dave say he had attended a car restoration workshop when he spoke on August 14, 2023?", "evidence": ["D14:1"] },
+      "reason": "D14:1 提到在旧金山参加工坊。D17:1 提到 9 月 1 日从旧金山回来，两个记录不足以确定八月最后两周全程在当地。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 47,
+      "before": { "answer": "two", "evidence": ["D3:12", "D22:1"] },
+      "after": { "answer": "At least three.", "evidence": ["D3:12", "D22:1", "D26:6"] },
+      "reason": "D3:12 讲 2023 年 4 月的车展，D22:1 讲同年 10 月的车展，D26:6 还明确说父亲在 Dave 十岁时带他参加了第一场车展。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 56,
+      "before": { "answer": "San Francsico, Detroit" },
+      "after": { "answer": "San Francisco, Detroit" },
+      "reason": "D14:1 把工坊城市写为 San Francisco。D26:2 说 Dave 最近去底特律参加会议。标答 San Francsico 的字母顺序颠倒。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 61,
+      "before": { "question": "How long did Dave's work on the Ford Mustang take?", "answer": "nearly two months", "evidence": ["D14:11", "D20:1", "D21:4"] },
+      "after": { "question": "On what date did Dave say he was still working on the Ford Mustang he had found in a junkyard?", "answer": "October 4, 2023", "evidence": ["D21:4"] },
+      "reason": "D21:4 在 2023-10-04 说仍在修复从废车场找到的野马。D27:10 于 10 月 29 日另报告一辆车已经修复。两次状态汇报没有给出野马修复的准确工期。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 62,
+      "before": { "question": "How long was the car modification workshop in San Francisco?", "answer": "two weeks", "evidence": ["D14:1", "D17:1"] },
+      "after": { "question": "When did Dave say he returned from San Francisco with new insights into car modification?", "answer": "September 1, 2023", "evidence": ["D17:1"] },
+      "reason": "D14:1 只说去过工坊。D17:1（2023-09-02）说昨天从旧金山回来，能确定回程日，无法从两次发言日期确定工坊时长。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 69,
+      "before": { "evidence": ["D30:05"] },
+      "after": { "evidence": ["D30:5"] },
+      "reason": "D30:5 是 Dave 在 2023-11-17 发出相机照片并说 this month 买的。原 D30:05 多写一个零。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 70,
+      "before": { "evidence": ["D30:1"] },
+      "after": { "evidence": ["D30:2"] },
+      "reason": "D30:2 于 2023-11-17 由 Calvin 说昨天去波士顿参加晚会。原 D30:1 是 Dave 谈摄影。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 72,
+      "before": { "question": "Which band was Dave's favorite at the music festival in April 2023?", "evidence": ["D2:10"] },
+      "after": { "question": "Which band was Dave’s favorite at the Boston music festival he described on March 26, 2023?", "evidence": ["D2:8", "D2:10"] },
+      "reason": "D2:8 在 2023-03-26 回顾上周末参加波士顿音乐节，D2:10 说最喜欢 Aerosmith。原题写成四月。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 80,
+      "before": { "evidence": ["D5:11"] },
+      "after": { "evidence": ["D5:11", "D5:12"] },
+      "reason": "D5:11 由 Dave 给 Calvin 建议暂时离开音乐、探索别的事。D5:12 Calvin 亲口确认会采纳。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 88,
+      "before": { "question": "What did Calvin and his friends arrange for in the park?" },
+      "after": { "question": "What did Dave and his friends arrange to do in the park?" },
+      "reason": "D10:3 是 Dave 说自己和朋友约好定期去公园散步。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 111,
+      "before": { "question": "Which Disney movie did Dave mention as one of his favorites?", "evidence": ["D19:6"] },
+      "after": { "question": "Which Disney movie did Calvin explicitly name as one of his favorites after showing Dave the poster?", "evidence": ["D19:4", "D19:5", "D19:6"] },
+      "reason": "D19:5 的 Dave 说海报让自己想起一部最爱的迪士尼电影。D19:6 的 Calvin 点名 Ratatouille 是自己最爱的电影之一。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 137,
+      "before": { "question": "When did Calvin first get interested in cars?" },
+      "after": { "question": "When did Dave first get interested in cars?" },
+      "reason": "D26:6 是 Dave 对 Calvin 介绍，父亲在自己十岁时带他去第一场车展。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 147,
+      "before": { "question": "What tools does Calvin use to boost his motivation for music?" },
+      "after": { "question": "What did Dave say would boost his motivation when Calvin asked him about the notebook?" },
+      "reason": "D28:33 是 Calvin 问 Dave 笔记本的用处，D28:34 是 Dave 说写歌词和记笔记会提升自己的动力。"
+    },
+    {
+      "sampleId": "conv-50",
+      "questionIndex": 151,
+      "before": { "question": "What hobby did Calvin take up recently?" },
+      "after": { "question": "What hobby did Dave take up recently?" },
+      "reason": "D30:1 是 Dave 对 Calvin 说自己最近开始摄影，拍周边风景。"
     }
   ]
 }
