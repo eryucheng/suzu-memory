@@ -476,6 +476,16 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
 const initialModelSchemas = { zh: initialExtractionModelSchema('zh', true), en: initialExtractionModelSchema('en', true) };
 const customPromptModelSchemas = { zh: initialExtractionModelSchema('zh', false), en: initialExtractionModelSchema('en', false) };
 
+export function extractionRepairDraftProperties(language) {
+  const { entities, memories } = initialModelSchemas[language === 'en' ? 'en' : 'zh'].properties;
+  const { evidence: _evidence, ...properties } = memories.items.properties;
+  const { sourceRefs } = extractionModelSchema(language).properties.memories.items.properties;
+  return { entities, sourceRefs, memories: { ...memories, items: { ...memories.items,
+    properties: { ...properties, sourceRefs },
+    required: memories.items.required.map(field => field === 'evidence' ? 'sourceRefs' : field),
+  } } };
+}
+
 export function buildLongTermExtractionRequest({ systemPrompt, ...source }) {
   const built = buildLongTermExtractionInput(source);
   const english = built.promptLanguage === 'en';

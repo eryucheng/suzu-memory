@@ -376,6 +376,8 @@ test("intervention policy uses a structured LLM only for an ambiguous turn", asy
     recentMessages: [{ role: "assistant", content: "你想继续聊哪个事情？" }],
   });
   assert.equal(request.schemaName, "memory-intervention-decision-v1");
+  const reasons = request.modelSchema.properties.reasonCode;
+  for (const reason of request.schema.properties.reasonCode.enum) assert.ok(reasons.description.includes(`${reason}=`));
   assert.match(request.input, /那家店怎么样/u);
   assert.equal(result.action, "recall");
   assert.equal(result.query, "用户提到的那家店是什么店");

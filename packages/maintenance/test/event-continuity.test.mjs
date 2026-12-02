@@ -129,8 +129,8 @@ for (const scenario of ['open target', 'closed target', 'unbound quotations']) t
   }
 });
 
-for (const [open, close, retry] of [['「', '」', false], ['“', '”', false], ['"', '"', true]]) {
-  test(`manual event contradictions bind projected quotations ${open}${close}${retry ? ' on repair' : ''}`, async t => {
+for (const [open, close, retry] of [['「', '」', false], ['“', '”', false], ['"', '"', true], [null, null, true]]) {
+  test(`manual event contradictions bind projected quotations ${open ? open + close : 'from separate fields'}${retry ? ' on repair' : ''}`, async t => {
     const f = fixture(t), agentId = 'owner';
     const save = (id, role, key, day, text) => {
       const person = f.repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key, displayName: role === 'agent' ? '助手' : '用户' }).entity;
@@ -160,14 +160,17 @@ for (const [open, close, retry] of [['「', '」', false], ['“', '”', false]
         assert.equal(input.validationErrors[0].previousDecision.rationale, undefined);
       }
       return { output: { matches: [{ memoryId: next.id, candidateId: old.id, resolution: 'matched', relation: 'contradicts',
-        rationale: open + (first ? '凭空编造的日期' : shownNew.replace('。', '！')) + close + '与'
-          + open + shownOld + close + '记录了不同日期。' }] } };
+        ...(open ? { rationale: open + (first ? '凭空编造的日期' : shownNew.replace('。', '！')) + close + '与'
+          + open + shownOld + close + '记录了不同日期。' }
+          : { newQuote: first ? '凭空编造的日期' : shownNew, oldQuote: shownOld,
+            rationale: '两份记录对"签到"日期的描述不相容。' }) }] } };
     } });
     assert.equal(calls, retry ? 2 : 1);
     assert.deepEqual(report.repair, { requested: retry ? 1 : 0, repaired: retry ? 1 : 0, sentToReview: 0 });
     assert.ok(f.repository.findEdge({ agentId, fromMemoryId: next.id, toMemoryId: old.id, relation: 'contradicts' }));
     const stored = f.repository.getMemory(next.id).metadata.eventContinuity.rationale;
-    assert.match(stored, /「P20说周五才有人签到」与「P20周二签到」/u);
+    assert.match(stored, /「P20说周五才有人签到」.*「P20周二签到」/u);
+    if (!open) assert.match(stored, /两份记录对"签到"日期的描述不相容/u);
     assert.doesNotMatch(stored, /⟦P\d+⟧/u);
     assert.equal(f.repository.getMemory(next.id).metadata.eventContinuity.personSpans.rationale.length, 2);
   });

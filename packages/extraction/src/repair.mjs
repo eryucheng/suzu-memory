@@ -1,5 +1,5 @@
-import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_MODEL_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
-  parseGeneratedLongTermExtraction, parseExtractionEntities, extractionModelSchema } from './prompt.mjs';
+import { LONG_TERM_EXTRACTION_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
+  parseGeneratedLongTermExtraction, parseExtractionEntities, extractionRepairDraftProperties } from './prompt.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 
 const objectSchema = properties => ({ type: 'object', additionalProperties: false,
@@ -9,34 +9,29 @@ const reason = { type: 'string', minLength: 1 };
 const sourceRefs = LONG_TERM_EXTRACTION_SCHEMA.properties.memories.items.properties.sourceRefs;
 const repaired = { type: 'string', enum: ['repaired'] };
 
-function extractionRepairSchema(extractionSchema, mode = 'mixed', evidenceRefs = sourceRefs) {
-  const { entities, memories } = extractionSchema.properties;
+function extractionRepairSchema({ entities, memories }, mode = 'mixed', evidenceRefs = sourceRefs, forModel = false) {
+  const failureStatuses = forModel ? [['rejected', 'pending']] : [['rejected'], ['pending']];
   return { ...objectSchema({
     ...(mode === 'evidence' ? {} : { entities }),
     results: { type: 'array', items: { type: 'object', anyOf: [
       ...(mode === 'drafts' ? [] : [objectSchema({ candidateIndex, status: repaired, sourceRefs: evidenceRefs })]),
       ...(mode === 'evidence' ? [] : [objectSchema({ candidateIndex, status: repaired,
         memories: { type: 'array', minItems: 1, items: memories.items } })]),
-      ...['rejected', 'pending'].map(status => objectSchema({ candidateIndex,
-        status: { type: 'string', enum: [status] }, reason })),
+      ...failureStatuses.map(statuses => objectSchema({ candidateIndex, status: { type: 'string', enum: statuses }, reason })),
     ] } },
   }), required: ['results'] };
 }
 
-export const LONG_TERM_EXTRACTION_REPAIR_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_SCHEMA);
-export const LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA, 'drafts');
-const modelSchemas = {
-  drafts: LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA,
-  mixed: extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA),
-  evidence: extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA, 'evidence'),
-};
-const englishMemorySchema = extractionModelSchema('en');
-const englishEvidenceRefs = englishMemorySchema.properties.memories.items.properties.sourceRefs;
-const englishModelSchemas = Object.fromEntries(Object.keys(modelSchemas)
-  .map(mode => [mode, extractionRepairSchema(englishMemorySchema, mode, englishEvidenceRefs)]));
+export const LONG_TERM_EXTRACTION_REPAIR_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_SCHEMA.properties);
+const modelSchemas = Object.fromEntries(['zh', 'en'].map(language => {
+  const properties = extractionRepairDraftProperties(language);
+  return [language, Object.fromEntries(['drafts', 'mixed', 'evidence'].map(mode =>
+    [mode, extractionRepairSchema(properties, mode, properties.sourceRefs, true)]))];
+}));
+export const LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA = modelSchemas.zh.drafts;
 
 export function extractionRepairModelSchema(mode, language) {
-  return (language === 'en' ? englishModelSchemas : modelSchemas)[mode];
+  return modelSchemas[language === 'en' ? 'en' : 'zh'][mode];
 }
 
 export function readExtractionRepairResponse(output, { recoverMalformed = true } = {}) {

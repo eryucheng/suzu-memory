@@ -254,21 +254,29 @@ test('an event dispute refreshes published structures and completes the organiza
   const topic = proposeMemoryStructure(f.repository, { agentId: f.agentId, kind: 'topic', memberIds: ['old', 'closed'],
     title: 'Museum closure', content: 'The museum was reported closed when Lin planned to visit.' });
   let calls = 0;
-  const generator = Object.assign(async request => {
-    calls++;
-    assert.equal(request.schemaName, ORGANIZATION_SCHEMA_NAME);
-    const { continuityEvents } = JSON.parse(request.input);
-    assert.ok(continuityEvents.find(item => item.memoryId === 'cancelled').candidateIds.includes('closed'));
-    const continuity = noContinuation(continuityEvents);
-    Object.assign(continuity.matches.find(item => item.memoryId === 'cancelled'), {
-      resolution: 'matched', candidateId: 'closed', relation: 'contradicts', memorySourceIds: [f.source.id],
-      candidateSourceIds: [f.source.id], rationale: '「it was open」与「the museum was closed」对营业状态的说法矛盾。',
-    });
-    return { output: { structure: { proposals: [] }, relations: { proposals: [] }, continuity } };
-  }, { supportsCombinedConsolidation: true, supportsPlannedOrganization: true });
+  const generator = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture' },
+    fetchImpl: async (_url, { body }) => {
+      calls++;
+      const payload = JSON.parse(body);
+      const { continuityEvents, memories, historicalMaterial } = JSON.parse(payload.messages[1].content);
+      const rows = [...memories, ...(historicalMaterial?.memories || [])];
+      const id = title => rows.find(memory => memory.title === title).id;
+      const continuity = noContinuation(continuityEvents);
+      const match = continuity.matches.find(item => item.memoryId === id('cancelled'));
+      assert.ok(continuityEvents.find(item => item.memoryId === match.memoryId).candidateIds.includes(id('closed')));
+      Object.assign(match, {
+        resolution: 'matched', candidateId: id('closed'), relation: 'contradicts',
+        newQuote: 'it was open', oldQuote: 'the museum was closed', rationale: 'The accounts disagree about opening hours.',
+      });
+      const output = { structure: { creations: [], attachments: [] }, relations: { proposals: [] }, continuity };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
+    },
+  });
   const run = () => runMemoryConsolidation({ ...f, runId: f.plan.id, structureGenerator: generator, relationGenerator: generator });
   const result = await run();
   assert.equal(f.repository.getMemory('cancelled').revision_action, 'add');
+  assert.match(f.repository.getMemory('cancelled').metadata.eventContinuity.rationale, /「it was open」.*「the museum was closed」/u);
   assert.ok(f.repository.findEdge({ agentId: f.agentId, fromMemoryId: 'cancelled', toMemoryId: 'closed', relation: 'contradicts' }));
   assert.deepEqual(['closed', 'cancelled'].map(id => f.repository.getMemory(id).status), ['disputed', 'disputed']);
   assert.equal(f.repository.getMemory(topic.result_memory_id).status, 'deleted');
@@ -783,7 +791,7 @@ for (const changed of ['edit', 'delete', 'source']) test(`episode append uses fu
   summary.assertCurrent();
 });
 
-test('an episode summary receives the plan date separately from the date of its cited message', async t => {
+test('an episode summary uses the stored plan date', async t => {
   const f = fixture(t), episode = seedVisitEpisode(f);
   const source = f.repository.upsertSource({ agentId: f.agentId, sourceKind: 'conversation', externalId: 'invite',
     occurredAt: '2026-09-05T16:23:00Z', speaker: 'Lin', content: 'Would you like to join our museum visit next Sunday?' });
@@ -796,10 +804,11 @@ test('an episode summary receives the plan date separately from the date of its 
     const { newMembers, members } = JSON.parse(request.modelInput ?? request.input);
     const [invite] = (newMembers ?? members).filter(member => member.eventDate === '2026-09-13');
     assert.equal(invite.temporalState, 'planned');
-    assert.deepEqual(invite.source, { date: '2026-09-06' });
+    assert.equal(invite.source, undefined);
     return { output: { title: 'Museum visit', content: 'Lin and Mira agreed to visit the museum on September 13.' } };
   } });
   assert.match(summary.content, /on September 13/u);
+  assert.equal(f.repository.getMemory('invite').metadata.eventTimeSourceId, source.id);
 });
 
 test('typed episodes append only previousSummary and the new members on consecutive requests', async t => {
@@ -1413,6 +1422,7 @@ test('organization keeps model-supplied causal endpoints with either end in hist
       const summary = { title: 'Visit', content: 'The closure caused a cancelled visit.' };
       let output = input.groups ? Object.fromEntries(input.groups.map(({ key }) => [key, summary])) : summary;
       if (input.historicalMaterial) {
+        assert.match(modelOutputContract(payload), /\bscope: string\b/u);
         const memories = [...input.historicalMaterial.memories, ...input.memories];
         const id = title => memories.find(memory => memory.title === title).id;
         const container = input.candidateContainers.find(item => item.title === 'Visit');
@@ -1423,7 +1433,8 @@ test('organization keeps model-supplied causal endpoints with either end in hist
           evidenceSourceIds: [evidence[0].id], confidence: 0.9, rationale: 'Closure caused cancellation.' };
         const historicalCause = { ...validRelation, relation: 'condition_for', fromMemoryId: id('old'),
           rationale: 'The planned visit was the context for the cancellation.' };
-        const currentCause = { ...validRelation, fromMemoryId: id('cancelled'), toMemoryId: id('refund'),
+        const { scope: _scope, ...unscoped } = validRelation;
+        const currentCause = { ...unscoped, fromMemoryId: id('cancelled'), toMemoryId: id('refund'),
           rationale: 'The cancellation led to the refund.' };
         output = {
           structure: { creations: [validCreation, { ...validCreation, title: 'Invalid history slot',

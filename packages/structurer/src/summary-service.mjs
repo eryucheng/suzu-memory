@@ -1,5 +1,4 @@
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSourceView, eventSourceMaterial, modelCalendarFields,
-  eventSourceCalendarDate,
   readOrganizationInput, OrganizationInputChangedError, OrganizationCandidateError,
   expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
   prepareModelRequest, modelRequestTokenBudget, runModelRequestBatches, withModelReferences, updateAssociationGraph,
@@ -71,12 +70,9 @@ function prepareSummary(repository, agentId, memoryId, extraMemberIds, kind) {
 const summaryText = ({ title, content }) => ({ title, content });
 function summaryMember(repository, memory) {
   const sources = repository.listMemorySources(memory.id);
-  const anchorId = memory.metadata?.eventTimeSourceId;
-  const sourceDate = anchorId && eventSourceCalendarDate(sources.find(source => source.id === anchorId), repository.timeZone);
   return { kind: memory.kind,
     ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange'], sources),
-    ...(memory.kind === 'event' && { temporalState: memory.temporal_state }),
-    ...(sourceDate && { source: { date: sourceDate } }) };
+    ...(memory.kind === 'event' && { temporalState: memory.temporal_state }) };
 }
 
 function summaryInput(job, model, project, shared = false) {

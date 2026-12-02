@@ -210,16 +210,8 @@ export function parseRewardCreditGeneration(value, { expectedMemoryIds = [] } = 
   return { analyses };
 }
 
-export function buildRewardAnalyzerInput({ role, snapshot, outcome = null, target = null } = {}) {
+export function buildRewardAnalyzerInput({ snapshot, outcome = null, target = null } = {}) {
   const input = {
-    policy: {
-      analyzerRole: clean(role),
-      candidateBoundary: "used-memories-only",
-      noFeedbackIsUnknown: true,
-      positiveAffectIsNotMemoryReward: true,
-      temporalOrderIsNotCausation: true,
-      noContentConfidenceMutation: true,
-    },
     observation: {
       id: clean(snapshot?.observation?.id),
       feedbackText: clean(snapshot?.observation?.feedback_text),

@@ -16,6 +16,7 @@ test('relation contracts accept scoped explanatory relations', () => {
     const output = validateMemoryTaskOutput(v2, { proposals: [{ ...legacy, relation, scope: 'Night-shift period.' }] });
     assert.equal(output.proposals[0].scope, 'Night-shift period.');
   }
+  validateMemoryTaskOutput(v2, { proposals: [legacy, { ...legacy, scope: null }] });
   validateMemoryTaskOutput(v2, { proposals: [] });
   assert.throws(() => validateMemoryTaskOutput(v2, { proposals: [{ ...legacy, scope: [] }] }));
 });

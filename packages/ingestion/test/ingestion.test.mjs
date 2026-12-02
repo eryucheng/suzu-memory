@@ -902,8 +902,9 @@ for (const language of ['zh', 'en']) test('retries only omitted candidate indice
     assert.equal(input.sourceMessages.length, 1);
     assert.equal(input.outputLanguage, language === 'en' ? 'English' : '中文');
     if (language === 'en') {
-      assert.doesNotMatch(request.systemPrompt + JSON.stringify(request.modelSchema), /\p{Script=Han}/u);
-      assert.match(JSON.stringify(request.modelSchema), /0day/u);
+      const instructions = request.systemPrompt + JSON.stringify(request.modelSchema);
+      assert.doesNotMatch(instructions, /\p{Script=Han}/u);
+      assert.match(instructions, /0day/u);
     }
     if (requests.length === 2) {
       assert.deepEqual(input.candidates.map(item => item.candidateIndex), [1, 2]);

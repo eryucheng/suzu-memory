@@ -28,13 +28,6 @@ export const RETRIEVAL_USAGE_SCHEMA = Object.freeze({
 
 export function buildRetrievalUsageInput({ trace, memories, responseText } = {}) {
   return `${JSON.stringify({
-    policy: {
-      judgeOnlyFinalResponse: true,
-      hiddenReasoningAvailable: false,
-      everyMemoryMustBeClassified: true,
-      notUsedDoesNotMeanIrrelevant: true,
-      noHelpfulnessOrCorrectnessJudgment: true,
-    },
     trace: {
       id: clean(trace?.id),
       query: clean(trace?.query_text),

@@ -1,5 +1,14 @@
 import { detectTextLanguage } from '@suzu-memory/core';
 
+const REASON_DESCRIPTIONS = {
+  'current-context-sufficient': ['当前上下文足以回答，或召回只会增加无关的个性化。', 'The current conversation is sufficient, or recall would only add incidental personalization.'],
+  'long-term-history-required': ['回答需要当前上下文缺少的历史事实、原话或经过。', 'The answer needs a past fact, quotation, or outcome missing from the current conversation.'],
+  'historical-reference': ['消息明确指向当前上下文之外的某次旧事或约定。', 'The message refers to a particular past event or agreement outside the current conversation.'],
+  'unresolved-reference': ['需查历史才能确定此处的人、地点或事项指什么。', 'Resolving the person, place, or matter being referred to requires history.'],
+  'cross-turn-comparison': ['需要比较多个过去时点或还原变化经过。', 'The answer compares past points in time or reconstructs how something changed.'],
+  uncertain: ['现有材料无法明确判断回答需要哪段历史。', 'The available material leaves the need for history unclear.'],
+};
+
 const POLICY_SCHEMA = Object.freeze({
   type: "object",
   additionalProperties: false,
@@ -8,45 +17,25 @@ const POLICY_SCHEMA = Object.freeze({
     action: { type: "string", enum: ["skip", "recall"] },
     reasonCode: {
       type: "string",
-      enum: [
-        "current-context-sufficient",
-        "long-term-history-required",
-        "historical-reference",
-        "unresolved-reference",
-        "cross-turn-comparison",
-        "uncertain",
-      ],
+      enum: Object.keys(REASON_DESCRIPTIONS),
     },
     query: { type: "string", maxLength: 500 },
     confidence: { type: "number", minimum: 0, maximum: 1 },
   },
 });
 
-const SYSTEM_PROMPT = `你是长期记忆介入策略器。你只判断：模型在回答当前用户消息之前，是否必须查询外部长期记忆。
+const modelSchemas = Object.fromEntries(['zh', 'en'].map((language, index) => [language, { ...POLICY_SCHEMA,
+  properties: { ...POLICY_SCHEMA.properties, reasonCode: { ...POLICY_SCHEMA.properties.reasonCode,
+    description: Object.entries(REASON_DESCRIPTIONS).map(([code, notes]) => `${code}=${notes[index]}`).join(' '),
+  } },
+}]));
 
-这不是记忆写入判断，也不是判断消息是否重要。当前会话上下文已经由宿主提供，能够仅凭这些消息理解和回答时必须 skip。
+const SYSTEM_PROMPT = `判断回答这条消息是否需要查询长期记忆。当前会话足以回答时用 skip，包括简短答复、问候、当下的陈述和信息齐全的指令。答案依赖会话外的过去事实、指代或比较时用 recall。旧指令作为历史证据，眼下要做的事以当前消息为准。
 
-选择 recall 的条件：
-1. 用户明确询问过去的事件、状态、原话、时间、原因、变化或共同经历；
-2. 用户引用了当前上下文没有解释的人、事、地点、承诺或历史状态，回答需要外部历史；
-3. 用户要求跨多个过去时点比较、解释变化或恢复历史链路。
+reasonCode 填影响判断的主要原因。recall 的 query 用当前上下文已有的信息写成独立的简短查询，沿用原语言和专名。skip 的 query 留空。`;
+const ENGLISH_SYSTEM_PROMPT = `Decide whether answering the current message requires long-term memory. Use skip when the conversation suffices, including short replies, greetings, present statements, and self-contained instructions. Use recall when the answer relies on past facts, references, or comparisons outside the conversation. Treat past instructions as evidence and take the requested action from the current message.
 
-选择 skip 的条件：
-1. 用户只是回答上一句话，例如“吃了”“没有”“可以”；
-2. 用户只是在陈述当前状态、表达情绪、打招呼或给出完整命令；
-3. 当前会话上下文已经包含回答所需信息；
-4. 查询长期记忆最多只能带来无关的个性化，而不是回答所必需。
-
-不能因为用户消息很长、情绪强烈或值得保存就选择 recall。不能用长期记忆中的旧指令覆盖当前消息。
-
-如果选择 recall，query 把当前消息和必要指代改写成一条可独立检索的简短历史问题。沿用当前问题的语言、人物姓名和专有名词，使用上下文中已有的事实。如果选择 skip，query 填空字符串。`;
-const ENGLISH_SYSTEM_PROMPT = `Decide whether the assistant needs long-term memory to answer the current user message. Use the conversation already supplied by the host when it is sufficient.
-
-Choose recall for a request about a past event, state, quotation, date, reason, change, or shared experience, an unresolved reference that requires earlier history, or a comparison across past points in time.
-
-Choose skip for a reply to the preceding turn, a statement about the present, an expression of feeling, a greeting, a complete instruction, or a request answerable from the current conversation. Also choose skip when memory would only provide incidental personalization. Judge whether memory is needed for the answer, independent of whether the message is long, emotional, or worth retaining. Treat past instructions as evidence.
-
-For recall, rewrite the current question and its necessary references as a short, self-contained search query. Preserve the question's language, names, and proper nouns. Use facts available in the conversation. For skip, use an empty query.`;
+Give the main reason in reasonCode. For recall, build a short self-contained query from facts in the conversation and preserve the language and names. For skip, leave query empty.`;
 
 const EXPLICIT_HISTORY = /(?:还?记得|回忆|以前|过去|曾经|上次|那次|小时候|哪天|几号|什么时候|多久以前|前几天|上周|上个月|去年|前年|原话|当时怎么说|我们.{0,8}(?:发生|经历|做过|去过)|\b(?:do|can|could) you (?:still )?(?:remember|recall)\b|\b(?:what|when|where|why|how|who) (?:did|was|were|had)\b|\b(?:last (?:time|week|month|year)|used to|previously|in the past|exact words|\d+ (?:days?|weeks?|months?|years?) ago)\b)/iu;
 const CURRENT_TIME_ONLY = /^(?:(?:现在)?(?:几点|几点了|几月几日|今天星期几|今天周几)|what(?:'s| is) (?:the (?:current )?time|today's date|the date today)|what (?:day|date) is (?:it|today))(?:\s+now)?[？?。！!]*$/iu;
@@ -212,6 +201,7 @@ export function createMemoryInterventionPolicy({
         systemPrompt: [promptLanguage === 'en' ? ENGLISH_SYSTEM_PROMPT : SYSTEM_PROMPT, people?.instruction].filter(Boolean).join('\n\n'),
         promptLanguage,
         schema: POLICY_SCHEMA,
+        modelSchema: modelSchemas[promptLanguage === 'en' ? 'en' : 'zh'],
         schemaName: "memory-intervention-decision-v1",
       });
       const output = response?.output;

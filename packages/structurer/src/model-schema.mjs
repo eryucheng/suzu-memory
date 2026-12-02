@@ -57,12 +57,9 @@ function structureSchema(schema, scope) {
       items: { ...creations.items, properties: { ...creationProperties,
         firstMemberId: idSchema(scope.creations.firstMemberId), secondMemberId: idSchema(scope.creations.secondMemberId),
         additionalMemberIds: withMembers(creationProperties.additionalMemberIds, scope.creations.additionalMemberIds) } } },
-    attachments: !scope.attachments ? { type: 'null' } : { ...attachments, items: {
-      anyOf: scope.attachments.targets.map(target => ({ ...attachments.items, properties: {
-        ...attachmentProperties, targetMemoryId: idSchema([target.targetMemoryId]),
-        memberIds: withMembers(attachmentProperties.memberIds, target.memberIds),
-      } })),
-    } },
+    attachments: !scope.attachments ? { type: 'null' } : { ...attachments, items: { ...attachments.items, properties: {
+      ...attachmentProperties, targetMemoryId: idSchema(scope.attachments.targets.map(target => target.targetMemoryId)),
+    } } },
   } };
 }
 
@@ -163,12 +160,20 @@ function restoreSelectionRejections(decoded, rejections) {
   return { ...decoded, proposals: decoded.proposals.map((proposal, index) => rejections.get(index) || proposal) };
 }
 
+function normalizeRelationScopes(output) {
+  if (!Array.isArray(output?.proposals)) return output;
+  return { ...output, proposals: output.proposals.map(item => item && typeof item === 'object' && !Array.isArray(item) && item.scope == null
+    ? { ...item, scope: '' } : item) };
+}
+
 export function decodeOrganizationSelections(output, scope, decode, schemaName, modelSchema) {
   // Check short IDs and named slots before reference restoration or flattening.
   if (combinedSchemas.has(schemaName) || sharedSchemas.has(schemaName)) {
+    const relationModelSchema = modelSchema?.properties.relations;
+    const relationOutput = relationModelSchema ? normalizeRelationScopes(output?.relations) : output?.relations;
     const checked = {
       structure: checkSelectionLists(output?.structure, structureChecks(scope), modelSchema?.properties.structure),
-      relations: checkSelectionLists(output?.relations, relationChecks(scope), modelSchema?.properties.relations),
+      relations: checkSelectionLists(relationOutput, relationChecks(scope), relationModelSchema),
       ...(modelSchema && { continuity: checkSelectionLists(output?.continuity, { matches: item => item }, modelSchema.properties.continuity) }),
     };
     const decoded = decode({ ...output, ...Object.fromEntries(Object.entries(checked).map(([key, result]) => [key, result.output])) });

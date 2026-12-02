@@ -13,7 +13,6 @@ import {
   MEMORY_STRUCTURE_OUTPUT_SCHEMA,
   parseStructureGeneration,
   DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit, proposalSchemaForLimit,
-  structureSummaryInstructions,
   withStructureModelOutput,
 } from "./prompt.mjs";
 import { buildStructureSnapshot } from "./snapshot.mjs";
@@ -83,8 +82,8 @@ export function prepareStructureGeneration({
   const historicalPrefix = Boolean(snapshot.retrospectiveContext);
   const promptLanguage = organizationLanguage(snapshot.currentMemories, snapshot.retrospectiveContext);
   const systemPrompt = [...(historicalPrefix ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []),
-    systemPromptPath === DEFAULT_PROMPT_PATH ? defaultPrompt(promptLanguage) : fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim(),
-    structureSummaryInstructions(promptLanguage)].join('\n\n');
+    systemPromptPath === DEFAULT_PROMPT_PATH ? defaultPrompt(promptLanguage) : fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim()]
+    .join('\n\n');
   const input = buildStructureGenerationInput(snapshot);
   const request = withGenerationReferences(withStructureModelOutput({
     input,

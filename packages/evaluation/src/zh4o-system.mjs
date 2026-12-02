@@ -315,7 +315,6 @@ export function buildZh4oAnswerRequest({ question, context, personInstruction = 
       "依据提供的记忆材料回答题目；材料缺失时仍需从题目给出的选项中选择一个。",
       ...(personInstruction ? [personInstruction] : []),
       "题目中已经列出 A 到 D 选项。必须选择且只选择其中一个字母。",
-      "不要解释、不要复述题目、不要输出思考过程。",
     ].join("\n"),
     input: [
       clean(context),

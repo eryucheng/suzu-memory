@@ -146,9 +146,11 @@ export function withGenerationReferences(request, { historicalPrefix = false, sh
         referenced.decodeOutput, request.schemaName,
         request.schemaName === ORGANIZATION_SCHEMA_NAME && responseFormat === 'json-object' ? modelSchemaTemplate : undefined) };
   }
-  if (selectionScope?.relations && (input.relationContext || input.retrospectiveContext)) {
-    modelMaterial.selectionScope = { relations: selectionScope.relations };
-  }
+  const selection = {
+    ...(selectionScope?.attachments && { attachments: selectionScope.attachments }),
+    ...(selectionScope?.relations && (input.relationContext || input.retrospectiveContext) && { relations: selectionScope.relations }),
+  };
+  if (Object.keys(selection).length) modelMaterial.selectionScope = selection;
   return { ...referenced, modelSchemaTemplate,
     modelInput: JSON.stringify(modelMaterial), modelSchema: organizationModelSchema(modelSchemaTemplate, request.schemaName, selectionScope) };
 }

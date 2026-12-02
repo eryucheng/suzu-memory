@@ -218,10 +218,15 @@ function quoteRange(text, quote) {
 function bindQuote(quote, node, sources, model) {
   if ((node.evidence_mode ?? node.evidenceMode) === 'manual') {
     const wire = model?.wireView(node.id, 'content');
-    const text = wire?.text ?? node.content;
+    const content = node.content;
+    const text = wire?.text ?? (typeof content === 'string' ? content : content?.text);
     const range = quoteRange(text, quote);
     if (!range) return null;
-    try { return wire ? wire.slice(range.start, range.end) : normalizePersonText(text.slice(range.start, range.end)); }
+    try {
+      if (wire) return wire.slice(range.start, range.end);
+      if (typeof content === 'string') return normalizePersonText(text.slice(range.start, range.end));
+      return createPersonTextAccessor(content).slice(range.start, range.end);
+    }
     catch (error) { if (error instanceof RangeError) return null; throw error; }
   }
   for (const source of sources) {
@@ -232,17 +237,26 @@ function bindQuote(quote, node, sources, model) {
 }
 
 /** Resolve the two quotations into the stored evidence's coordinates. */
-export function bindEventContradictionRationale(rationale, memory, target, memorySources, targetSources, model, codec) {
+export function bindEventContradictionRationale(rationale, memory, target, memorySources, targetSources, model, codec, sourceQuotes) {
   const value = normalizePersonText(rationale ?? '');
   const { text } = value;
-  const quotations = [...text.matchAll(quotePattern)];
-  if (quotations.length !== 2) return null;
-  const phrases = quotations.map(match => match[1] ?? match[2] ?? match[3]);
+  const quotations = sourceQuotes === undefined ? [...text.matchAll(quotePattern)] : [];
+  const phrases = sourceQuotes ?? quotations.map(match => match[1] ?? match[2] ?? match[3]);
+  if (!Array.isArray(phrases) || phrases.length !== 2 || phrases.some(phrase => typeof phrase !== 'string' || !phrase.trim())) return null;
   if (stripQuoteEnd(normalizePunctuation(phrases[0])) === stripQuoteEnd(normalizePunctuation(phrases[1]))) return null;
   const evidence = [[memory, memorySources], [target, targetSources]];
   const excerpts = phrases.map((phrase, i) => bindQuote(phrase, ...evidence[i], model));
   if (excerpts.some(excerpt => !excerpt) || normalizePunctuation(excerpts[0].text) === normalizePunctuation(excerpts[1].text)) return null;
   const marks = excerpts.map(excerpt => quoteMarks.find(([, end]) => !excerpt.text.includes(end)));
+  if (sourceQuotes !== undefined) {
+    const summary = codec ? codec.decodeText(text) : value;
+    const wrapped = excerpts.map((excerpt, index) => {
+      const [start, end] = marks[index] ?? quoteMarks[0];
+      return joinPersonText([start, excerpt, end]);
+    });
+    return { ...joinPersonText([wrapped[0], ' / ', wrapped[1], ' ', summary]),
+      summary, sourceQuotes: excerpts.map(excerpt => excerpt.text) };
+  }
   if (marks.some(pair => !pair)) return null;
   const [first, second] = quotations;
   if (!codec && value.personSpans.length) return value;

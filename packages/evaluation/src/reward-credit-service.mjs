@@ -72,7 +72,6 @@ async function invokeAnalyzer({
 }) {
   const definition = REWARD_CREDIT_ANALYZERS[role];
   const input = buildRewardAnalyzerInput({
-    role,
     snapshot,
     outcome: prior.outcome || null,
     target: prior.target || null,

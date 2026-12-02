@@ -19,16 +19,18 @@ export const PREFERENCE_COUNTER_MATCH_SCHEMA = Object.freeze({
           "scopeOverlap", "temporalRelation", "confidence", "rationale",
         ],
         properties: {
-          observationId: { type: "string", minLength: 1 },
-          memoryId: { type: "string", minLength: 1 },
+          observationId: { type: "string", minLength: 1, description: '候选反向表达或行为的观察编号。' },
+          memoryId: { type: "string", minLength: 1, description: '该候选自己的记忆编号。' },
           sourceIds: {
             type: "array",
             minItems: 1,
             uniqueItems: true,
             items: { type: "string", minLength: 1 },
+            description: '该候选中支持本判断的原话来源编号。',
           },
           relation: {
             type: "string",
+            description: '该候选对当前偏好的反证或例外类型。',
             enum: [
               "same_scope_conflict", "subcategory_exception", "context_exception",
               "temporary_condition", "historical_only", "not_conflict", "unknown",
@@ -36,14 +38,16 @@ export const PREFERENCE_COUNTER_MATCH_SCHEMA = Object.freeze({
           },
           scopeOverlap: {
             type: "string",
+            description: '候选的适用范围与当前偏好的重叠程度。subset 表示候选范围更窄。',
             enum: ["exact", "subset", "partial", "disjoint", "unknown"],
           },
           temporalRelation: {
             type: "string",
+            description: '候选证据的有效时间与当前偏好有效期的关系。',
             enum: ["overlaps_current", "predates_current", "future", "unknown"],
           },
-          confidence: { type: "number", minimum: 0, maximum: 1 },
-          rationale: { type: "string", minLength: 1 },
+          confidence: { type: "number", minimum: 0, maximum: 1, description: '证据支持本次比较判断的程度。' },
+          rationale: { type: "string", minLength: 1, description: '简述证据支持的差异，例如子类、场景或时间。' },
         },
       },
     },

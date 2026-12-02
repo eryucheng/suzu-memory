@@ -55,6 +55,8 @@ export const EVENT_CONTINUITY_SCHEMA = {
         relation: { type: 'string', enum: ['', ...relations],
           description: 'matched 填两端关系。new 或 ambiguous 填空字符串。' },
         rationale: { type: 'string', minLength: 1, description: '说明判断依据。正文用 ⟦P1⟧ 指称材料内人物。' },
+        newQuote: { type: 'string', minLength: 1, description: 'contradicts 时填新版原话。' },
+        oldQuote: { type: 'string', minLength: 1, description: 'contradicts 时填旧版原话。' },
       } } },
   },
 };
@@ -70,6 +72,8 @@ englishMatchFields.memoryId.description = 'The memoryId of the new event being j
 englishMatchFields.candidateId.description = 'For matched, choose one ID from this event’s candidateIds. For new or ambiguous, use an empty string.';
 englishMatchFields.relation.description = 'For matched, give the relationship between the events. For new or ambiguous, use an empty string.';
 englishMatchFields.rationale.description = 'Explain the basis for the decision. Use ⟦P1⟧ for people in the material.';
+englishMatchFields.newQuote.description = 'For contradicts, copy the new source wording.';
+englishMatchFields.oldQuote.description = 'For contradicts, copy the earlier source wording.';
 export const eventContinuityModelSchema = language => language === 'en' ? englishModelSchema : EVENT_CONTINUITY_MODEL_SCHEMA;
 
 export function parseEventContinuity(output) {
@@ -279,7 +283,7 @@ const decisionPrompt = (events, language) => (language === 'en' ? [
   'Check objects, participants, dates, progress, and references in the source wording. Shared topics, participants, or repeated routines alone do not establish one event.',
   'Use matched when there is a clear match. Choose candidateId from that event’s candidateIds and give its relation. Use evidence from both ends. When evidenceMode is manual, use the event’s content.',
   'Use same_thread for progress, repeated accounts, or accounts whose conditions are still uncertain. Preserve each account’s time, content, and sources.',
-  'Use contradicts for explicitly incompatible and unresolved accounts of the same matter. The candidate must be outside closedDisputeCandidateIds. In rationale, quote the incompatible wording from the new and old sources in that order, using 「」 around each quotation, then explain the difference briefly.',
+  'Use contradicts for explicitly incompatible, unresolved accounts of the same matter and choose a candidate outside closedDisputeCandidateIds. Put the two verbatim excerpts in newQuote and oldQuote. Use rationale for the difference.',
   'Use corrects for an explicit correction, invalidation, or replacement of the old account, plan, conclusion, or premise. Quote the wording that establishes the change.',
   'For example, accounts giving Tuesday and Friday as the date are distinct reports about the matter. “I gave the wrong date. It was Friday” explicitly corrects it. Use completes for explicit completion and cancels for explicit cancellation of the matter itself.',
   'Use new for an independent matter and ambiguous when its identity is unresolved. For either, leave candidateId and relation empty. When candidateCoverage is limited, decide from the available evidence.',
@@ -288,7 +292,7 @@ const decisionPrompt = (events, language) => (language === 'en' ? [
   '核对对象、参与者、日期、进展和原文指代。主题相似、参与者相同、重复的日常活动不足以认定同一事件。',
   '明确对应时用 matched，candidateId 从本项 candidateIds 选择，relation 填两端关系。依据两端原话，evidenceMode 为 manual 时引用材料中该事件的 content。',
   '同一事项的进展、重复报告或适用条件仍不明确的不同说法用 same_thread，保留各自的时间、内容和来源。',
-  '同一事项的两条原话明确不相容且仍未澄清时用 contradicts，目标须在闭合候选 closedDisputeCandidateIds 之外。rationale 按新版、旧版的顺序分别用「」引述两端不相容的原文，再简述分歧。',
+  '同一事项的两条原话明确不相容且仍未澄清时用 contradicts，目标须在 closedDisputeCandidateIds 之外。新版和旧版的字面引文分别填 newQuote 和 oldQuote，rationale 简述分歧。',
   '原话明确更正旧说法，或明确作废、替换旧方案、结论或设定，用 corrects，理由引述该原话。',
   '例如先报告某事发生在周二，后报告是周五，属于同一事项的两次报告。后续说“我刚才把日期说错了，是周五”才表明更正。明确完成事项用 completes，明确取消事项本身用 cancels。',
   '有证据表明是独立事项时用 new，是否同一事项尚无法确定时用 ambiguous。candidateCoverage 为 limited 表示历史材料有限，请按现有证据判断。new 或 ambiguous 的 candidateId、relation 填空字符串。',
@@ -400,7 +404,8 @@ function inspectDecision(item, matches = [], model) {
       if (model && !model.isCurrent()) throw new Error('Person evidence changed during event continuity.');
       const codec = model?.scope([item.memory.id, target?.id]);
       if (target && match.relation === 'contradicts') {
-        const rationale = bindEventContradictionRationale(match.rationale, item.memory, target, item.memory.sources, target.sources, model, codec);
+        const sourceQuotes = Object.hasOwn(match, 'newQuote') || Object.hasOwn(match, 'oldQuote') ? [match.newQuote, match.oldQuote] : undefined;
+        const rationale = bindEventContradictionRationale(match.rationale, item.memory, target, item.memory.sources, target.sources, model, codec, sourceQuotes);
         if (!rationale) problems.push('event-contradiction-requires-two-source-quotes');
         else match = { ...match, rationale };
       } else if (codec) match = { ...match, rationale: codec.decodeText(match.rationale.trim()) };
@@ -412,8 +417,10 @@ function inspectDecision(item, matches = [], model) {
 
 function decision(item, match) {
   const target = match.resolution === 'matched' ? item.candidates.find(candidate => candidate.id === match.candidateId) : null;
+  const sourceQuotes = match.rationale?.sourceQuotes;
   return { memoryId: item.memory.id, resolution: match.resolution, candidateId: target?.id || '',
-    relation: target ? match.relation : '', rationale: match.rationale, contentHash: item.contentHash,
+    relation: target ? match.relation : '', rationale: sourceQuotes ? match.rationale.summary : match.rationale,
+    ...(sourceQuotes && { sourceQuotes }), contentHash: item.contentHash,
     candidateIds: item.reviewCandidateIds,
     evidenceSourceIds: target ? [...new Set([item.memory, target].flatMap(memory => memory.sources.map(source => source.id)))] : [] };
 }

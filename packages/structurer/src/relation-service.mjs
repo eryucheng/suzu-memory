@@ -98,7 +98,7 @@ export function prepareRelationGeneration({
     systemPrompt: [...(sharedNewFirst ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []), systemPrompt,
       ...(excerpted ? [excerptInstruction] : []), ...(selectionInBody || scope ? [selectionInstruction] : [])].join('\n\n'),
     promptLanguage, schema: relationOutputSchema(limit, { excerpted }),
-    ...(english && { modelSchema: relationOutputSchema(limit, { excerpted, language: promptLanguage }) }),
+    modelSchema: relationOutputSchema(limit, { excerpted, language: promptLanguage }),
     schemaName: "memory-relation-proposals-v2",
     timeZone: repository.timeZone,
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),

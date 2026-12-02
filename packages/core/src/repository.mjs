@@ -11541,7 +11541,7 @@ export class MemoryRepository {
     ).map(normalizeNode).filter(memory => memoryWorldsCompatible(root, memory, { allowRealSpaces: true }));
   }
 
-  bindEventContinuity({ agentId, memoryId, resolution, candidateId = '', relation = '', contentHash, rationale, candidateIds = [], evidenceSourceIds = [], provenance = 'event-continuity-v1' }) {
+  bindEventContinuity({ agentId, memoryId, resolution, candidateId = '', relation = '', contentHash, rationale, sourceQuotes, candidateIds = [], evidenceSourceIds = [], provenance = 'event-continuity-v1' }) {
     const memory = this.getMemory(memoryId);
     const target = resolution === 'matched' ? this.getMemory(candidateId) : null;
     for (const item of [memory, ...(target ? [target] : [])]) {
@@ -11562,7 +11562,10 @@ export class MemoryRepository {
       const cited = new Set(evidenceSourceIds);
       const sources = node => this.listMemorySources(node.id).filter(source => source.lifecycle === 'active'
         && cited.has(source.id) && (!view || view.sourceIds.has(source.id)));
-      rationale = bindEventContradictionRationale(rationale, memory, target, sources(memory), sources(target));
+      const evidence = node => sourceQuotes && node.evidence_mode === 'manual'
+        ? { ...node, content: this.readMemoryPersonText(node.id, 'content') } : node;
+      rationale = bindEventContradictionRationale(rationale, evidence(memory), evidence(target), sources(memory), sources(target),
+        undefined, undefined, sourceQuotes);
       if (!rationale) {
         throw new Error('Event dispute requires verbatim evidence from both events.');
       }

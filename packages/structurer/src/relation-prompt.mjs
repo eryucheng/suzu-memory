@@ -25,7 +25,7 @@ export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({
           evidenceSourceIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', minLength: 1 } },
           confidence: { type: 'number', minimum: 0, maximum: 1 },
           rationale: { type: 'string', minLength: 1, description: '说明 fromMemoryId 的原因如何影响 toMemoryId 的具体事项，保留解释者及原话的确定程度。' },
-          scope: { anyOf: [{ type: 'string' }, { type: 'null' }], description: '原话表达的适用时间、对象或场景，未说明时留空。' },
+          scope: { type: ['string', 'null'], description: '原话表达的适用时间、对象或场景，未说明时填空字符串。' },
         },
       },
     },
@@ -37,12 +37,17 @@ const englishDescriptions = {
   fromMemoryId: 'Memory ID of the cause, reason, or condition.',
   toMemoryId: 'Memory ID of the action, decision, or state it influences.',
   rationale: 'Explain the specific influence from fromMemoryId to toMemoryId, preserving who gave the explanation and how certain it was.',
-  scope: 'Time, object, or situation stated in the source that limits the relation. Leave empty when unstated.',
+  scope: 'Time, object, or situation stated in the source that limits the relation. Use an empty string when unstated.',
 };
 
 export function relationOutputSchema(maximumProposals, { excerpted = false, language } = {}) {
   const english = language === 'en';
-  const template = english ? structuredClone(MEMORY_RELATION_OUTPUT_SCHEMA) : MEMORY_RELATION_OUTPUT_SCHEMA;
+  const template = language ? structuredClone(MEMORY_RELATION_OUTPUT_SCHEMA) : MEMORY_RELATION_OUTPUT_SCHEMA;
+  if (language) {
+    const item = template.properties.proposals.items;
+    item.properties.scope.type = 'string';
+    item.required.push('scope');
+  }
   if (english) for (const [key, description] of Object.entries(englishDescriptions)) {
     template.properties.proposals.items.properties[key].description = description;
   }

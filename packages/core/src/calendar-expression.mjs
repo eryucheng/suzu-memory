@@ -86,7 +86,7 @@ export function calendarArgumentFields(anchor, language = 'zh') {
       description: describe(`基于${anchor}。今天用 0day，本周 0week，本月 0month，今年 0year。昨天 -1day，上月 -1month，下周 1week。`,
         `Relative to the ${anchor}. Use 0day for today, 0week for this week, 0month for this month, 0year for this year, -1day for yesterday, -1month for last month, and 1week for next week.`) },
     weekday: { type: 'integer', minimum: 1, maximum: 7,
-      description: describe('offset 以 week 结尾时可指定星期几，周一=1 至周日=7。整个星期时省略。',
+      description: describe('offset 以 week 结尾时可指定星期几，周一=1 至周日=7。整个星期时省略。「上周五」取基准日之前最近的周五，包括本周已经过去的周五。',
         `With a week offset, use Monday (1) through Sunday (7) to select a weekday. Omit for the whole week. For “last Friday,” select the Friday before the ${anchor}, including a Friday earlier in the current week.`) },
     month: { type: 'integer', minimum: 1, maximum: 12,
       description: describe('配合 year 偏移选月份。去年 5 月用 -1year，month 填 5。',

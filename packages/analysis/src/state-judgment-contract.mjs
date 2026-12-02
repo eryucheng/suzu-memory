@@ -36,7 +36,9 @@ const extensions = language => ({
     direction:choices('holder_to_counterpart counterpart_to_holder mutual_claim about_pair unknown'),
     roleCode: { type: 'string', enum: ['', ...[...KINSHIP_ROLE_ALIASES.keys()].map(role => role.replaceAll(' ', '_'))],
       description: language === 'en' ? 'The explicit kinship role of the counterpart. Use an empty string for other statements.' : '对端本人担任的明确亲属角色。其他陈述填空字符串。' },
-    namingType: choices('none counterpart_name same_person'),
+    namingType: { ...choices('none counterpart_name same_person'), description: language === 'en'
+      ? 'For relationType naming, use counterpart_name for a stated name or same_person for an explicit identity link. Use none otherwise.'
+      : 'relationType 为 naming 时，陈述对端姓名用 counterpart_name，明确两人编号指向同一人用 same_person。其他用 none。' },
     samePerson: array(object({ person: string, sourceId: string,
       anchors: array(object({ person: string, quote: string })) })),
     duration},

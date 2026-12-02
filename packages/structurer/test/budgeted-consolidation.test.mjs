@@ -270,7 +270,10 @@ test('native consolidation shares full evidence and restores references without 
       rationale: 'The new visit belongs to the same ongoing topic.' }] }, relations: { proposals: [{ relation: 'causes',
       fromMemoryId: old.id, toMemoryId: incoming.id, scope: '', evidenceSourceIds: [historicalSources[0].id], confidence: 0.95,
       rationale: 'The original statement explicitly links the closure to cancellation.' }] } };
-    output.structure.proposals.push({ ...output.structure.proposals[0], memberIds: ['not-in-the-supplied-memories'] });
+    output.structure.proposals.push(
+      { ...output.structure.proposals[0], memberIds: ['not-in-the-supplied-memories'] },
+      { ...output.structure.proposals[0], memberIds: [old.id] },
+    );
     output.relations.proposals.push({ ...output.relations.proposals[0], fromMemoryId: 'not-in-the-supplied-memories' });
     output.relations.proposals.push(null, { ...output.relations.proposals[0], fromMemoryId: incoming.id });
     const { proposals } = output.structure;
@@ -283,7 +286,7 @@ test('native consolidation shares full evidence and restores references without 
     assert.ok(contract.includes(`firstMemberId: ${selected}`), 'Creation must offer only the selected incoming members.');
     assert.ok(contract.includes(`secondMemberId: ${prior}`));
     assert.ok(contract.includes(`targetMemoryId: ${JSON.stringify(container.id)}`));
-    assert.ok(contract.includes(`memberIds: Array<${selected}>`), 'Existing members must not be offered as additions.');
+    assert.deepEqual(input.selectionScope.attachments.targets, [{ targetMemoryId: container.id, memberIds: [incoming.id] }]);
     assert.doesNotMatch(contract, /\bdecisions\??: |"skip"/u);
     assert.ok(contract.includes(`fromMemoryId: ${selected} | ${prior}`));
     assert.ok(contract.includes(`toMemoryId: ${selected} | ${prior}`));
@@ -294,7 +297,7 @@ test('native consolidation shares full evidence and restores references without 
   } });
   const result = await runMemoryConsolidation({ repository, agentId, runId: plan.id, structureGenerator: generator, relationGenerator: generator });
   assert.equal(result.status, 'completed', result.error); assert.equal(calls, 1);
-  assert.equal(result.structure.proposed.length, 2); assert.equal(result.structure.rejected.length, 1);
+  assert.equal(result.structure.proposed.length, 2); assert.equal(result.structure.rejected.length, 2);
   assert.deepEqual(new Set(result.structure.proposed.find(proposal => proposal.operation === 'create').memberIds), new Set(['old', 'new']));
   assert.equal(result.relations.proposed.length, 1); assert.equal(result.relations.rejected.length, 3);
   assert.deepEqual(repository.listTopicMembers({ agentId, topicId: topic.id }).map(memory => memory.id).sort(), ['new', 'old', 'outside-1', 'outside-2']);
@@ -639,7 +642,7 @@ test('retrospective attachments join old evidence to a topic already containing 
       calls++; const wire = JSON.parse(init.body), material = JSON.parse(wire.messages[1].content);
       const older = material.historicalMaterial.memories.find(item => item.eventDate === '2026-10-20'), target = material.candidateContainers[0];
       assert.ok(target.memberIds.includes(material.memories[0].id));
-      assert.ok(modelOutputContract(wire).includes(`memberIds: Array<${JSON.stringify(older.id)}>`));
+      assert.deepEqual(material.selectionScope.attachments.targets, [{ targetMemoryId: target.id, memberIds: [older.id] }]);
       return Response.json({ model: 'fixture', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
           structure: { creations: [], attachments: [{ targetMemoryId: target.id, title: '', content: summary,
             memberIds: [older.id], confidence: 0.9 }] },
