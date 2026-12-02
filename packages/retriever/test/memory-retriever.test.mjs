@@ -13,55 +13,6 @@ import { memoryRecordedCalendarDate, memoryWithinCalendarWindow, rankTemporalCan
 import { readRelationContext } from '../src/relation-context.mjs';
 import { buildAffectiveCandidateAdjustments } from '../src/affective-ranking.mjs';
 
-for (const kind of ['event', 'belief_state']) test('recall grounds an undated ' + kind + ' in its original message', async () => {
-  const { databasePath, repository } = temporaryDatabase();
-  const agentId = 'agent-test';
-  const message = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'orchard',
-    content: 'Our orchard project started this week.', occurredAt: '2023-08-22T19:30:00Z',
-    knownAt: '2023-08-30T00:00:00Z' });
-  const synthetic = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'undated-reply',
-    content: 'Great to hear about the orchard project.', occurredAt: '2023-08-25T00:00:00Z',
-    metadata: { timelineOrder: 'synthetic-only' } });
-  repository.upsertMemory({ id: 'orchard', agentId, kind, layer: kind === 'event' ? 'episodic' : 'semantic',
-    content: 'The orchard project started this week.', knownAt: '2023-08-30T00:00:00Z',
-    ...(kind === 'belief_state' && { subjectRole: 'user', subjectKey: 'user', stateFamily: 'belief',
-      representationLayer: 'reported', canonicalKey: 'orchard-start' }) });
-  repository.linkSource('orchard', message.id);
-  repository.linkSource('orchard', synthetic.id);
-
-  const result = await retrieveMemories({ databasePath, agentId, query: 'orchard project',
-    options: { language: 'en', execution: 'inline', timeZone: 'Asia/Shanghai', includeCandidateContext: true } });
-  assert.deepEqual(result.records.map(record => record.memoryId), ['orchard']);
-  assert.match(result.context, /Source message date: 2023-08-23\n[\s\S]*orchard project started this week/u);
-  assert.match(result.candidates[0].recallContext, /Source message date: 2023-08-23/u);
-  assert.doesNotMatch(result.context, /Source message dates|2023-08-25|Event date|Resolved event date/u);
-  if (kind === 'belief_state') assert.match(result.context, /State recorded on: 2023-08-30/u);
-});
-
-test('recall preserves distinct source dates and uses the bound one for a resolved event', async () => {
-  const { databasePath, repository } = temporaryDatabase();
-  const agentId = 'agent-test';
-  const makeSource = (externalId, occurredAt, content) => repository.upsertSource({
-    agentId, sourceKind: 'conversation', externalId, occurredAt, content,
-  });
-  const report = makeSource('opening', '2023-03-16T07:00:00Z', 'I opened my fabric store yesterday.');
-  const followUp = makeSource('follow-up', '2023-04-25T07:00:00Z', 'The fabric store is doing well.');
-  const event = { id: 'opening', agentId, kind: 'event', layer: 'episodic', content: 'Her fabric store opened yesterday.' };
-  repository.upsertMemory(event);
-  repository.linkSource(event.id, report.id);
-  repository.linkSource(event.id, followUp.id);
-  const search = () => retrieveMemories({ databasePath, agentId, query: 'fabric store',
-    options: { language: 'en', execution: 'inline' } });
-  const undated = await search();
-  assert.match(undated.context, /Source message dates: 2023-03-16, 2023-04-25\n.*opened yesterday/u);
-  assert.doesNotMatch(undated.context, /anchor for relative wording|Resolved event date/u);
-
-  repository.upsertMemory({ ...event, eventDate: '2023-03-15', metadata: { eventTimeSourceId: report.id } });
-  const dated = await search();
-  assert.match(dated.context, /Source message date: 2023-03-16 \(anchor for relative wording\)\n\[Resolved event date: 2023-03-15\]\n.*opened yesterday/u);
-  assert.doesNotMatch(dated.context, /2023-04-25|2023-03-14/u);
-});
-
 for (const relation of ['reason_for', 'condition_for']) test(`recall carries scoped ${relation} without requiring its other endpoint in the response`, async t => {
   const { databasePath, database, repository } = temporaryDatabase();
   const agentId = 'agent-test';

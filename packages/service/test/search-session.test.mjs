@@ -85,7 +85,8 @@ test('a dated event can be followed to its quotation from a different day', asyn
   const args = { query: 'cooked dinner', time: { date: '2023-05-03' } };
   const first = await session.execute(args);
   assert.deepEqual(first.memoryIds, ['dinner']);
-  assert.match(first.text, /Source message date: 2023-05-04 \(anchor for relative wording\)\n\[Resolved event date: 2023-05-03\]\n.*last night/u);
+  assert.match(first.text, /\[Event date: 2023-05-03\]/u);
+  assert.match(first.text, /Source message date: 2023-05-04\n.*last night/u);
   assert.doesNotMatch(first.text, /2023-05-01|Reported at/u);
   const second = await session.execute({ ...args, anchors: ['m1'] });
   assert.deepEqual(second.memoryIds, ['quotation']);

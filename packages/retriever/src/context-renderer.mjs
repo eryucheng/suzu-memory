@@ -17,8 +17,7 @@ const recallWording = {
     evidenceSeparator: '、', about: name => '关于' + name, namedLabel: (label, name) => label + '（关于' + name + '）',
     selfReport: name => name + '自述', date: '日期', superseded: '已取代（旧版本）', disputed: '存在争议',
     range: '事件期间', month: '事件月份', year: '事件年份', week: '事件周', dates: '事件日期范围',
-    eventDate: '事件日期', eventTime: '事件时间', sourceDate: '来源发言日', sourceDates: '多条来源的发言日期',
-    relativeAnchor: '（相对时间的基准）', resolved: label => '已换算' + label, knownAt: '获知时间', recordedAt: '记录时间',
+    eventDate: '事件日期', eventTime: '事件时间', sourceDate: '来源发言日', knownAt: '获知时间', recordedAt: '记录时间',
     stateDate: '状态记录日期', stateFrom: '状态生效时间', endedAt: '结束时间', status: '状态',
     exception: '适用范围：局部例外', evidence: '相关原话：', missing: '未找到与这条记忆直接关联的原话证据。',
     laterReport: '后续补充',
@@ -35,9 +34,7 @@ const recallWording = {
     evidenceSeparator: ', ', about: name => 'About ' + name, namedLabel: (label, name) => label + ' about ' + name,
     selfReport: name => name ? 'Self-report by ' + name : 'Self-report', date: 'Date', superseded: 'Superseded', disputed: 'Disputed',
     range: 'Event duration', month: 'Event month', year: 'Event year', week: 'Event week', dates: 'Possible event dates',
-    eventDate: 'Event date', eventTime: 'Event time', sourceDate: 'Source message date', sourceDates: 'Source message dates',
-    relativeAnchor: ' (anchor for relative wording)', resolved: label => 'Resolved ' + label[0].toLowerCase() + label.slice(1),
-    knownAt: 'Reported at', recordedAt: 'Recorded at',
+    eventDate: 'Event date', eventTime: 'Event time', sourceDate: 'Source message date', knownAt: 'Reported at', recordedAt: 'Recorded at',
     stateDate: 'State recorded on', stateFrom: 'State effective from', endedAt: 'Ended at', status: 'Status',
     exception: 'Scope: local exception', evidence: 'Related quotations:', missing: 'No directly linked quotation found.',
     laterReport: 'Later update',
@@ -143,19 +140,6 @@ function eventCalendarLabel(node, options, copy) {
   return range;
 }
 
-function recallCalendarLabels(node, options, copy) {
-  const calendar = eventCalendarLabel(node, options, copy);
-  const source = options.sourceDatesByMemoryId?.get(node.id);
-  if (!source) return { calendar, sourceLine: '' };
-  const resolved = calendar ? copy.resolved(calendar) : '';
-  if (source.anchorDate) return {
-    calendar: resolved,
-    sourceLine: copy.sourceDate + copy.colon + source.anchorDate + (calendar ? copy.relativeAnchor : ''),
-  };
-  const label = source.dates.size === 1 ? copy.sourceDate : copy.sourceDates;
-  return { calendar: resolved, sourceLine: label + copy.colon + [...source.dates].sort().join(copy.evidenceSeparator) };
-}
-
 function formatEvidenceMemory(node, options) {
   if (node.kind === "utterance") return formatUtterance(node, options);
   const copy = wording(options.language);
@@ -192,9 +176,8 @@ export function goalCalendarLabel(node, options) {
   const date = node.event_start
     ? timestampLabel(node.event_start, options.timeZone, options.language)
     : node.event_date || legacyGoalCalendarDate(node);
-  const calendar = calendarRangeLabel(node, options.timeZone, copy)
+  return calendarRangeLabel(node, options.timeZone, copy)
     || (date && !String(node.content).includes(date) ? copy.date + copy.colon + date : '');
-  return calendar && options.sourceDatesByMemoryId?.has(node.id) ? copy.resolved(calendar) : calendar;
 }
 
 export function stateStatusLabel(node, showsHistory, language) {
@@ -256,13 +239,12 @@ export function formatPrimary(primary, evidence, options, {
     ? memoryRecordedCalendarDate(primary, options.timeZone) : '';
   const stateTime = primary.valid_from
     ? tag(copy.stateFrom, timestamp(primary.valid_from) + (validTo ? copy.to + timestamp(validTo) : '')) : '';
-  const { calendar, sourceLine } = recallCalendarLabels(primary, options, copy);
   const time = primary.metadata?.sourceTimeKnown === false ? copy.unknownTime
     : recordedDate
     ? tag(copy.stateDate, recordedDate) + (stateTime ? copy.separator + stateTime : '')
     : structuredStateNode(primary) && primary.valid_from
     ? stateTime
-    : calendar || (eventRecord || primary.kind === 'topic'
+    : eventCalendarLabel(primary, options, copy) || (eventRecord || primary.kind === 'topic'
     ? ""
     : primary.known_at
     ? tag(copy.knownAt, timestamp(primary.known_at))
@@ -270,8 +252,10 @@ export function formatPrimary(primary, evidence, options, {
   const closed = options.closureLabel?.(primary);
   const status = closed ? closed + copy.separator + tag(copy.endedAt, timestamp(primary.valid_to))
     : stateStatusLabel(primary, showsHistory, options.language);
+  const sourceDate = options.sourceDatesByMemoryId?.get(primary.id);
+  const sourceLine = sourceDate ? tag(copy.sourceDate, sourceDate) : '';
   const timePrefix = time ? '[' + time + ']' + (sourceLine ? '\n' : ' ') : '';
-  const statementPrefix = (sourceLine ? sourceLine + '\n' : '') + timePrefix;
+  const statementPrefix = timePrefix + (sourceLine ? sourceLine + '\n' : '');
   if (options.typed) {
     const prefix = [status ? tag(copy.status, status) + '\n' : '', options.scopedException ? copy.exception + '\n' : '',
       statementPrefix].join('');
@@ -453,7 +437,7 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, 
   function headers(node) {
     const unique = new Map();
     for (const { node: origin } of lifted?.get(node.id) || []) {
-      const { calendar, sourceLine } = recallCalendarLabels(origin, options, copy);
+      const calendar = eventCalendarLabel(origin, options, copy);
       const notes = (explanations.get(origin.id) || []).map(formatExplanation);
       const differentWorld = personWorldKey(node) !== personWorldKey(origin);
       const reality = realityLabel(origin, copy);
@@ -462,7 +446,7 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, 
       const identity = joinPersonText([reality, ...(title
         ? [sanitizeRecallText(options.personText?.(origin, 'title') ?? normalizePersonText(title))] : [])]);
       const heading = joinPersonText([identity, ...(calendar ? ['[' + calendar + ']'] : [])].filter(part => part.text ?? part), ' ');
-      let label = joinPersonText([...(calendar && sourceLine ? [sourceLine] : []), ...(heading.text ? [heading] : []), ...notes], '\n');
+      let label = joinPersonText([...(heading.text ? [heading] : []), ...notes], '\n');
       if (differentWorld && label.personSpans.length) {
         label = normalizePersonText((options.projectPage ?? literalProjection)(
           [{ record: { world: origin }, value: label }]).texts[0]);
