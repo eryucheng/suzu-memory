@@ -1690,7 +1690,7 @@ test('a reachable weak match competes with its measured query relevance', t => {
   const eligibleMemoryIds = new Set([seed, distraction, weak, unsupported].map(candidate => candidate.node.id));
   const inputs = [seed, unsupported, weak, distraction];
   const options = { ...DEFAULT_RETRIEVAL_OPTIONS, maximumCandidates: 1, maximumContextMemories: 2 };
-  const select = () => selectRetrievalContext({ database: repository.database, agentId: 'relevance-agent',
+  const select = () => selectRetrievalContext({ database: repository.database, repository, agentId: 'relevance-agent',
     primaryCandidate: seed, candidates: [seed, distraction], traversalCandidates: inputs, convergenceCandidates: inputs,
     eligibleMemoryIds, graphMemoryIds: eligibleMemoryIds, preparedQuery: prepareLexicalQuery('剧场的演出安排'), options });
   assert.deepEqual(select().nodes.map(node => node.id), ['seed', 'other']);

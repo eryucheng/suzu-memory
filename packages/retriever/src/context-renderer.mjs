@@ -128,6 +128,18 @@ function calendarRangeLabel(node, timeZone, copy) {
   return (range.precision === 'week' ? copy.week : copy.dates) + copy.colon + range.startDate + copy.to + range.endDate;
 }
 
+function eventCalendarLabel(node, options, copy) {
+  if (node.metadata?.sourceTimeKnown === false) return '';
+  const range = calendarRangeLabel(node, options.timeZone, copy);
+  if (node.kind === 'episode' && range) return range;
+  if (node.event_date) return copy.eventDate + copy.colon + node.event_date;
+  if (node.event_start) {
+    const timestamp = value => timestampLabel(value, options.timeZone, options.language);
+    return copy.eventTime + copy.colon + timestamp(node.event_start) + (node.event_end ? copy.to + timestamp(node.event_end) : '');
+  }
+  return range;
+}
+
 function formatEvidenceMemory(node, options) {
   if (node.kind === "utterance") return formatUtterance(node, options);
   const copy = wording(options.language);
@@ -220,7 +232,6 @@ export function formatPrimary(primary, evidence, options, {
       options.maximumContextChars,
     );
   }
-  const rangeLabel = calendarRangeLabel(primary, options.timeZone, copy);
   const eventRecord = primary.kind === 'event' || primary.kind === 'episode';
   const showsHistory = primary.status !== 'superseded' || (options.historicalStatusVisible?.(primary) ?? true);
   const validTo = showsHistory ? primary.valid_to : null;
@@ -233,19 +244,11 @@ export function formatPrimary(primary, evidence, options, {
     ? tag(copy.stateDate, recordedDate) + (stateTime ? copy.separator + stateTime : '')
     : structuredStateNode(primary) && primary.valid_from
     ? stateTime
-    : primary.kind === 'episode' && rangeLabel
-    ? rangeLabel
-    : primary.event_date
-    ? tag(copy.eventDate, primary.event_date)
-    : primary.event_start
-    ? tag(copy.eventTime, timestamp(primary.event_start) + (primary.event_end ? copy.to + timestamp(primary.event_end) : ''))
-    : rangeLabel
-    ? rangeLabel
-    : eventRecord || primary.kind === 'topic'
+    : eventCalendarLabel(primary, options, copy) || (eventRecord || primary.kind === 'topic'
     ? ""
     : primary.known_at
     ? tag(copy.knownAt, timestamp(primary.known_at))
-    : tag(copy.recordedAt, timestamp(primary.recorded_at));
+    : tag(copy.recordedAt, timestamp(primary.recorded_at)));
   const closed = options.closureLabel?.(primary);
   const status = closed ? closed + copy.separator + tag(copy.endedAt, timestamp(primary.valid_to))
     : stateStatusLabel(primary, showsHistory, options.language);
@@ -313,7 +316,7 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
 
 const literalProjection = pages => ({ texts: pages.map(part => part.value.text), table: '' });
 
-export function fitRecallRecords(sections, maximum, project = literalProjection, language) {
+export function fitRecallRecords(sections, maximum, project = literalProjection, language, unfoldedSections) {
   const available = Math.max(0, Math.trunc(Number(maximum) || 0));
   const parts = sections.map(record => {
     const label = recallRecordLabel(record.memoryId, language);
@@ -356,8 +359,15 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
       + Number(part.endings[capped[index] - 1] + part.base < part.sourceLength), Math.max(0, parts.length - 1) * 2);
   if (required <= available) {
     const wanted = render(parts, capped);
-    if (wanted.text.length <= available) return { ...wanted, requiredTextChars: wanted.text.length,
-      sectionTruncationApplied: wanted.records.some(record => record.nextOffset !== null) };
+    const truncated = wanted.records.some(record => record.nextOffset !== null);
+    if (wanted.text.length <= available && (!unfoldedSections || (!truncated && wanted.records.length === sections.length))) {
+      return { ...wanted, requiredTextChars: wanted.text.length, sectionTruncationApplied: truncated };
+    }
+  }
+  if (unfoldedSections) {
+    // Folding relies on the content actually reaching the reader. A cut record
+    // can lose the original evidence or its lifted annotations.
+    return { ...fitRecallRecords(unfoldedSections, maximum, project, language), usedUnfolded: true };
   }
   const selected = [];
   let fitted = render([], []);
@@ -382,12 +392,12 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
   return { ...fitted, requiredTextChars: Math.max(required, fitted.text.length + 1), sectionTruncationApplied: true };
 }
 
-function recallRecord(node, primary, explanations, options) {
+function recallRecord(node, primary, explanations, options, headers = []) {
   const report = options.laterReports?.get(node.id);
   const { laterReport, colon } = wording(options.language);
   const later = report ? [joinPersonText([laterReport + colon,
     fullBody(report, { ...options, showRecallDate: true, scopedException: false })])] : [];
-  const document = joinPersonText([primary, ...later, ...explanations], '\n');
+  const document = joinPersonText([...headers, primary, ...later, ...explanations], '\n');
   const textVersion = createHash('sha256').update(JSON.stringify(document)).digest('hex');
   const position = options.recordOffsets?.[node.id];
   const requestedOffset = position?.textVersion === textVersion ? position.offset : 0;
@@ -410,26 +420,58 @@ export function formatRecallCandidate(node, options) {
   return fitted.text.slice(label.length);
 }
 
-export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds }, options) {
+export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, folded, unfoldedNodes }, options) {
   const copy = wording(options.language);
   const maximum = Math.max(1, Math.trunc(Number(options.maximumContextChars) || 1));
   const intro = [options.heading, options.guidance].map(clean).filter(Boolean).join('\n');
   const prefix = intro ? intro + '\n\n' : '';
   const available = Math.max(0, maximum - prefix.length);
-  const sections = nodes.map(node => {
-    const explanations = relations.filter(relation => relation.toMemoryId === node.id).map(relation => {
-      const scope = { text: relation.scope || '', personSpans: relation.personSpans?.scope };
-      const rationale = { text: relation.rationale, personSpans: relation.personSpans?.rationale };
-      return joinPersonText([copy.relation[relation.relation],
-        ...(scope.text ? [options.language === 'en' ? ' (' : '（', scope, options.language === 'en' ? ')' : '）'] : []), copy.colon, rationale]);
-    });
+  const explanations = Map.groupBy(relations, relation => relation.toMemoryId);
+  const formatExplanation = relation => {
+    const scope = { text: relation.scope || '', personSpans: relation.personSpans?.scope };
+    const rationale = { text: relation.rationale, personSpans: relation.personSpans?.rationale };
+    return joinPersonText([copy.relation[relation.relation],
+      ...(scope.text ? [options.language === 'en' ? ' (' : '（', scope, options.language === 'en' ? ')' : '）'] : []), copy.colon, rationale]);
+  };
+  const lifted = folded && Map.groupBy(folded, item => item.recipientId);
+  function headers(node) {
+    const unique = new Map();
+    for (const { node: origin } of lifted?.get(node.id) || []) {
+      const calendar = eventCalendarLabel(origin, options, copy);
+      const notes = (explanations.get(origin.id) || []).map(formatExplanation);
+      const differentWorld = personWorldKey(node) !== personWorldKey(origin);
+      const reality = realityLabel(origin, copy);
+      if (!calendar && !notes.length && !(differentWorld && reality)) continue;
+      const title = origin.title === node.content ? '' : origin.title || '';
+      const identity = joinPersonText([reality, ...(title
+        ? [sanitizeRecallText(options.personText?.(origin, 'title') ?? normalizePersonText(title))] : [])]);
+      const heading = joinPersonText([identity, ...(calendar ? ['[' + calendar + ']'] : [])].filter(part => part.text ?? part), ' ');
+      let label = joinPersonText([...(heading.text ? [heading] : []), ...notes], '\n');
+      if (differentWorld && label.personSpans.length) {
+        label = normalizePersonText((options.projectPage ?? literalProjection)(
+          [{ record: { world: origin }, value: label }]).texts[0]);
+      }
+      unique.set(JSON.stringify(label), label);
+    }
+    return [...unique.values()];
+  }
+  const recordFor = (node, header = []) => {
     const primary = fullBody(node, { ...options, scopedException: scopedExceptionIds?.has(node.id) });
-    return recallRecord(node, primary, explanations, options);
+    return recallRecord(node, primary, (explanations.get(node.id) || []).map(formatExplanation), options, header);
+  };
+  const unfoldedSections = unfoldedNodes?.map(node => recordFor(node));
+  const unfoldedById = unfoldedSections && new Map(unfoldedSections.map(record => [record.memoryId, record]));
+  const sections = nodes.map(node => {
+    const header = headers(node);
+    return (header.length === 0 && unfoldedById?.get(node.id)) || recordFor(node, header);
   });
   if (options.deferRecordRendering) return { text: '', records: sections, context: '',
+    ...(unfoldedSections && { unfoldedRecords: unfoldedSections }),
     outputBudget: { maximumContextChars: maximum, availableTextChars: available, finalTextChars: 0 } };
-  const output = fitRecallRecords(sections, available, options.projectPage, options.language);
-  return { text: output.text, records: output.records, context: output.text ? prefix + output.text : '', outputBudget: {
+  const output = fitRecallRecords(sections, available, options.projectPage, options.language, unfoldedSections);
+  return { text: output.text, records: output.records, usedUnfolded: output.usedUnfolded,
+    ...(unfoldedSections && !output.usedUnfolded && { unfoldedRecords: unfoldedSections }),
+    context: output.text ? prefix + output.text : '', outputBudget: {
     maximumContextChars: maximum, availableTextChars: available, requiredTextChars: output.requiredTextChars,
     budgetedTextChars: output.text.length, finalTextChars: output.text.length,
     sectionTruncationApplied: output.sectionTruncationApplied, safetyTruncationApplied: false } };

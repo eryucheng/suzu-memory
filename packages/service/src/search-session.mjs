@@ -101,11 +101,11 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
       }
     }
   };
-  const project = (records, maximum, at, speakerEntityId) => read((repository, sourceView) => {
-    if (!repository) return fitRecallRecords(records, maximum, undefined, language);
+  const project = (records, maximum, at, speakerEntityId, unfolded) => read((repository, sourceView) => {
+    if (!repository) return fitRecallRecords(records, maximum, undefined, language, unfolded);
     assertCurrent(repository, sourceView);
     const fitted = fitRecallRecords(records, maximum,
-      createRecallPersonProjection(repository, memory.agentId, { sourceView, at, references, speakerEntityId, language }), language);
+      createRecallPersonProjection(repository, memory.agentId, { sourceView, at, references, speakerEntityId, language }), language, unfolded);
     if (fitted.references) references = fitted.references;
     if (fitted.records.length) used = true;
     const material = fitted.records.filter(record => record.document)
@@ -266,42 +266,52 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
       const result = await waitFor(pending, signal);
       signal?.throwIfAborted();
       if (closedReason) throw closedReason;
-      const eligible = [], numbered = [], selectedIds = new Set();
-      let newReferences = 0;
-      for (const record of result.records || []) {
-        if (seen.has(record.memoryId) || selectedIds.has(record.memoryId)) { stats.duplicateRecords++; continue; }
-        if (eligible.length >= limit) break;
-        const existingReference = referencesByMemoryId.get(record.memoryId);
-        const reference = existingReference || `m${memoryIdsByReference.size + newReferences + 1}`;
-        const offset = record.textOffset || 0;
-        const position = positions.get(record.memoryId);
-        const consumed = record.textVersion && record.textVersion !== position?.textVersion ? 0 : position?.offset || 0;
-        const start = Math.max(offset, consumed);
-        const label = recallRecordLabel(record.memoryId, result.language);
-        const text = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
-        const end = record.nextOffset ?? record.sourceTextLength ?? offset + text.length;
-        if (start >= end) { stats.duplicateRecords++; continue; }
-        eligible.push(record); selectedIds.add(record.memoryId);
-        if (!existingReference) newReferences++;
-        numbered.push({ ...record, document: record.document, memoryId: reference, textOffset: start,
-          text: recallRecordLabel(reference, language) + text.slice(start - offset, end - offset) });
+      function numberPage(records) {
+        const numbered = [], originals = new Map(), selectedIds = new Set();
+        let newReferences = 0, duplicates = 0;
+        for (const record of records) {
+          if (seen.has(record.memoryId) || selectedIds.has(record.memoryId)) { duplicates++; continue; }
+          if (numbered.length >= limit) break;
+          const existingReference = referencesByMemoryId.get(record.memoryId);
+          const reference = existingReference || `m${memoryIdsByReference.size + newReferences + 1}`;
+          const offset = record.textOffset || 0;
+          const position = positions.get(record.memoryId);
+          const consumed = record.textVersion && record.textVersion !== position?.textVersion ? 0 : position?.offset || 0;
+          const start = Math.max(offset, consumed);
+          const label = recallRecordLabel(record.memoryId, result.language);
+          const text = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
+          const end = record.nextOffset ?? record.sourceTextLength ?? offset + text.length;
+          if (start >= end) { duplicates++; continue; }
+          originals.set(reference, record);
+          selectedIds.add(record.memoryId);
+          if (!existingReference) newReferences++;
+          numbered.push({ ...record, document: record.document, memoryId: reference, textOffset: start,
+            text: recallRecordLabel(reference, language) + text.slice(start - offset, end - offset) });
+        }
+        return { numbered, originals, duplicates, records };
+      }
+      let page = numberPage(result.records || []);
+      let unfolded = result.unfoldedRecords && numberPage(result.unfoldedRecords);
+      if (unfolded && (page.numbered.length !== page.records.length || page.numbered.some(record => record.textOffset))) {
+        page = unfolded;
+        unfolded = undefined;
       }
       const guidance = !stats.emittedRecords && result.guidance ? result.guidance + '\n\n' : '';
       const prefix = guidance;
       const footer = Number.isFinite(maximumCalls)
         ? say(`\n剩余检索次数：${maximumCalls - stats.calls}。`, `\nSearches remaining: ${maximumCalls - stats.calls}.`) : '';
-      const fitted = projection.project(numbered, maximumChars - prefix.length - footer.length,
-        result.personAt, result.speakerEntityId);
-      const idsByNumber = new Map(numbered.map((record, index) => [record.memoryId, eligible[index].memoryId]));
-      const memoryIds = fitted.records.map(record => idsByNumber.get(record.memoryId));
-      const records = memoryIds.map((id, index) => {
-        const record = eligible.find(record => record.memoryId === id);
-        const page = fitted.records[index];
-        return record.document ? { ...record, text: page.text, nextOffset: page.nextOffset, textOffset: page.textOffset } : record;
+      const fitted = projection.project(page.numbered, maximumChars - prefix.length - footer.length,
+        result.personAt, result.speakerEntityId, unfolded?.numbered);
+      if (fitted.usedUnfolded) page = unfolded;
+      stats.duplicateRecords += page.duplicates;
+      const records = fitted.records.map(delivered => {
+        const record = page.originals.get(delivered.memoryId);
+        return record.document ? { ...record, text: delivered.text, nextOffset: delivered.nextOffset, textOffset: delivered.textOffset } : record;
       });
+      const memoryIds = records.map(record => record.memoryId);
       const text = prefix + fitted.text + footer;
       if (!records.length) {
-        if ((result.records || []).some(record => !seen.has(record.memoryId))) {
+        if (page.records.some(record => !seen.has(record.memoryId))) {
           return notice(result.status, say('匹配记录超出本次返回长度。', 'The matching records exceed the response budget.'));
         }
         return notice(result.status === 'ready' ? 'already-seen' : result.status,

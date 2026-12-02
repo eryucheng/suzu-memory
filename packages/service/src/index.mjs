@@ -1536,7 +1536,7 @@ export class MemoryService {
     const projection = createMemoryAnswerProjection({ memory: this, sourceScope, signal, language: retrieval.language });
     const maximum = retrieval.outputBudget?.maximumContextChars ?? this.defaults.retrieval.maximumContextChars;
     const formatted = projection.project(retrieval.records || [], Math.max(0, maximum - (retrieval.guidance?.length || 0) - 2),
-      retrieval.personAt, retrieval.speakerEntityId);
+      retrieval.personAt, retrieval.speakerEntityId, retrieval.unfoldedRecords);
     const context = formatted.text ? [retrieval.guidance, formatted.text].filter(Boolean).join('\n\n') : retrieval.context || '';
     return { context, instruction: Object.keys(formatted.people || {}).length ? projection.instruction : '',
       decode: projection.decode, close: projection.close };

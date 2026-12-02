@@ -156,8 +156,8 @@ test('relative event dates and ranges flow from the model response through archi
     time: { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 5 }, topic: '' } };
   const send = await search({ query: '项目验收报告', time: { offset: '0day', topic: '项目验收报告' } },
     { now: '2026-09-21T10:00:00Z' });
-  assert.ok(send.records.some(record => record.memoryId === report.id));
-  assert.match(send.context, /事件日期：2026-09-21/u);
+  const sentQuotation = send.records.find(record => record.kind === 'utterance' && record.text.includes(scenarios[7][0]));
+  assert.match(sentQuotation?.text || '', /事件日期：2026-09-21/u);
   const interval = await search(intervalQuery);
   assert.deepEqual(interval.temporal.coreWindow, expectedRange);
   assert.equal(interval.temporal.source, 'tool-arguments');
@@ -210,7 +210,8 @@ test('relative event dates and ranges flow from the model response through archi
   for (const time of [undefined, null]) {
     const fallback = await search({ query: '15号楼的施工合同', time });
     assert.equal(fallback.temporal.matched, false);
-    assert.ok(fallback.records.some(record => record.memoryId === contract.id));
+    const quotation = fallback.records.find(record => record.kind === 'utterance' && record.text.includes(scenarios[4][0]));
+    assert.match(quotation?.text || '', /事件日期：2026-10-15/u);
   }
   const elapsed = await search({ query: '两个月前有什么施工合同' }, { now: '2026-12-22T10:00:00Z' });
   assert.equal(elapsed.temporal.precision, 'approximate');
@@ -384,11 +385,14 @@ test('named extraction preserves its narrative in storage, embeddings, presentat
   embeddingProvider.dimensions = 2;
   await memory.syncEmbeddings({ embeddingProvider, memoryIds: [saved.id], sourceScope: scope });
   assert.deepEqual(calls, [`标题：${title}\n内容：${content}`]);
-  const recalled = await memory.search('Mio Suzu 练习', { sourceScope: scope, persistTrace: false,
-    now: '2026-09-21T10:00:00Z', options: { heading: '我想起了：', guidance: '', maximumContextChars: 3000 } });
+  const recallOptions = { sourceScope: scope, persistTrace: false, now: '2026-09-21T10:00:00Z',
+    options: { heading: '我想起了：', guidance: '', maximumContextChars: 3000 } };
+  const recalled = await memory.search('Mio Suzu 练习', recallOptions);
   assert.equal(recalled.status, 'ready');
-  assert.match(recalled.context, /Mio请Suzu看练习/);
-  assert.ok(recalled.context.includes(content));
+  assert.ok(recalled.context.includes(raw));
+  assert.ok(recalled.context.includes(title));
+  const anchored = await memory.search('Mio Suzu 练习', { ...recallOptions, anchors: [saved.id] });
+  assert.ok(anchored.records.find(record => record.memoryId === saved.id)?.text.includes(content));
   assert.equal(memory.getMemory(saved.id).memory.content, content);
 });
 
@@ -1081,11 +1085,15 @@ for (const language of ['en', 'zh']) test(`named objects reach entity recall wit
   assert.ok(saved[1].memory.subject_key.startsWith('entity:'));
   const cities = saved.map(item => item.entities.find(entity => entity.kind === 'place'));
   assert.notEqual(cities[0].id, cities[1].id);
-  assert.equal(saved[0].entities.find(entity => entity.kind === 'organization').canonical_name, guild);
+  const organization = saved[0].entities.find(entity => entity.kind === 'organization');
+  assert.equal(organization.canonical_name, guild);
   assert.ok(saved[0].entities.some(entity => entity.kind === 'object'));
   assert.equal(saved[0].sources[0].content, raw);
   const recall = await memory.search(guild, { sourceScope: scope, persistTrace: false, now: '2026-09-22T00:00:00Z' });
-  assert.ok(recall.records.some(record => record.memoryId === saved[0].memory.id), recall.context);
+  const quote = recall.records.find(record => record.kind === 'utterance' && record.text.includes(raw));
+  assert.ok(quote, recall.context);
+  assert.ok(recall.matchedEntities.some(match => match.entityId === organization.id
+    && match.memoryIds.includes(quote.memoryId)));
 });
 
 

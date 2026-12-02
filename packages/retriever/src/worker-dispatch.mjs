@@ -69,9 +69,11 @@ async function acquire(databasePath, signal, idleTimeoutMs) {
       pool.jobs.delete(message.id); job.cleanup();
       if (message.error) job.reject(Object.assign(new Error(message.error.message), message.error));
       else {
+        const records = [...message.value.records, ...(message.unfoldedRecords || [])];
         message.documents?.forEach((document, index) => {
-          if (document) Object.defineProperty(message.value.records[index], 'document', { value: document });
+          if (document) Object.defineProperty(records[index], 'document', { value: document });
         });
+        if (message.unfoldedRecords) Object.defineProperty(message.value, 'unfoldedRecords', { value: message.unfoldedRecords });
         job.resolve(message.value);
       }
       idle(pool);

@@ -757,18 +757,26 @@ export async function retrieveMemories({
       const node = nodeById.get(id);
       return !isProvisionalNode(node) || node.metadata?.epistemicStatus === 'reported_state';
     } };
+    const speakers = new Map();
+    const speakerEntity = node => {
+      if (!speakers.has(node.id)) speakers.set(node.id,
+        boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id);
+      return speakers.get(node.id);
+    };
+    const requestedPeople = new Set(entities.matches.filter(match => isPersonEntity(match)).map(match => match.entityId));
     const chain = traversalCandidates.some(candidate => candidate.admission !== 'convergence-only')
       ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
       primaryCandidate, candidates, convergenceCandidates, traversalCandidates, graphMemoryIds,
       eligibleMemoryIds: contextMemoryIds, plasticityPolicy, calendarWindow,
       preparedQuery, scoreLexical, embeddingVectors: vector.vectors, stateView, preferredMemoryId, disputes, nodeById,
       eligibleSourceIds: sourceView?.sourceIds, allowsSource: sourceView?.allowsSource,
-      cutoffDate: temporal.cutoffDate, options: { ...options, ...stateDisplay } })
+      cutoffDate: temporal.cutoffDate, requestedPeople, speakerEntity, options: { ...options, ...stateDisplay } })
       : { nodes: [], paths: [], activation: null, selection: null, seeds: { enabled: false, candidates: [], connections: [] } };
     signal?.throwIfAborted();
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
     const recallSources = loadRecallSources(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
-      ...chain.nodes.map(node => node.id), ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
+      ...chain.nodes.map(node => node.id), ...(chain.unfoldedNodes || []).map(node => node.id),
+      ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
     ], sourceView?.allowsSource, options.timeZone);
     const actorNames = new Map([
       [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
@@ -782,13 +790,27 @@ export async function retrieveMemories({
       return projectPage([{ record: { world: node }, value: memoryPersonText(repository, node, field) }]).texts[0];
     };
     const personOptions = { laterReports, personText: (node, field) => memoryPersonText(repository, node, field),
-      speakerEntity: node => boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id,
-      projectPage };
+      speakerEntity, projectPage };
     const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, ...recallSources,
       showRecallDate: true, actorNames });
     const displayedIds = output.records.map(record => record.memoryId), displayed = new Set(displayedIds);
-    const selectedNodes = chain.nodes.filter(node => displayed.has(node.id));
-    const relations = (chain.relations || []).filter(relation => displayed.has(relation.toMemoryId));
+    const selectedNodes = (output.usedUnfolded ? chain.unfoldedNodes : chain.nodes).filter(node => displayed.has(node.id));
+    const contextSelection = output.usedUnfolded ? chain.unfoldedSelection : chain.selection;
+    const folded = output.usedUnfolded ? [] : chain.folded || [];
+    const foldedTo = new Map(folded.map(({ node, recipientId }) => [node.id, recipientId]));
+    const origins = Map.groupBy(folded, item => item.recipientId);
+    const relations = (chain.relations || []).flatMap(relation => {
+      const id = foldedTo.get(relation.toMemoryId);
+      if (id && displayed.has(id)) return [{ ...relation, displayMemoryId: id }];
+      return displayed.has(relation.toMemoryId) ? [relation] : [];
+    });
+    const recordsWithSources = (records, explanations, origins) => records.map(({ document, ...record }) =>
+      Object.defineProperty({ ...record,
+        ...(sourceView && { eventSources: sourceView.sourcesFor([record.memoryId,
+          ...(record.laterReportMemoryId ? [record.laterReportMemoryId] : []),
+          ...(origins?.get(record.memoryId) || []).map(({ node }) => node.id),
+          ...explanations.filter(relation => (relation.displayMemoryId || relation.toMemoryId) === record.memoryId)
+            .map(relation => relation.fromMemoryId)]) }) }, 'document', { value: document }));
     const explanationMemoryIds = [...new Set([...relations.map(relation => relation.fromMemoryId),
       ...output.records.flatMap(record => record.laterReportMemoryId ? [record.laterReportMemoryId] : [])])]
       .filter(id => !isProvisionalNode(nodeById.get(id)));
@@ -820,7 +842,7 @@ export async function retrieveMemories({
         recalledMemoryIds: displayedIds.filter(id => !provisionalIds.includes(id)),
         focusMemoryId: primary?.id || '', continuationMemoryId: selectedNodes.at(-1)?.id || '',
         continuationAnchorIds: anchors.map(candidate => candidate.node.id),
-        contextSelection: chain.selection, activationField: chain.activation, outputBudget: output.outputBudget,
+        contextSelection, activationField: chain.activation, outputBudget: output.outputBudget,
         plasticity: { ...appliedPlasticityAudit(plasticityPolicy), loadedMemoryStateCount: accessibility.size,
           adjustedCandidateCount: candidates.filter(candidate => candidate.accessibility).length,
           adjustedEdgeTraversalCount: chain.activation?.plasticity?.adjustedEdgeTraversalCount || 0 },
@@ -832,7 +854,7 @@ export async function retrieveMemories({
         affectiveBias: affectiveBiasAudit(affectivePolicy, { ...affective,
           adjustedCandidateCount: candidates.filter(candidate => candidate.affectiveBias).length }),
       } });
-    return { status, query: normalizedQuery, temporal, searchedMemories: eligibleMemoryIds.size, retrievalMode,
+    const result = { status, query: normalizedQuery, temporal, searchedMemories: eligibleMemoryIds.size, retrievalMode,
       candidates: returnedCandidates.map(candidate => ({ memoryId: candidate.node.id,
         matchedMemoryId: candidate.node.id, kind: candidate.node.kind,
         title: visibleField(candidate.node, 'title'), content: visibleField(candidate.node, 'content'),
@@ -857,15 +879,11 @@ export async function retrieveMemories({
             showRecallDate: laterReports.has(candidate.node.id) }),
           ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id, laterReports.get(candidate.node.id)?.id].filter(Boolean)) } : {}) } : {}),
       })),
-      records: output.records.map(({ document, ...record }) => Object.defineProperty({ ...record,
-        ...(sourceView ? { eventSources: sourceView.sourcesFor([record.memoryId,
-          ...(record.laterReportMemoryId ? [record.laterReportMemoryId] : []),
-          ...relations.filter(relation => relation.toMemoryId === record.memoryId).map(relation => relation.fromMemoryId)]) } : {}) },
-        'document', { value: document })),
+      records: recordsWithSources(output.records, relations, origins),
       fragments: primary ? [{ memoryId: primary.id, memoryIds: displayedIds, memoryType: primary.kind,
         provisional: isProvisionalNode(primary), provisionalReviewDecisionId: primary.provisional_decision_id || '', text: output.text,
         evidenceIds: selectedNodes.filter(node => node.kind === 'utterance').map(node => node.id),
-        ...(sourceView ? { eventSources: sourceView.sourcesFor([...displayedIds, ...explanationMemoryIds]) } : {}) }] : [],
+        ...(sourceView ? { eventSources: sourceView.sourcesFor([...displayedIds, ...explanationMemoryIds, ...foldedTo.keys()]) } : {}) }] : [],
       context: output.context, personAt, speakerEntityId, language: options.language, guidance: options.guidance,
       outputBudget: output.outputBudget, matchedEntities: entities.matches,
       disclosureLevel: !primary ? 'none' : primary.kind === 'utterance' ? 'evidence'
@@ -874,11 +892,14 @@ export async function retrieveMemories({
       graph: { seedId: chain.seeds.candidates[0]?.node.id || primaryCandidate?.node.id || '', nodeIds: displayedIds,
         relations,
         edgeIds: [...new Set(paths.flatMap(path => path.edges.map(edge => edge.edgeId)))],
-        selectedMemoryIds: displayedIds, paths, activationField: chain.activation, contextSelection: chain.selection,
+        selectedMemoryIds: displayedIds, paths, activationField: chain.activation, contextSelection,
         evidenceMemoryIds: selectedNodes.filter(node => node.kind === 'utterance').map(node => node.id),
         convergedSeeds: chain.seeds.enabled ? { memoryIds: chain.seeds.candidates.map(candidate => candidate.node.id),
           connections: chain.seeds.connections } : null },
     };
+    if (output.unfoldedRecords) Object.defineProperty(result, 'unfoldedRecords',
+      { value: recordsWithSources(output.unfoldedRecords, chain.relations) });
+    return result;
   } finally {
     if (transaction) database.exec('ROLLBACK');
     try { sourceView?.assertCurrent(); } finally { database.close(); }
