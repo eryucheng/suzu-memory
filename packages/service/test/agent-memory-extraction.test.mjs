@@ -792,8 +792,9 @@ test('a plan for this month keeps the month while an explicit month-end boundary
   const recalled = await memory.search('What conference is Mio going to in July 2023?', {
     sourceScope: scope, now: occurredAt, persistTrace: false,
   });
-  assert.match(recalled.context, /going to a transgender conference this month/u);
-  assert.match(recalled.context, /Event month: 2023-07/u);
+  const conferenceText = recalled.records.find(record => record.memoryId === conference.id)?.text || '';
+  assert.match(conferenceText, /Source message date: 2023-07-03 \(anchor for relative wording\)/u);
+  assert.match(conferenceText, /going to a transgender conference this month\.\nResolved event month: 2023-07/u);
 });
 
 test('a reported preference change and its scoped exception are usable before confirmation', async t => {

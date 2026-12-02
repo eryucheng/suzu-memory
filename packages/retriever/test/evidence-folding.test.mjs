@@ -34,9 +34,11 @@ test('complete quotations replace the derived body and keep the event week and a
   const first = 'Robin said the riverside cleanup drew volunteers after the flood.';
   const second = 'The riverside cleanup happened the week before my trip. '
     + 'The volunteers carried out storm debris. '.repeat(25) + 'They found a brass compass.';
-  const from = source('flood-report', first, story), anchor = source('cleanup-report', second, story);
+  const firstReportedAt = '2026-07-02T08:00:00Z';
+  const from = source('flood-report', first, { ...story, occurredAt: firstReportedAt });
+  const anchor = source('cleanup-report', second, story);
   const fiction = { ...story, reality: 'fictional' };
-  add('first-quote', first, [from], { ...story, reality: 'real', kind: 'utterance', eventStart: reportedAt });
+  add('first-quote', first, [from], { ...story, reality: 'real', kind: 'utterance', eventStart: firstReportedAt });
   add('dated-quote', second, [anchor], { ...story, reality: 'real', kind: 'utterance', eventStart: reportedAt });
   add('cleanup', 'The riverside cleanup began the week after the storm.', [from, anchor], { ...fiction,
     title: 'Riverside cleanup', metadata: { eventTimeSourceId: anchor,
@@ -58,9 +60,10 @@ test('complete quotations replace the derived body and keep the event week and a
   assert.ok(result.context.includes(second));
   assert.doesNotMatch(result.context, /began the week after the storm/u);
   const dated = result.records.find(record => record.memoryId === 'dated-quote');
-  assert.match(dated.text, /\[Fictional\] Riverside cleanup \[Event week: 2026-06-22 to 2026-06-28\]/u);
+  const dateHeader = /Source message date: 2026-07-03 \(anchor for relative wording\)\n\[Fictional\] Riverside cleanup \[Resolved event week: 2026-06-22 to 2026-06-28\]/u;
+  assert.match(dated.text, dateHeader);
   assert.match(dated.text, /Reason for the decision \(Volunteer response\): Robin organized/u);
-  assert.doesNotMatch(result.records.find(record => record.memoryId === 'first-quote').text, /Event week/u);
+  assert.doesNotMatch(result.records.find(record => record.memoryId === 'first-quote').text, /event week|Source message date/u);
   const anchored = await search(query, { world, options, anchorMemoryIds: ['cleanup'] });
   assert.ok(anchored.records.some(record => record.memoryId === 'cleanup'));
 
@@ -73,7 +76,7 @@ test('complete quotations replace the derived body and keep the event week and a
   const model = await session.execute({ query });
   assert.deepEqual(new Set(model.memoryIds), new Set(['first-quote', 'dated-quote']));
   assert.match(model.text, /Robin organized[\s\S]*brass compass/u);
-  assert.match(model.text, /Event week: 2026-06-22 to 2026-06-28/u);
+  assert.match(model.text, dateHeader);
 
   const paged = createMemorySearchSession({ memory, language: 'en', maximumSearches: Infinity,
     maximumContextMemories: 3, maximumContextChars: 750 });
@@ -136,7 +139,7 @@ test('same-world derived subsets share the superset slot and refill with indepen
   const result = await search('archive catalog', { options: { maximumContextMemories: 3 } });
   assert.deepEqual(new Set(result.records.map(record => record.memoryId)), new Set(['superset', 'another-world', 'additional']));
   const superset = result.records.find(record => record.memoryId === 'superset');
-  assert.match(superset.text, /Event date: 2026-06-22/u);
+  assert.match(superset.text, /Resolved event date: 2026-06-22/u);
   assert.match(superset.text, /north and south reading rooms/u);
   assert.doesNotMatch(result.context, /Archive catalog of north records/u);
 });

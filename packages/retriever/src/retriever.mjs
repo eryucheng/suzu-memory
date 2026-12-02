@@ -208,12 +208,12 @@ function loadRecallSources(database, schemaKey, agentId, memoryIds, allowsSource
     () => hasSourceAuthoritySchema(database))) return result;
   const placeholders = ids.map(() => "?").join(", ");
   for (const row of database.prepare(`
-    SELECT link.memory_id, link.source_id, link.authority, anchor.occurred_at,
-           anchor.lifecycle, anchor.metadata_json
+    SELECT link.memory_id, link.source_id, link.authority, source.occurred_at,
+           source.lifecycle, source.metadata_json, json_extract(memory.metadata_json, '$.eventTimeSourceId') AS time_source_id
     FROM memory_sources AS link
     JOIN memory_nodes AS memory ON memory.id = link.memory_id
-    LEFT JOIN source_records AS anchor ON anchor.id = link.source_id AND anchor.agent_id = memory.agent_id
-      AND memory.kind = 'event' AND anchor.id = json_extract(memory.metadata_json, '$.eventTimeSourceId')
+    LEFT JOIN source_records AS source ON source.id = link.source_id AND source.agent_id = memory.agent_id
+      AND memory.kind <> 'utterance'
     WHERE memory.agent_id = ? AND link.memory_id IN (${placeholders}) AND ${reportedStateEvidenceAvailable('link')}
     ORDER BY link.memory_id ASC, link.source_id ASC
   `).all(agentId, ...ids)) {
@@ -222,10 +222,13 @@ function loadRecallSources(database, schemaKey, agentId, memoryIds, allowsSource
     const values = authorities.get(row.memory_id);
     const authority = clean(row.authority);
     if (authority && !values.includes(authority)) values.push(authority);
-    if (row.occurred_at) {
-      const date = eventSourceCalendarDate({ ...row, metadata: parseJson(row.metadata_json) }, timeZone);
-      if (date) sourceDates.set(row.memory_id, date);
-    }
+    if (!row.occurred_at) continue;
+    const date = eventSourceCalendarDate({ ...row, metadata: parseJson(row.metadata_json) }, timeZone);
+    if (!date) continue;
+    if (!sourceDates.has(row.memory_id)) sourceDates.set(row.memory_id, { dates: new Set(), anchorDate: '' });
+    const calendar = sourceDates.get(row.memory_id);
+    calendar.dates.add(date);
+    if (row.source_id === row.time_source_id) calendar.anchorDate = date;
   }
   return result;
 }
@@ -776,8 +779,9 @@ export async function retrieveMemories({
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
     const recallSources = loadRecallSources(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
       ...chain.nodes.map(node => node.id), ...(chain.unfoldedNodes || []).map(node => node.id),
+      ...(chain.folded || []).map(({ node }) => node.id),
       ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
-    ], sourceView?.allowsSource, options.timeZone);
+    ].flatMap(id => [id, laterReports.get(id)?.id]), sourceView?.allowsSource, options.timeZone);
     const actorNames = new Map([
       [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
       [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
