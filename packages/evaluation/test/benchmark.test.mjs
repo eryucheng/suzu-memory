@@ -85,9 +85,9 @@ test('the provider receives the instructions, search tool and labels in the sele
   }
   const [enTool, enError, enDateError, enResult] = memoryCalls.get('en');
   const [zhTool, zhError, zhDateError, zhResult] = memoryCalls.get('zh');
-  assert.match(extractionCalls.get('en'), /-1 for the previous period/u);
+  assert.match(extractionCalls.get('en'), /0day/u);
   assert.doesNotMatch(extractionCalls.get('en'), /\p{Script=Han}/u);
-  assert.match(extractionCalls.get('zh'), /上一个或昨天为 -1/u);
+  assert.match(extractionCalls.get('zh'), /0day/u);
   const schemaWithDescriptionLocations = language => JSON.parse(extractionCalls.get(language).split('\n').at(-1),
     (key, value) => key === 'description' && typeof value === 'string' && value.trim() ? true : value);
   assert.deepEqual(schemaWithDescriptionLocations('en'), schemaWithDescriptionLocations('zh'));
@@ -95,13 +95,13 @@ test('the provider receives the instructions, search tool and labels in the sele
   assert.match(enTool.question, /^Current time: /u);
   assert.match(zhTool.instructions, /根据已有的对话证据简洁作答/u);
   assert.match(zhTool.question, /^当前时间：/u);
-  assert.match(enTool.tool.parameters.properties.time.properties.offset.description, /-1month for last month/u);
+  assert.match(enTool.tool.parameters.properties.time.properties.offset.description, /-1month/u);
   assert.match(enTool.tool.parameters.properties.time.properties.order.description, /time\.order/u);
   assert.doesNotMatch(JSON.stringify(enTool.tool) + enError.result + enDateError.result + enResult.result, /\p{Script=Han}/u);
   assert.match(enError.result, /Put order and topic inside time/u);
   assert.match(enDateError.result, /time\.unit.*2023-05.*-1month/u);
   assert.match(enResult.result, /Memory reference: m1[\s\S]*We had the cedar picnic at Lake Hill\./u);
-  assert.match(zhTool.tool.parameters.properties.time.properties.offset.description, /上个月用 -1month/u);
+  assert.match(zhTool.tool.parameters.properties.time.properties.offset.description, /-1month/u);
   assert.match(zhError.result, /order 和 topic 填在 time 内/u);
   assert.match(zhDateError.result, /time\.unit.*2023-05.*-1month/u);
   assert.match(zhResult.result, /记忆编号：m1[\s\S]*我们在湖山举行了雪松野餐。/u);

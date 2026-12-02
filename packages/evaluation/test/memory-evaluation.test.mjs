@@ -515,6 +515,9 @@ test("long-term extraction executor uses the production schema contract", async 
   const fields = request.modelSchema.properties.memories.items.properties;
   assert.equal(fields.evidence.type, 'array');
   assert.deepEqual(fields.time.anyOf.map(branch => branch.type), ['object', 'string', 'null', 'object']);
-  assert.deepEqual(fields.time.anyOf[0].properties.unit.enum, ['day', 'week', 'month', 'year']);
+  const calendar = fields.time.anyOf[0].properties;
+  assert.ok(!Object.hasOwn(calendar, 'unit'));
+  assert.match('0day', new RegExp(calendar.offset.pattern, 'u'));
+  assert.match('now', new RegExp(calendar.clock.pattern, 'u'));
   assert.deepEqual(output, { memories: [] });
 });

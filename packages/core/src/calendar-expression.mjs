@@ -76,37 +76,24 @@ function validWindow(value) {
     && value.startDate <= value.endDate;
 }
 
-export function calendarArgumentFields(anchor, language = 'zh', { compact = false } = {}) {
+export function calendarArgumentFields(anchor, language = 'zh') {
   const describe = (zh, en) => language === 'en' ? en : zh;
   const point = {
-    date: compact ? { type: 'string', pattern: compactCalendarRange.source,
-      description: describe('按原有精度填写，例如 2023、2023-05 或 2023-05-17。区间用 .. 连接两端，例如 2023-05..2023-07，包含整个 7 月。',
-        'Use the stated precision, such as 2023, 2023-05, or 2023-05-17. Join range endpoints with .., as in 2023-05..2023-07, which includes all of July.') }
-      : { type: 'string', description: describe('原文明确给出完整日期时填 YYYY-MM-DD，省略相对参数。',
-      'Use YYYY-MM-DD for an explicitly stated complete date and omit the relative fields.') },
-    ...(!compact && { unit: { type: 'string', enum: ['day', 'week', 'month', 'year'],
-      description: describe(`day=昨天、明天或相对${anchor}的天数，week=相对自然周，month=相对自然月，year=相对自然年。`,
-        `Use day for a day offset from the ${anchor} (such as yesterday or tomorrow). Use week, month, or year for offsets between calendar periods.`) } }),
-    offset: compact ? { type: 'string', pattern: compactCalendarOffset.source,
-      description: describe(`相对${anchor}选择自然周期。昨天用 -1day，上个月用 -1month，下周用 1week。0 表示当前周期。`,
-        `Select a calendar period relative to the ${anchor}. Use -1day for yesterday, -1month for last month, or 1week for next week. Zero selects the current period.`) }
-      : { type: 'integer', description: describe(`按 unit 从${anchor}所在日历周期偏移。当前为 0，上一个或昨天为 -1，下一个或明天为 1。`,
-      `Count from the calendar period containing the ${anchor}. Use 0 for the current period, -1 for the previous period or yesterday, and 1 for the next period or tomorrow.`) },
-    weekday: { type: 'integer', minimum: 1, maximum: 7, description: compact
-      ? describe('offset 以 week 结尾时可指定星期几，周一=1 至周日=7。查整周时省略。',
-        'With a week offset, use Monday (1) through Sunday (7) to select a weekday. Omit for the whole week. For “last Friday,” select the Friday before the query date, including a Friday earlier in the current week.')
-      : describe('仅用于 week。周一=1 到周日=7，整个周时为空。',
-        'Use with week to select a day from Monday (1) through Sunday (7). Omit for a whole week. For “last Friday,” select the Friday before the anchor day, including a Friday earlier in the current week.') },
-    month: { type: 'integer', minimum: 1, maximum: 12, description: compact
-      ? describe('offset 以 year 结尾时可选定月份，例如去年五月填 offset 为 -1year、month 为 5。查整年时省略。',
-        'Select a month within a year offset. For May of last year, use -1year as offset and 5 as month. Omit for the whole year.')
-      : describe('仅用于 year。原话给出的月份，整个年时为空。',
-        'Use with year for a stated month. Omit for a whole year.') },
-    day: { type: 'integer', minimum: 1, maximum: 31, description: compact
-      ? describe('offset 以 month 结尾，或以 year 结尾且填了 month 时，可指定几号。下月 15 日填 offset 为 1month、day 为 15。',
-        'Select the day of the month with a month offset or a year offset and month. For the 15th of next month, use 1month as offset and 15 as day.')
-      : describe('month 或给了 month 的 year 中，原话给出的几号。只知月份时为空。',
-        'Use with month, or with year and a specified month, for a stated day of the month. Omit when only the month is known.') },
+    date: { type: 'string', pattern: compactCalendarRange.source,
+      description: describe('按精度填 YYYY、YYYY-MM 或 YYYY-MM-DD。区间如 2023-05..2023-07，含整个 7 月。',
+        'Use YYYY, YYYY-MM, or YYYY-MM-DD. A range such as 2023-05..2023-07 includes all of July.') },
+    offset: { type: 'string', pattern: compactCalendarOffset.source,
+      description: describe(`基于${anchor}。今天用 0day，本周 0week，本月 0month，今年 0year。昨天 -1day，上月 -1month，下周 1week。`,
+        `Relative to the ${anchor}. Use 0day for today, 0week for this week, 0month for this month, 0year for this year, -1day for yesterday, -1month for last month, and 1week for next week.`) },
+    weekday: { type: 'integer', minimum: 1, maximum: 7,
+      description: describe('offset 以 week 结尾时可指定星期几，周一=1 至周日=7。整个星期时省略。',
+        `With a week offset, use Monday (1) through Sunday (7) to select a weekday. Omit for the whole week. For “last Friday,” select the Friday before the ${anchor}, including a Friday earlier in the current week.`) },
+    month: { type: 'integer', minimum: 1, maximum: 12,
+      description: describe('配合 year 偏移选月份。去年 5 月用 -1year，month 填 5。',
+        'Select a month within a year offset. For May of last year, use -1year and month 5.') },
+    day: { type: 'integer', minimum: 1, maximum: 31,
+      description: describe('配合 month 偏移，或 year 偏移加 month，指定几号。下月 15 日用 1month，day 填 15。',
+        'Select a day with a month offset, or a year offset and month. The 15th of next month uses 1month and day 15.') },
     boundary: { type: 'string', enum: ['start', 'end'], description: describe('明确指周期的第一天或最后一天时填 start 或 end，例如「月底」用 end。整个周期时省略。',
       'Use start or end for the first or last day of a period, such as “the end of the month.” Omit for the whole period.') },
   };
@@ -114,7 +101,7 @@ export function calendarArgumentFields(anchor, language = 'zh', { compact = fals
     description: describe('区间的结束日或周期，字段和起点相同，使用同一时间基准，包含结束日。',
       'The inclusive end of the range. Use the same fields and anchor as for the start.'),
     properties: Object.fromEntries(Object.entries(point).map(([key, { description, ...field }]) =>
-      [key, compact && key === 'date' ? { ...field, pattern: compactCalendarDate.source } : field])),
+      [key, key === 'date' ? { ...field, pattern: compactCalendarDate.source } : field])),
   } };
 }
 

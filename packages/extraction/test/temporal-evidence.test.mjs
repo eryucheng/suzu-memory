@@ -41,26 +41,42 @@ test('calendar arguments use the selected source day and preserve the supplied p
   const built = buildLongTermExtractionInput({ messages: [message('和吴越说好了，改到下周三下午两点。', {
     timestamp: '2026-07-06T13:10:00Z',
   }), message('下一年开工，具体月份待定。', { timestamp: '2026-12-20T13:00:00Z', id: 'year' })] });
-  const meeting = extractWithTime(built, { ref: 'M0001.2', unit: 'week', offset: 1, weekday: 3, clock: '14:00' }, ['M0001.2'], 'planned');
+  const meeting = extractWithTime(built, { ref: 'M0001.2', offset: '1week', weekday: 3, clock: '14:00' }, ['M0001.2'], 'planned');
   assert.equal(meeting.eventDate, '2026-07-15');
   assert.equal(meeting.eventStart, '2026-07-15T06:00:00.000Z');
   assert.equal(meeting.eventTimeSourceRef, 'M0001');
-  const nextYear = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 }, ['M0002'], 'planned');
+  const nextYear = extractWithTime(built, { ref: 'M0002', offset: '1year' }, ['M0002'], 'planned');
   assert.deepEqual(nextYear.eventTimeRange, { startDate: '2027-01-01', endDate: '2027-12-31', precision: 'year' });
   assert.equal(nextYear.eventDate, '');
-  const badAnchor = extractWithTime(built, { ref: 'M0002', unit: 'year', offset: 1 }, ['M0001'], 'planned');
+  const badAnchor = extractWithTime(built, { ref: 'M0002', offset: '1year' }, ['M0001'], 'planned');
   assert.equal(badAnchor.eventDate, '');
   assert.equal(badAnchor.eventTimeRange, undefined);
-  const invalidDay = extractWithTime(built, { ref: 'M0001', unit: 'month', offset: 7, day: 30 });
+  const invalidDay = extractWithTime(built, { ref: 'M0001', offset: '7month', day: 30 });
   assert.equal(invalidDay.eventDate, '');
   assert.equal(invalidDay.content, meeting.content);
+});
+
+test('the source date and the exact moment of sending have different stored precision', () => {
+  const sentAt = '2026-04-13T16:14:07.520Z';
+  const built = buildLongTermExtractionInput({ messages: [message('我现在把申请发给你。', { timestamp: sentAt })] });
+  const day = extractWithTime(built, { ref: 'M0001', offset: '0day' });
+  assert.equal(day.eventDate, '2026-04-14');
+  assert.equal(day.eventStart, '');
+  const instant = extractWithTime(built, { ref: 'M0001', clock: 'now' });
+  assert.equal(instant.eventDate, day.eventDate);
+  assert.equal(instant.eventStart, sentAt);
+  assert.equal(instant.eventTimeSourceRef, 'M0001');
+  const unknown = buildLongTermExtractionInput({ messages: [message('我现在把申请发给你。', {
+    timestamp: sentAt, sourceMetadata: { sourceTimeKnown: false },
+  })] });
+  assert.equal(extractWithTime(unknown, { ref: 'M0001', clock: 'now' }).eventStart, '');
 });
 
 test('local clock resolution uses the event day’s offset and keeps the date for a skipped clock time', () => {
   const built = buildLongTermExtractionInput({ timeZone: 'America/Los_Angeles', messages: [
     message('明天上午十点在博物馆碰面。', { timestamp: '2026-03-08T03:00:00Z' }),
   ] });
-  const argumentsForDay = { ref: 'M0001', unit: 'day', offset: 1 };
+  const argumentsForDay = { ref: 'M0001', offset: '1day' };
   const valid = extractWithTime(built, { ...argumentsForDay, clock: '10:00' }, ['M0001'], 'planned');
   assert.equal(valid.eventDate, '2026-03-08');
   assert.equal(valid.eventStart, '2026-03-08T17:00:00.000Z');
@@ -72,9 +88,9 @@ test('local clock resolution uses the event day’s offset and keeps the date fo
 test('a completed event can keep its evidence when the model supplies an impossible future date', () => {
   for (const quote of ['I sent the application last Saturday.', '我上周六提交了申请。']) {
     const built = buildLongTermExtractionInput({ messages: [message(quote, { timestamp: '2023-08-15T08:20:00Z' })] });
-    const time = { ref: 'M0001', unit: 'week', weekday: 6 };
-    const past = extractWithTime(built, { ...time, offset: -1 }, ['M0001'], 'completed');
-    const contradicted = extractWithTime(built, { ...time, offset: 0 }, ['M0001'], 'completed');
+    const time = { ref: 'M0001', weekday: 6 };
+    const past = extractWithTime(built, { ...time, offset: '-1week' }, ['M0001'], 'completed');
+    const contradicted = extractWithTime(built, { ...time, offset: '0week' }, ['M0001'], 'completed');
     assert.equal(past.eventDate, '2023-08-12');
     assert.equal(contradicted.eventDate, '');
     assert.equal(contradicted.content, past.content);

@@ -298,7 +298,7 @@ for (const dated of [true, false]) test('extracted importance and calendar prove
     title, content, classification: { category: 'plan', key: dated ? 'reading-list' : 'repair-desk', label: title },
     subject: { ref: 'P2' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'current',
     revisionAction: 'add', confidence: 1, importance, evidence: ['M0001'],
-    time: dated ? { ref: 'M0001', unit: 'month', offset: 1 } : null,
+    time: dated ? { ref: 'M0001', offset: '1month' } : null,
   }] } }) });
   assert.equal(result.stateAnalysisRequestsQueued, 1);
   const request = repository.getStateAnalysisRequest(AGENT_ID, result.candidateResults[0].stateAnalysisRequestId);
@@ -779,7 +779,7 @@ test("repairs a decoded candidate that fails a field constraint", async () => {
   const { database, repository } = repositoryFixture();
   const content = 'User 和 Companion 昨天确定了长期记忆事件入口的边界。';
   const [draft] = extractionModelFixture([generatedEventCandidate({ content, sourceRefs: ['M0001'] })]);
-  draft.time = { ref: 'M0001', unit: 'day', offset: -1 };
+  draft.time = { ref: 'M0001', offset: '-1day' };
   appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event({ content: { text: content } }) });
   const pending = repository.listInputEvents(AGENT_ID, { statuses: ["pending"] }).items;
   const schemas = [];
@@ -903,7 +903,7 @@ for (const language of ['zh', 'en']) test('retries only omitted candidate indice
     assert.equal(input.outputLanguage, language === 'en' ? 'English' : '中文');
     if (language === 'en') {
       assert.doesNotMatch(request.systemPrompt + JSON.stringify(request.modelSchema), /\p{Script=Han}/u);
-      assert.match(JSON.stringify(request.modelSchema), /-1 for the previous period/u);
+      assert.match(JSON.stringify(request.modelSchema), /0day/u);
     }
     if (requests.length === 2) {
       assert.deepEqual(input.candidates.map(item => item.candidateIndex), [1, 2]);
@@ -1339,18 +1339,21 @@ test('a repeated partial repair archives each accepted event once, even after re
   const batch = repository.getInputBatch(AGENT_ID, result.batchId);
   assert.deepEqual(batch.output.initialFailureReasons, result.generationDiagnostics.initialFailureReasons);
   const task = repository.getMaintenanceTask(AGENT_ID, result.generationDiagnostics.failureReviewTaskId);
+  task.payload.extractionRepair.candidates[0].draft.memories[0].time = { ref: 'M0001', unit: 'day', offset: 0 };
   const resumed = [];
   const retried = await retryCompanionExtractionRepair({ repository, agentId: AGENT_ID, task, identity: IDENTITY,
     completedAt: new Date().toISOString(), generator: async request => {
       resumed.push(JSON.parse(request.input).candidates[0]);
-      return reply(resumed.length === 1 ? [outline] : [outline, cancelled]);
+      return reply(resumed.length === 1 ? [outline] : [outline, { ...cancelled, time: resumed.at(-1).draft.memories[0].time }]);
     } });
   assert.equal(retried.failureReviewTask, null);
   assert.equal(resumed.length, 2);
+  assert.deepEqual(resumed[0].draft.memories[0].time, { ref: 'M0001', offset: '0day' });
   assert.match(resumed[1].responseFeedback, /only memories already retained/u);
   assert.equal(resumed[1].draft.memories[0].revisionAction, '取消');
-  const contents = repository.listMemories(AGENT_ID, { kinds: ['event'], statuses: ['active', 'superseded'] }).items.map(memory => memory.content);
-  assert.deepEqual(contents.sort(), [replacement.content, outline.content, cancelled.content].sort());
+  const archived = repository.listMemories(AGENT_ID, { kinds: ['event'], statuses: ['active', 'superseded'] }).items;
+  assert.deepEqual(archived.map(memory => memory.content).sort(), [replacement.content, outline.content, cancelled.content].sort());
+  assert.equal(archived.find(memory => memory.content === cancelled.content).event_date, '2026-08-04');
 });
 
 test('an incomplete repair response cannot replace the latest split draft or its validation error', async () => {
@@ -1593,7 +1596,7 @@ test('retracting the calendar source clears the date range while independent eve
   const [draft] = extractionModelFixture([generatedEventCandidate({
     title: '仓库改造', content: text, temporalState: 'planned', sourceRefs: ['M0001', 'M0002'],
   })]);
-  draft.time = { ref: 'M0001', unit: 'month', offset: 1 };
+  draft.time = { ref: 'M0001', offset: '1month' };
   const result = await processPendingCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY,
     generator: async () => ({ output: { memories: [draft] } }) });
   const [{ memoryId }] = result.candidateResults;

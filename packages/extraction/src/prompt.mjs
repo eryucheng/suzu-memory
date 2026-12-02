@@ -309,8 +309,8 @@ delete modelMemories.items.properties.revisionAction;
 modelMemories.items.required = modelMemories.items.required.filter(field => field !== 'revisionAction');
 const calendarTime = extractionModelCalendarTime('zh');
 modelMemories.items.properties.time = {
-  description: description('相对时间填写日历参数。区间填写起点和 through。完整日期可直接填写。发生时间不明时为 null。',
-    'Use calendar parameters for relative time. Give the start and through for a range. A complete date can be used directly. Use null when the event time is unknown.'),
+  description: description('填写事项本身的时间。可以直接填写完整日期。时间不明时填 null。',
+    'Give the time of the matter described. A complete date can be used directly. Use null when the time is unknown.'),
   anyOf: [calendarTime, EXTRACTION_MODEL_DATE, { type: 'null' }, absoluteExtractionTime],
 };
 const modelClassification = modelMemories.items.properties.classification;

@@ -70,7 +70,7 @@ test('extraction contracts retain typed targets without replicating the common m
   assert.deepEqual(validateMemoryTaskOutput(request, { memories: [event] }).memories, [event]);
   const { time: omittedTime, ...withoutTime } = event;
   const invalidTime = { ...event, time: { date: '日期待定', start: 1234 } };
-  for (const draft of [withoutTime, { ...event, time: { unit: 'week', offset: 1 } }, invalidTime]) {
+  for (const draft of [withoutTime, { ...event, time: { offset: '1week' } }, invalidTime]) {
     assert.deepEqual(validateMemoryTaskOutput(request, { memories: [draft] }).memories, [event]);
   }
   const causal = { memories: [{ ...event, title: '参观取消', content: '小林因为博物馆闭馆取消了参观。' }],

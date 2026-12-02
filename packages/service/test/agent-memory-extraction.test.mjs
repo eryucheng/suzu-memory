@@ -83,22 +83,23 @@ test('an explicit archive request limit of 24,000 stays hard through the service
 test('relative event dates and ranges flow from the model response through archive and recall', async t => {
   const memory = fixture(t);
   t.after(() => memory.close());
-  const weekRange = { unit: 'week', offset: 1, weekday: 3, through: { unit: 'week', offset: 1, weekday: 5 } };
+  const weekRange = { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 5 } };
   const scenarios = [
-    ['和吴越改到下周三下午两点看展。', { ref: 'M0001', unit: 'week', offset: 1, weekday: 3, clock: '14:00' }],
-    ['仓库改造下个月开工，具体日期待定。', { ref: 'M0002', unit: 'month', offset: 1 }],
-    ['下一年办安全讲座，具体月份待定。', { ref: 'M0003', unit: 'year', offset: 1 }],
-    ['已经和场地方确定办培训。', { ref: 'M0002', unit: 'month', offset: 1 }],
-    ['下个月15号要签15号楼的施工合同。', { ref: 'M0005', unit: 'month', offset: 1, day: 15 }],
+    ['和吴越改到下周三下午两点看展。', { ref: 'M0001', offset: '1week', weekday: 3, clock: '14:00' }],
+    ['仓库改造下个月开工，具体日期待定。', { ref: 'M0002', offset: '1month' }],
+    ['下一年办安全讲座，具体月份待定。', { ref: 'M0003', offset: '1year' }],
+    ['已经和场地方确定办培训。', { ref: 'M0002', offset: '1month' }],
+    ['下个月15号要签15号楼的施工合同。', { ref: 'M0005', offset: '1month', day: 15 }],
     ['新系统培训从下周三到周五连续进行。', { ref: 'M0006', ...weekRange, spansRange: true }],
     ['下周三到周五之间挑一天做计费验收，具体哪天待定。', { ref: 'M0007', ...weekRange }],
+    ['我现在把项目验收报告发给你。', { ref: 'M0008', clock: 'now' }],
   ];
   memory.appendEventSources({ scope, events: scenarios.map(([text], index) => ({
     ...event(index + 1, 'agent-b', 'Mio', text),
     occurredAt: new Date(Date.parse(occurredAt) + index * 60_000).toISOString(),
   })) });
-  const drafts = extractionModelFixture(scenarios.map(([content], index) => candidate({
-    title: content, content, temporalState: 'planned', actorRoles: [],
+  const drafts = extractionModelFixture(scenarios.map(([content, time], index) => candidate({
+    title: content, content, temporalState: time.clock === 'now' ? 'completed' : 'planned', actorRoles: [],
     sourceRefs: ['M000' + (index + 1)],
   }))).map(({ sourceRefs, ...draft }, index) => ({ ...draft, evidence: sourceRefs, time: scenarios[index][1] }));
   let calls = 0;
@@ -108,7 +109,8 @@ test('relative event dates and ranges flow from the model response through archi
       calls++;
       const schema = JSON.parse(JSON.parse(body).messages[0].content.split('\n').at(-1));
       const range = schema.properties.memories.items.properties.time.anyOf.find(branch => branch.properties?.through);
-      assert.deepEqual(range.properties.unit.enum, ['day', 'week', 'month', 'year']);
+      assert.ok(!Object.hasOwn(range.properties, 'unit'));
+      assert.match('1week', new RegExp(range.properties.through.properties.offset.pattern, 'u'));
       assert.equal(range.properties.through.properties.weekday.maximum, 7);
       return Response.json({ choices: [{ finish_reason: 'stop',
         message: { content: JSON.stringify({ memories: drafts }) } }] });
@@ -116,7 +118,7 @@ test('relative event dates and ranges flow from the model response through archi
   }) });
   assert.equal(calls, 1);
   assert.equal(result.memoriesStored, scenarios.length);
-  const [meeting, month, year, badTime, contract, training, acceptance] = result.candidateResults
+  const [meeting, month, year, badTime, contract, training, acceptance, report] = result.candidateResults
     .map(({ memoryId }) => memory.getMemory(memoryId).memory);
   assert.equal(meeting.event_date, '2026-09-30');
   assert.equal(meeting.event_start, '2026-09-30T06:00:00.000Z');
@@ -128,6 +130,8 @@ test('relative event dates and ranges flow from the model response through archi
   const expectedRange = { startDate: '2026-09-30', endDate: '2026-10-02' };
   assert.deepEqual(training.metadata.eventTimeRange, { ...expectedRange, precision: 'range', spansRange: true });
   assert.deepEqual(acceptance.metadata.eventTimeRange, { ...expectedRange, precision: 'range' });
+  assert.equal(report.event_date, '2026-09-21');
+  assert.equal(report.event_start, '2026-09-21T08:07:00.000Z');
 
   const options = { sourceScope: scope, now: '2026-09-22T10:00:00Z', persistTrace: false };
   const monthQuery = await memory.search('10月有哪些安排', options);
@@ -150,6 +154,10 @@ test('relative event dates and ranges flow from the model response through archi
   };
   const intervalQuery = { query: '下周三到周五有哪些安排',
     time: { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 5 }, topic: '' } };
+  const send = await search({ query: '项目验收报告', time: { offset: '0day', topic: '项目验收报告' } },
+    { now: '2026-09-21T10:00:00Z' });
+  assert.ok(send.records.some(record => record.memoryId === report.id));
+  assert.match(send.context, /事件日期：2026-09-21/u);
   const interval = await search(intervalQuery);
   assert.deepEqual(interval.temporal.coreWindow, expectedRange);
   assert.equal(interval.temporal.source, 'tool-arguments');
@@ -701,7 +709,7 @@ test('a commitment and its progress from one message become one sourced current 
   const { result: extracted } = await process(memory, [
     goal('commitment', '寄木刻画册给老贺', 'Mio 答应下周三之前寄出木刻画册。'),
     goal('open_loop', '木刻画册尚未寄出', '木刻画册还在书桌上，尚未寄出。'),
-  ], undefined, [{ ref: 'M0001', unit: 'week', offset: 1, weekday: 3 }]);
+  ], undefined, [{ ref: 'M0001', offset: '1week', weekday: 3 }]);
   assert.equal(extracted.stateAnalysisRequestsQueued, 2);
 
   const generator = async call => stateJudgmentFixture(call,(task,data)=>{
@@ -756,8 +764,8 @@ test('a plan for this month keeps the month while an explicit month-end boundary
   t.after(() => memory.close());
   const occurredAt = '2023-07-03T10:00:00Z';
   const plans = [
-    ['Transgender conference', "I'm going to a transgender conference this month.", { ref: 'M0001', unit: 'month', offset: 0 }],
-    ['Submit the paperwork', "I'll submit the paperwork by the end of this month.", { ref: 'M0002', unit: 'month', offset: 0, boundary: 'end' }],
+    ['Transgender conference', "I'm going to a transgender conference this month.", { ref: 'M0001', offset: '0month' }],
+    ['Submit the paperwork', "I'll submit the paperwork by the end of this month.", { ref: 'M0002', offset: '0month', boundary: 'end' }],
   ];
   memory.appendEventSources({ scope, events: plans.map(([, content], index) => ({
     ...event(index + 1, 'agent-b', 'Mio', content), occurredAt,

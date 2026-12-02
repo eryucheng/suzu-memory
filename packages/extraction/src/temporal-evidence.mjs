@@ -12,23 +12,28 @@ export const extractionModelCalendarTime = language => ({
     spansRange: { type: 'boolean', description: language === 'en'
       ? 'Use true when the event explicitly spans the entire range. Omit when the day within the range is unknown.'
       : '事件明确贯穿整个区间时填 true。区间内哪天发生还不确定时省略。' },
-    clock: { type: 'string', pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', description: language === 'en'
-      ? 'Use the local 24-hour time HH:mm when the day and clock time are known. Omit when the source only says morning, afternoon, or evening.'
-      : '已确定到具体日且有明确钟点时填写当地 24 小时制 HH:mm。只说早晚或下午时为空。' },
+    clock: { type: 'string', pattern: '^(?:now|(?:[01][0-9]|2[0-3]):[0-5][0-9])$', description: language === 'en'
+      ? 'Use now with ref to take the message timestamp. Use local HH:mm with a date for a stated clock time.'
+      : '用 now 和 ref 取消息时间戳。明确钟点用当地 HH:mm，并填写日期。' },
   },
 });
 
 export function resolveExtractionCalendarTime(value, message, timeZone) {
   if (!message) return null;
+  const { ref: _ref, spansRange, clock, ...calendar } = value;
   const anchor = sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata })
     ? dateKeyInTimeZone(message.timestamp, timeZone) : '';
-  const range = resolveCalendarArguments(anchor, value);
+  if (clock === 'now' && Object.keys(calendar).length === 0) {
+    const start = anchor && zonedInstant(message.timestamp);
+    return start ? { date: anchor, start, sourceRef: message.memoryRef } : null;
+  }
+  const range = resolveCalendarArguments(anchor, calendar, { compact: true });
   if (!range) return null;
   if (range.precision !== 'day') return {
-    range: { ...range, ...(value.spansRange === true ? { spansRange: true } : {}) }, sourceRef: message.memoryRef,
+    range: { ...range, ...(spansRange === true ? { spansRange: true } : {}) }, sourceRef: message.memoryRef,
   };
   const date = range.startDate;
-  const start = instantForLocalClock(date, value.clock, timeZone);
+  const start = instantForLocalClock(date, clock, timeZone);
   return { date, ...(start ? { start } : {}), sourceRef: message.memoryRef };
 }
 

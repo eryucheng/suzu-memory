@@ -30,13 +30,27 @@ function memoryDraft(memories, entities) {
   return { memories, entities };
 }
 
+function restoreSavedCalendarPoint(point) {
+  if (!Number.isInteger(point?.offset) || !['day', 'week', 'month', 'year'].includes(point.unit)) return point;
+  const { unit, offset, ...fields } = point;
+  return { ...fields, offset: `${offset}${unit}` };
+}
+
+function restoreSavedCalendarTime(memory) {
+  const time = restoreSavedCalendarPoint(memory?.time);
+  const through = restoreSavedCalendarPoint(time?.through);
+  if (time === memory?.time && through === time?.through) return memory;
+  return { ...memory, time: { ...time, ...(through && { through }) } };
+}
+
 // Older saved tasks put the candidate directly on the task item.
-function repairCandidate(item) {
+function repairCandidate(item, resumeSavedDrafts) {
   const evidenceSourceRefs = item.evidenceSourceRefs ?? item.candidate?.sourceRefs;
   const stored = item.draft ?? (Object.hasOwn(item, 'rawOutput')
     ? { rebuildFromEvidence: true }
     : memoryDraft([item.candidate], item.entities));
   const { rawOutput, partial, ...draft } = stored;
+  if (resumeSavedDrafts && Array.isArray(draft.memories)) draft.memories = draft.memories.map(restoreSavedCalendarTime);
   return {
     index: item.index,
     evidenceSourceRefs: Array.isArray(evidenceSourceRefs) ? evidenceSourceRefs : [],
@@ -170,7 +184,10 @@ export async function repairExtractionCandidates({ state, generator, repository,
   const declarations = new Map(parseExtractionEntities(state.entities).map(entity => [entity.ref, entity]));
   const entityScope = state.entityScope || extractionEntityScope(sources);
   const alreadyValid = initialMemories.map(acceptedMemory);
-  const candidates = state.candidates.map(repairCandidate).map(item => ({ ...item, draft: mapExtractionDraft(item.draft, null) }));
+  const candidates = state.candidates.map(value => {
+    const item = repairCandidate(value, resumeSavedDrafts);
+    return { ...item, draft: mapExtractionDraft(item.draft, null) };
+  });
   const windowsByIndex = repairSourceWindows(candidates, sources);
   const windowByRef = new Map(sources.map(message => [message.memoryRef, clean(message.archiveWindowId)]));
   const acceptedFingerprints = new Set([...(state.acceptedFingerprints || []), ...alreadyValid.map(memory => memory.fingerprint)]);
