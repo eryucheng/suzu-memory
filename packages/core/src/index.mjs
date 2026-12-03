@@ -1,7 +1,7 @@
 export { ENTITY_KINDS, personNameTerms, normalizedEntityName, entityNameKey, entityNameKeys, entityLabelKey,
   entityLabelMatches, entityLabelOccurs } from './entity-identity.mjs';
 export { KINSHIP_ROLE_ALIASES } from './kinship-roles.mjs';
-export { normalizePersonText, createPersonTextAccessor, slicePersonText, personTextEntityIds,
+export { normalizePersonText, createPersonTextAccessor, slicePersonText, personTextEntityIds, isPersonReference,
   joinPersonText, renderPersonText, encodePersonText, decodePersonText } from './person-text.mjs';
 export { createPersonModelCodec, createMemoryPersonModel, memoryPersonText, personModelTable,
   mergePersonModelTables, personModelRoleLabel, personModelTextInstruction, PERSON_MODEL_TEXT_INSTRUCTION } from './person-model-codec.mjs';

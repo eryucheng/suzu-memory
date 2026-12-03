@@ -130,7 +130,14 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
       refs.set(mention.ref, entity);
     }
     const linked = new Set([...refs.values()].map(entity => entity.id));
-    function bindPerson(role, key, name, ref) {
+    const sourcePeople = new Map();
+    for (const { role, key, name, entityId } of candidate.sourcePeople || []) {
+      const entity = actorEntity(role, key, name, null);
+      if (entity?.id !== entityId) throw new RangeError('Source participant binding changed during extraction.');
+      sourcePeople.set(entity.id, entity);
+      linked.add(entity.id);
+    }
+    function bindPerson(role, key, name, ref, entityId) {
       const declared = refs.get(ref);
       if (declared) {
         const actorKey = 'entity:' + declared.id;
@@ -138,13 +145,13 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
           displayName: name, provenance: 'extraction-entity-reference' });
         return { role: 'other', key: actorKey, entity: declared };
       }
-      const entity = actorEntity(role, key, name, actorWorld);
+      const entity = sourcePeople.get(entityId) || actorEntity(role, key, name, actorWorld);
       if (entity) linked.add(entity.id);
       return { role, key, entity };
     }
-    const subject = bindPerson(candidate.subjectRole, candidate.subjectKey, candidate.subjectName, candidate.subjectEntityRef);
+    const subject = bindPerson(candidate.subjectRole, candidate.subjectKey, candidate.subjectName, candidate.subjectEntityRef, candidate.subjectEntityId);
     const actorRoles = candidate.actorRoles.map(({ entityRef, ...actor }) => {
-      const fixed = bindPerson(actor.actorRole, actor.actorKey, actor.actorName || actor.metadata?.actorName, entityRef);
+      const fixed = bindPerson(actor.actorRole, actor.actorKey, actor.actorName || actor.metadata?.actorName, entityRef, actor.entityId);
       return { ...actor, actorRole: fixed.role, actorKey: fixed.key, ...(fixed.entity && { entityId: fixed.entity.id }) };
     });
     const stateTarget = candidate.stateTarget && { ...candidate.stateTarget };
@@ -153,7 +160,7 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
       const ref = stateTarget[prefix + 'EntityRef'];
       const declared = refs.get(ref);
       const fixed = stateTarget[prefix + 'Role'] === 'world' ? { entity: declared }
-        : bindPerson(stateTarget[prefix + 'Role'], stateTarget[prefix + 'Key'], stateTarget[prefix + 'Name'], ref);
+        : bindPerson(stateTarget[prefix + 'Role'], stateTarget[prefix + 'Key'], stateTarget[prefix + 'Name'], ref, stateTarget[prefix + 'EntityId']);
       delete stateTarget[prefix + 'EntityRef'];
       if (fixed.entity) {
         stateTarget[prefix + 'EntityId'] = fixed.entity.id;

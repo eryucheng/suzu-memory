@@ -6,7 +6,7 @@ import { LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
   extractionRepairModelSchema, readExtractionRepairResponse, decodeExtractionRepairOutput,
   parseExtractionRepairResultEnvelope, parseExtractionEntities, extractionOutputLanguage,
   extractionContextLanguage, createExtractionPersonModel, collectExtractionActors, mapExtractionDraft,
-  relationshipJudgmentGuidance } from '@suzu-memory/extraction';
+  relationshipJudgmentGuidance, formatExtractionEvidence } from '@suzu-memory/extraction';
 import { assertEventSourceExecutionCurrent, DEFAULT_MEMORY_TIME_ZONE, sourceCalendarTimeKnown,
   countModelTokens, fitModelRequestBatch, modelRequestTokenBudget, splitModelRequestItems, modelRequestFailureKind, resolveModelOutput, personModelTable, personModelTextInstruction } from '@suzu-memory/core';
 
@@ -58,6 +58,7 @@ function repairCandidate(item, resumeSavedDrafts) {
     reason: item.reason,
     ...(item.repairField ? { repairField: item.repairField } : {}),
     ...(item.responseFeedback ? { responseFeedback: item.responseFeedback } : {}),
+    ...(item.repairStatus === 'pending' ? { repairStatus: 'pending' } : {}),
     ...(item.acceptedMemories?.length ? { acceptedMemories: item.acceptedMemories } : {}),
   };
 }
@@ -275,6 +276,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
   };
   if (resumeSavedDrafts) {
     for (const item of candidates) {
+      if (item.repairStatus === 'pending') continue;
       const previous = item.draft;
       const error = resolveDraft(item);
       if (error && (previous.memories?.length || item.draft !== previous)) item.reason = clean(error.message);
@@ -308,24 +310,29 @@ export async function repairExtractionCandidates({ state, generator, repository,
         ...(acceptedMemories.length ? { acceptedMemories } : {}),
         ...(item.responseFeedback ? { responseFeedback: item.responseFeedback } : {}) };
     });
+    const sourceMessages = messages.map(message => sourceMessage(message, personModel, actors, { includeWindow: multipleWindows }));
+    const input = { outputLanguage: extractionOutputLanguage(language),
+      timeZone, memoryOwner: personModel.reference(actors.find(person => person.actorRole === 'agent')) || '',
+      ...(inputEntities.size ? { entities: [...inputEntities.values()] } : {}),
+      candidates: drafts,
+      sourceMessages,
+      ...(contextWindows.length ? { contextWindows: contextWindows.map(window => ({
+        ...(multipleWindows ? { window: window.label } : {}),
+        previousContextMessages: window.previousContextMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
+        continuationGuidanceMessages: window.continuationGuidanceMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
+      })) } : {}),
+      ...personModelTable(personModel),
+      ...(sameNameCandidates.length && { sameNameCandidates }),
+      ...(relationshipCandidates.length && { relationshipCandidates }),
+    };
     return { messages, contextWindows, actors, personModel,
       estimatedOutputTokens: 32 + drafts.reduce((total, { draft, repairField }) => total
         + (repairField ? 96 : Math.max(384, countModelTokens(JSON.stringify(draft)) + 128)), 0),
       request: {
-        input: JSON.stringify({ outputLanguage: extractionOutputLanguage(language),
-          timeZone, memoryOwner: personModel.reference(actors.find(person => person.actorRole === 'agent')) || '',
-          ...(inputEntities.size ? { entities: [...inputEntities.values()] } : {}),
-          candidates: drafts,
-          sourceMessages: messages.map(message => sourceMessage(message, personModel, actors, { includeWindow: multipleWindows })),
-          ...(contextWindows.length ? { contextWindows: contextWindows.map(window => ({
-            ...(multipleWindows ? { window: window.label } : {}),
-            previousContextMessages: window.previousContextMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
-            continuationGuidanceMessages: window.continuationGuidanceMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
-          })) } : {}),
-          ...personModelTable(personModel),
-          ...(sameNameCandidates.length && { sameNameCandidates }),
-          ...(relationshipCandidates.length && { relationshipCandidates }),
-        }),
+        input: JSON.stringify(input),
+        ...(!evidenceOnly && { modelInput: JSON.stringify({ ...input, sourceMessages: sourceMessages.map(message => ({
+          ...message, text: formatExtractionEvidence(message.text, message.ref),
+        })) }) }),
         promptLanguage: language,
         systemPrompt: (evidenceOnly ? [
           instruction('为每个 candidateIndex 从 sourceMessages 选出支持整条记忆的原话编号，返回 repaired 和 sourceRefs。只返回编号，不重写记忆或补充事实。',
@@ -362,8 +369,10 @@ export async function repairExtractionCandidates({ state, generator, repository,
           sameNameCandidates.length && instruction('按 sameNameCandidates 对应的原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。',
             'Use the evidence and relationships for sameNameCandidates to choose a P reference. If uncertain, keep the literal name in prose and use name in the person field.'),
           state.requireRelationshipJudgment && relationshipJudgmentGuidance(language),
-          instruction('同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 抄姓名或称谓。正文用该姓名或称谓，结构化人物字段用 E 编号。',
-            'Reuse E references from entities in the same window. Cite where a new person’s name or form of address appears and copy it into quote. Use the literal name in prose and the E reference in structured fields.'),
+          instruction('people 内的 P 编号沿用原话所属世界的人物。现实对话里的梦境、假设和故事按叙事世界记录，其中出现的现实发言者仍用其来源 P 编号；故事中新角色按原话声明。',
+            'Use P references for the people in the source world. Keep the world of a dream, hypothetical, or story told in real dialogue. Use source P references for the real participants, and declare new characters from the quoted evidence.'),
+          instruction('同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 逐字抄写。重名或重复出现时，用 M0042.2 这样的片段编号及包含姓名或称谓的唯一短引文。正文用姓名或称谓，结构化人物字段用 E 编号。',
+            'Reuse E references from entities in the same window. Cite the source of a new person’s name or form of address and quote it verbatim. For repeated names or forms of address, use a fragment such as M0042.2 with a unique short quotation containing the name. Use the name in prose and the E reference in structured person fields.'),
           contextWindows.length && instruction('使用只读的 contextWindows 理解指代。', 'Use contextWindows to resolve references.'),
         ]).filter(Boolean).join('\n'),
         schema: LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
@@ -473,6 +482,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
         continue;
       }
       if (envelope.status === 'pending') {
+        item.repairStatus = 'pending';
         recordCandidateFailure(item, envelope.reason);
         continue;
       }
@@ -498,6 +508,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
         item.draft = nextRepairDraft(item, envelope.memories, output.entities, inputEntities);
       }
       delete item.responseFeedback;
+      delete item.repairStatus;
       const error = resolveDraft(item, previousDraft, { actors, personModel });
       if (error) recordCandidateFailure(item, clean(error.message),
         error.code === 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' ? 'responseFeedback' : 'reason');

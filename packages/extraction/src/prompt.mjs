@@ -17,7 +17,7 @@ import {
   REALITY_STATES,
   REVISION_ACTIONS,
   TEMPORAL_STATES,
-  entityNameKey, personRoleCode, KINSHIP_ROLE_ALIASES, personModelTable, extractedMemoryWorld,
+  entityNameKey, personRoleCode, KINSHIP_ROLE_ALIASES, personModelTable, extractedMemoryWorld, isPersonReference,
   isMemoryKindAllowedForStateFamily,
   isStatefulMemoryKind,
   timestampInTimeZone, sourceCalendarTimeKnown, detectTextLanguage,
@@ -272,7 +272,8 @@ const extractionSchema = { ...objectSchema({
     classification: { type: 'object', description: description('按 category 对应的分支填写类型、稳定键、命题和目标对象。',
       'Use the branch for category to set the type, stable key, proposition, and target.'), anyOf: classificationBranches },
     entityRefs: { type: ['array', 'null'], items: { type: 'string', pattern: '^E[1-9][0-9]*$' },
-      description: description('本条明确涉及的实体编号。', 'References for entities explicitly involved in this entry.') },
+      description: description('仅填本次 entities 中已声明的 E 编号。已列入 people 的人物用结构化人物字段或正文人物引用。无额外实体填空数组或 null。',
+        'List only E references declared in entities for this extraction. Use structured person fields or prose person references for people in the people table. Use an empty array or null when there are no additional entities.') },
     subject,
     actors: { type: 'array', description: description('有直接证据的人物角色；无法确定的条目省略。',
       'Include roles with direct evidence and omit uncertain entries.'), items: objectSchema({
@@ -375,7 +376,6 @@ function applyDescriptions(properties, notes, language) {
 }
 
 function describeInitialClassification(classification, person, language) {
-  delete classification.description;
   for (const { properties } of classification.anyOf) {
     const categories = properties.category.enum;
     const notes = categories.filter(category => initialCategoryNotes[category]);
@@ -425,11 +425,13 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
   const { entities, memories } = schema.properties;
   const entity = entities.items.properties;
   entity.evidence.properties.sourceRef = { ...EXTRACTION_MODEL_SOURCE_REFERENCE, title: 'SourceRef' };
-  entity.evidence.properties.quote.description = description('同一字面措辞填入 name 或 aliases。',
-    'Use this exact wording in name or aliases.')[language];
+  entity.evidence.properties.quote.description = description('逐字抄姓名或称谓。重复时用片段编号和包含该姓名或称谓的唯一短引文。',
+    'Copy the name or form of address verbatim. When it repeats, cite a fragment and quote a unique short phrase containing the name or form of address.')[language];
   const item = memories.items;
   const { classification, subject, sourceRefs: _sourceRefs, ...fields } = item.properties;
   item.properties = { classification, subject, evidence: localizeSchema(EXTRACTION_MODEL_EVIDENCE, language), ...fields };
+  classification.description = description('category 从本契约的记忆类别枚举中选择。输入 relationships 的关系词（如 support）只用于理解人物关系。',
+    'Choose category from the memory category enum. Input relationships labels such as support describe relationships between people.')[language];
   item.required = item.required.map(field => field === 'sourceRefs' ? 'evidence' : field);
   const [calendar, date, unknown] = fields.time.anyOf;
   fields.time.anyOf = [calendar, date, unknown];
@@ -452,7 +454,6 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
     evidence: description('先列核心证据，再列其他支持消息。', 'Primary evidence first, then other supporting messages.'),
     title: null,
     content: description('title 和 content 中用 ⟦P1⟧ 指称人物表中的人。', 'Use ⟦P1⟧ for listed people in title and content.'),
-    entityRefs: null,
     actors: null,
     reality: description('创作交流为 real，作品情节为 fictional，梦境为 dream。', 'real for creating or discussing a work, fictional for its events, dream for dream events.'),
     evidenceMode: description('explicit 原文明示，observed 直接观察，inferred 基于证据推断。', 'explicit = stated, observed = directly observed, inferred = reversible inference.'),
@@ -957,8 +958,9 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
       }
     }
     const entityRefs = candidate.entityRefs ?? [];
-    if (!Array.isArray(entityRefs) || entityRefs.some(ref => typeof ref !== 'string' || !getEntity(ref))) {
-      throw new Error(say(`${path}.entityRefs 无效。`, `${path}.entityRefs contains an invalid entity reference.`));
+    const invalidEntityRefs = () => new Error(say(`${path}.entityRefs 无效。`, `${path}.entityRefs contains an invalid entity reference.`));
+    if (!Array.isArray(entityRefs) || entityRefs.some(ref => typeof ref !== 'string' || !isPersonReference(ref) && !getEntity(ref))) {
+      throw invalidEntityRefs();
     }
     const inspectRef = (entry, requireActor) => {
       if (entry?.ref?.startsWith('P') && context.personModel) {
@@ -1001,24 +1003,34 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
         }
       }
     }
-    if (context.personModel && messagesByRef) {
-      const codec = context.personModel.scope(candidate, candidate.sourceRefs.map(ref => messagesByRef.get(ref)));
-      const people = [candidate.subject, ...candidate.actors.map(actor => actor.person),
-        ...Object.values(classification.target || {})];
+    const evidence = candidate.sourceRefs.map(ref => messagesByRef?.get(ref)).filter(Boolean);
+    const codec = context.personModel && messagesByRef && context.personModel.scope(candidate, evidence);
+    const participants = [candidate.subject, ...candidate.actors.map(actor => actor.person)];
+    if (codec) {
+      const people = [...participants, ...Object.values(classification.target || {})];
       for (const entry of people) if (entry?.ref?.startsWith('P')) codec.decodeEntity(entry.ref);
+    }
+    const redundantPeople = entityRefs.filter(isPersonReference);
+    if (redundantPeople.length) {
+      if (!codec) throw invalidEntityRefs();
+      const named = new Set(participants.filter(entry => isPersonReference(entry.ref)).map(entry => codec.decodeEntity(entry.ref)));
+      for (const field of ['title', 'content']) {
+        for (const span of codec.decodeText(candidate[field]).personSpans) named.add(span.entity_id);
+      }
+      if (redundantPeople.some(ref => !named.has(context.personModel.entityId(ref)))) throw invalidEntityRefs();
     }
     const time = sourcedExtractionTime(candidate.time, timeZone, { kind, temporalState: candidate.temporalState, sourceRefs: candidate.sourceRefs },
       messagesByRef && (ref => messagesByRef.get(ref)));
     const source = messagesByRef?.get(candidate.sourceRefs[0]);
     const reality = candidate.reality === 'dream' ? 'dream' : extractedMemoryWorld(candidate, source).reality;
-    return { ...candidate, reality, ...(candidate.entityRefs != null ? { entityRefs: [...new Set(entityRefs)] } : {}), title: clean(candidate.title), content: clean(candidate.content), time,
-      sourceRefs: [...new Set(candidate.sourceRefs)] };
+    const memory = { ...candidate, reality, ...(candidate.entityRefs != null ? { entityRefs: [...new Set(entityRefs.filter(ref => !isPersonReference(ref)))] } : {}),
+      title: clean(candidate.title), content: clean(candidate.content), time, sourceRefs: [...new Set(candidate.sourceRefs)] };
+    return normalizeMemory ? normalizeMemory(memory, evidence, codec) : memory;
   };
   const memories = [];
   for (const [index, candidate] of parsed.memories.entries()) {
     try {
-      const memory = parseMemory(candidate, index);
-      const normalized = normalizeMemory ? normalizeMemory(memory, index) : memory;
+      const normalized = parseMemory(candidate, index);
       if (normalized) memories.push(normalized);
     } catch (error) {
       if (!failures) throw error;
@@ -1151,14 +1163,15 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef) {
     }
     return resolveExtractionActor({ ref: person.ref, name: person.name }, context);
   }
-  return candidate => {
-    const evidence = candidate.sourceRefs.map(ref => messagesByRef?.get(ref)).filter(Boolean);
+  return (candidate, evidence, codec) => {
     const model = context.personModel;
-    const codec = model?.scope(candidate, evidence);
-    const mentions = extractionEntityReferences(candidate).map(ref => declarations.get(ref)).filter(Boolean).map(declaration =>
+    const referenced = extractionEntityReferences(candidate).map(ref => declarations.get(ref)).filter(Boolean);
+    const people = referenced.filter(entity => PERSONAL_ENTITY_KINDS.has(entity.kind));
+    const mentions = referenced.map(declaration =>
       PERSONAL_ENTITY_KINDS.has(declaration.kind) && messagesByRef
         ? anchorExtractionPerson(declaration, { candidate, sources: evidence,
-          findMessage: ref => messagesByRef.get(ref), personModel: model, agentId: context.agentId })
+          findMessage: ref => messagesByRef.get(ref), personModel: model, agentId: context.agentId,
+          declarations: people })
         : declaration);
     const title = extractionPersonText(candidate.title, codec, mentions);
     const content = extractionPersonText(candidate.content, codec, mentions);
@@ -1190,6 +1203,7 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef) {
     return { kind, title: title.text, content: content.text,
       ...((title.personSpans.length || content.personSpans.length) && { personSpans: { title: title.personSpans, content: content.personSpans } }),
       ...(holder.entityId && { subjectEntityId: holder.entityId }),
+      ...(codec?.sourcePeople?.size && { sourcePeople: [...codec.sourcePeople.values()] }),
       subjectRole: holder.role, subjectName: holder.name, subjectKey: holder.key, subjectIdentityStatus: holder.status,
       ...(holder.entity ? { subjectEntityRef: holder.entity.ref } : {}),
       actorRoles: candidate.actors.map(actor => { const person = identity(actor.person, true);

@@ -43,10 +43,10 @@ function splitEvidenceFragments(text) {
 
 /** Add addresses to the model's view. Stored text retains its original spelling and spacing. */
 export function formatExtractionEvidence(text, sourceRef, references) {
-  references.set(sourceRef, sourceRef);
+  references?.set(sourceRef, sourceRef);
   return splitEvidenceFragments(text).map((fragment, index) => {
     const ordinal = index + 1;
-    references.set(sourceRef + '.' + ordinal, sourceRef);
+    references?.set(sourceRef + '.' + ordinal, sourceRef);
     return '〔' + ordinal + '〕' + fragment;
   }).join('');
 }

@@ -30,7 +30,7 @@ import {
 import { generateCompanionEventBatch, retryCompanionExtractionRepair } from "../src/processing-stages.mjs";
 import { repairExtractionCandidates, selectCurrentRepairCandidates } from "../src/extraction-repair.mjs";
 import * as processingStages from '../src/processing-stages.mjs';
-import { archiveLongTermEvidence, fallbackStateAnalysisToProvisionalReview } from "@suzu-memory/extraction";
+import { archiveLongTermEvidence, buildLongTermExtractionInput, fallbackStateAnalysisToProvisionalReview, mapExtractionDraft } from "@suzu-memory/extraction";
 import { calculateCost, withUsageRecorder } from '@suzu-memory/usage-ledger';
 
 const AGENT_ID = "companion-test";
@@ -40,6 +40,40 @@ const IDENTITY = Object.freeze({
   companionName: "Companion",
   primaryUserId: "user",
   primaryUserName: "User",
+});
+
+test('pending repair stays pending on resume and a corrected reply uses the shared evidence and entity contracts', async () => {
+  const text = '我梦见小雨拿来了一张车票。后来，小雨把车票放在门口。';
+  const built = buildLongTermExtractionInput({ identity: { ...IDENTITY, agentId: AGENT_ID }, messages: [{ id: 'dream',
+    role: 'user', speaker: 'User', text, timestamp: '2026-06-25T09:00:00Z', worldId: 'home', worldFrame: 'relational' }] });
+  const draft = { memories: [{ title: '梦里的车票', content: '⟦P2⟧梦见小雨把车票放在门口。',
+    classification: { category: 'event' }, subject: { ref: 'P2' }, actors: [{ role: 'participant', person: { ref: 'E1' } }],
+    reality: 'dream', evidenceMode: 'explicit', temporalState: 'completed', confidence: 1, importance: 0.7,
+    sourceRefs: ['M0001'], entityRefs: ['P2'] }], entities: [{ ref: 'E1', kind: 'person', name: '小雨', aliases: [],
+    evidence: { sourceRef: 'M0001', quote: '小雨' } }] };
+  const state = { agentId: AGENT_ID, messages: built.messages, participants: built.participants,
+    candidates: [{ index: 0, draft: mapExtractionDraft(draft, built.personModel), evidenceSourceRefs: ['M0001'], reason: 'Check the dream evidence.' }] };
+  const pending = await repairExtractionCandidates({ state, generator: async () => ({
+    output: { results: [{ candidateIndex: 0, status: 'pending', reason: 'Still checking the source.' }] },
+  }) });
+  assert.equal(pending.recoveredCount, 0);
+  let calls = 0;
+  const resumed = await repairExtractionCandidates({ state: pending.state, resumeSavedDrafts: true, generator: async request => {
+    calls++;
+    const input = JSON.parse(request.input);
+    assert.equal(input.sourceMessages[0].text, text);
+    assert.match(JSON.parse(request.modelInput).sourceMessages[0].text, /〔3〕小雨把车票放在门口/u);
+    assert.match(request.systemPrompt, /M0042\.2/u);
+    const repaired = input.candidates[0].draft;
+    const [person] = repaired.entities;
+    return { output: { entities: [{ ...person, evidence: { sourceRef: 'M0001.3', quote: '小雨把车票放在门口' } }],
+      results: [{ candidateIndex: 0, status: 'repaired', memories: repaired.memories }] } };
+  } });
+  assert.equal(calls, 1);
+  assert.equal(resumed.state, null);
+  assert.equal(resumed.memories[0].reality, 'dream');
+  assert.equal(resumed.memories[0].entityMentions[0].evidence.start_utf16, text.lastIndexOf('小雨'));
+  assert.match(resumed.memories[0].content, /^User梦见小雨/u);
 });
 
 function event(overrides = {}) {

@@ -44,4 +44,5 @@ export { LONG_TERM_EXTRACTION_REPAIR_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_MODEL_S
 export { createExtractionEntityBinder } from './entity-bindings.mjs';
 
 export { createExtractionPersonModel, mapExtractionDraft } from './person-model.mjs';
+export { formatExtractionEvidence } from './evidence-references.mjs';
 export { RELATIONSHIP_JUDGMENT_GUIDANCE, relationshipJudgmentGuidance } from './relationship-judgment.mjs';
