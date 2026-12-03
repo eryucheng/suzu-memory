@@ -2,7 +2,7 @@ import { extractionModelFixture } from '../../../test/support/extraction-fixture
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MemoryRepository, openMemoryDatabase, resolveCalendarExpression } from '@suzu-memory/core';
-import { archiveLongTermEvidence, buildLongTermExtractionInput, normalizeGeneratedLongTermExtraction,
+import { archiveLongTermEvidence, buildLongTermExtractionInput, buildLongTermExtractionRequest, normalizeGeneratedLongTermExtraction,
   parseGeneratedExtractionRepair } from '../src/index.mjs';
 
 const timestamp = '2023-08-23T07:31:00.000Z';
@@ -70,6 +70,44 @@ test('the source date and the exact moment of sending have different stored prec
     timestamp: sentAt, sourceMetadata: { sourceTimeKnown: false },
   })] });
   assert.equal(extractWithTime(unknown, { ref: 'M0001', clock: 'now' }).eventStart, '');
+});
+
+test('extraction resolves the previous weekday from a Sunday message', () => {
+  for (const [text, timestamp, previousWeekday, expected] of [
+    ['Last Friday at dance class with a group of friends I felt it.', '2023-07-23T10:46:00.005Z', 5, '2023-07-21'],
+    ['My son had an accident last Tuesday.', '2023-12-17T10:48:00.002Z', 2, '2023-12-12'],
+    ['On Friday, I got great news.', '2024-01-07T09:24:00.000Z', 5, '2024-01-05'],
+  ]) {
+    const { built, request } = buildLongTermExtractionRequest({ messages: [message(text, { timestamp })] });
+    assert.match(built.modelInput, / \(Sun\)\]/u);
+    const { properties } = request.modelSchema.properties.memories.items.properties.time.anyOf[0];
+    assert.equal(properties.previousWeekday.type, 'integer');
+    const time = { ref: 'M0001.1', previousWeekday };
+    const event = extractWithTime(built, time, ['M0001.1']);
+    assert.equal(event.eventDate, expected, text);
+    assert.equal(event.eventTimeSourceRef, 'M0001');
+    const legacy = extractWithTime(built, { ref: 'M0001.1', offset: '-1week', weekday: previousWeekday }, ['M0001.1']);
+    assert.equal(legacy.eventDate, ({ '2023-07-21': '2023-07-14', '2023-12-12': '2023-12-05',
+      '2024-01-05': '2023-12-29' })[expected]);
+  }
+});
+
+test('extraction keeps the full most recently completed summer relative to the source', () => {
+  const { built, request } = buildLongTermExtractionRequest({ messages: [message('I organized a basketball camp last summer.', {
+    timestamp: '2023-12-26T07:35:00.022Z',
+  })] });
+  const { properties } = request.modelSchema.properties.memories.items.properties.time.anyOf[0];
+  assert.ok(properties.season.enum.includes('summer') && properties.seasonOrder.enum.includes('last'));
+  const time = { ref: 'M0001', season: 'summer', seasonOrder: 'last' };
+  const event = extractWithTime(built, time);
+  assert.equal(event.eventDate, '');
+  assert.deepEqual(event.eventTimeRange, { startDate: '2023-06-01', endDate: '2023-08-31', precision: 'range' });
+  assert.equal(event.eventTimeSourceRef, 'M0001');
+
+  const unknown = buildLongTermExtractionInput({ messages: [message('I organized a basketball camp last summer.', {
+    sourceMetadata: { sourceTimeKnown: false },
+  })] });
+  assert.equal(extractWithTime(unknown, time).eventTimeRange, undefined);
 });
 
 test('local clock resolution uses the event day’s offset and keeps the date for a skipped clock time', () => {

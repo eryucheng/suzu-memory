@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { calendarDateKey, dateKeyInTimeZone, isValidCalendarDate, resolveCalendarArguments, timestampInTimeZone } from '../src/index.mjs';
+import { calendarDateKey, dateKeyInTimeZone, isValidCalendarDate, resolveCalendarArguments, resolveCalendarExpression, timestampInTimeZone } from '../src/index.mjs';
 
 test('calendar formatting preserves instants with explicit fractional-hour and date-line offsets', () => {
   const value = '2026-12-31T23:30:00.123Z';
@@ -53,4 +53,28 @@ test('relative Wednesday uses the supplied calendar week offset', () => {
   const wednesday = { unit: 'week', weekday: 3, date: null, month: null, day: null };
   assert.equal(resolveCalendarArguments(anchor, { ...wednesday, offset: 0 }).startDate, '2026-06-24');
   assert.equal(resolveCalendarArguments(anchor, { ...wednesday, offset: 1 }).startDate, '2026-07-01');
+});
+
+test('named calendar arguments agree with natural-language resolution at weekday and season boundaries', () => {
+  for (const [anchor, args, expression, startDate, endDate = startDate] of [
+    ['2023-07-21', { previousWeekday: 5 }, 'last Friday', '2023-07-14'],
+    ['2023-07-24', { previousWeekday: 5 }, 'last Friday', '2023-07-21'],
+    ['2023-08-31', { season: 'summer', seasonOrder: 'last' }, 'last summer', '2022-06-01', '2022-08-31'],
+    ['2023-09-01', { season: 'summer', seasonOrder: 'last' }, 'last summer', '2023-06-01', '2023-08-31'],
+    ['2024-01-15', { season: 'winter', seasonOrder: 'last' }, 'last winter', '2022-12-01', '2023-02-28'],
+    ['2024-03-01', { season: 'winter', seasonOrder: 'last' }, 'last winter', '2023-12-01', '2024-02-29'],
+    ['2024-09-01', { season: 'autumn', seasonOrder: 'this' }, 'this fall', '2024-09-01', '2024-11-30'],
+    ['2024-09-01', { season: 'autumn', seasonOrder: 'next' }, 'next fall', '2025-09-01', '2025-11-30'],
+  ]) {
+    const resolved = resolveCalendarArguments(anchor, args, { compact: true });
+    assert.deepEqual(resolved, { startDate, endDate, precision: startDate === endDate ? 'day' : 'range' });
+    assert.deepEqual(resolveCalendarExpression(expression, anchor, 'UTC').coreWindow, { startDate, endDate });
+  }
+  const anchor = '2023-12-26', summer = { season: 'summer', seasonOrder: 'last' };
+  assert.deepEqual(resolveCalendarArguments(anchor, { ...summer, boundary: 'end', through: { previousWeekday: 5 } },
+    { compact: true }), { startDate: '2023-08-31', endDate: '2023-12-22', precision: 'range' });
+  for (const args of [{ previousWeekday: 0 }, { previousWeekday: 5, offset: '-1week' }, { season: 'summer' },
+    { seasonOrder: 'last' }, { ...summer, date: '2023-06' }, { ...summer, previousWeekday: 5 }]) {
+    assert.equal(resolveCalendarArguments(anchor, args, { compact: true }), null);
+  }
 });

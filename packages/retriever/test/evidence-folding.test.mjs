@@ -59,6 +59,7 @@ test('complete quotations replace the derived body and keep the event week and a
   assert.doesNotMatch(result.context, /began the week after the storm/u);
   const dated = result.records.find(record => record.memoryId === 'dated-quote');
   assert.match(dated.text, /\[Fictional\] Riverside cleanup \[Event week: 2026-06-22 to 2026-06-28\]/u);
+  assert.match(dated.text, /Source message date: 2026-07-03/u);
   assert.match(dated.text, /Reason for the decision \(Volunteer response\): Robin organized/u);
   assert.doesNotMatch(result.records.find(record => record.memoryId === 'first-quote').text, /Event week/u);
   const anchored = await search(query, { world, options, anchorMemoryIds: ['cleanup'] });
@@ -139,4 +140,29 @@ test('same-world derived subsets share the superset slot and refill with indepen
   assert.match(superset.text, /Event date: 2026-06-22/u);
   assert.match(superset.text, /north and south reading rooms/u);
   assert.doesNotMatch(result.context, /Archive catalog of north records/u);
+});
+
+test('an episode displays each folded event range together with its own source message date', async t => {
+  const { repository, source, add, search } = fixture(t);
+  for (const [id, occurredAt, startDate, endDate] of [
+    ['coco', '2023-08-10T16:10:00Z', '2023-07-24', '2023-07-30'],
+    ['shadow', '2023-08-13T07:14:00Z', '2023-07-31', '2023-08-06'],
+  ]) {
+    const anchor = source(id, `Puppy adoptions: Lin described adopting ${id}.`, { occurredAt });
+    add(`${id}-event`, `Puppy adoptions: Lin adopted ${id}.`, [anchor],
+      { title: id, metadata: { eventTimeSourceId: anchor, eventTimeRange: { startDate, endDate, precision: 'week' } } });
+  }
+  add('adoption-episode', 'Puppy adoptions brought Coco and Shadow to Lin’s home.', [],
+    { kind: 'episode', title: 'Puppy adoptions' });
+  const members = ['coco-event', 'shadow-event'];
+  for (const id of members) repository.upsertEdge({ agentId, relation: 'part_of_episode', fromMemoryId: id,
+    toMemoryId: 'adoption-episode' });
+  repository.updateStructureSummary({ agentId, memoryId: 'adoption-episode', title: 'Puppy adoptions',
+    content: 'Puppy adoptions brought Coco and Shadow to Lin’s home.', sourceMemoryIds: members });
+  const result = await search('puppy adoptions', { anchorMemoryIds: ['adoption-episode'],
+    options: { maximumContextMemories: 3 } });
+  assert.deepEqual(result.records.map(record => record.memoryId), ['adoption-episode']);
+  const [{ text }] = result.records;
+  assert.match(text, /coco \[Event week: 2023-07-24 to 2023-07-30\]\nSource message date: 2023-08-11/u);
+  assert.match(text, /shadow \[Event week: 2023-07-31 to 2023-08-06\]\nSource message date: 2023-08-13/u);
 });
