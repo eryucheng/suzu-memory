@@ -57,8 +57,8 @@ export function boundedText(value, maximum) {
   return `${text.slice(0, Math.max(1, maximum - 1)).trimEnd()}…`;
 }
 
-function sanitizeRecallText(value) {
-  if (!value.personSpans.length) return boundedText(value.text, Infinity);
+export function sanitizeRecallText(value) {
+  if (!value.personSpans.length) return { text: boundedText(value.text, Infinity), personSpans: [] };
   const replacements = /<system-reminder>[\s\S]*?<\/system-reminder>|<local-command-(?:caveat|stdout)>[\s\S]*?<\/local-command-(?:caveat|stdout)>|[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]|^[^\S\r\n]*NO_REPLY[^\S\r\n]*$|\r(?=\n)/gimu;
   const { text, personSpans } = value;
   const edits = [...text.matchAll(replacements)].map(match => ({ start: match.index, end: match.index + match[0].length }));

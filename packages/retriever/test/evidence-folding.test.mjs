@@ -130,16 +130,19 @@ test('same-world derived subsets share the superset slot and refill with indepen
   const b = source('south', 'Archive catalog includes south records.');
   const fresh = source('independent', 'Archive catalog can be browsed offline.');
   add('subset', 'Archive catalog of north records.', [a], { title: 'Archive catalog', eventDate: '2026-06-22' });
-  add('superset', 'Archive catalog covers records from the north and south reading rooms.', [a, b], { title: 'Archive catalog' });
+  add('superset', 'Archive catalog of north records. The catalog also covers the south reading room.', [a, b],
+    { title: 'Archive catalog' });
   add('another-world', 'Archive catalog is incomplete in the version of the story.', [a],
     { ...story, reality: 'fictional', title: 'Archive catalog' });
   add('additional', 'The catalog for the archive can be browsed offline.', [fresh]);
   const result = await search('archive catalog', { options: { maximumContextMemories: 3 } });
+  assert.ok(result.graph.contextSelection.decisions.some(decision => decision.memoryIds.includes('subset')));
+  assert.deepEqual(result.graph.contextSelection.evidenceFolds, [{ memoryId: 'subset', recipientId: 'superset' }]);
   assert.deepEqual(new Set(result.records.map(record => record.memoryId)), new Set(['superset', 'another-world', 'additional']));
   const superset = result.records.find(record => record.memoryId === 'superset');
   assert.match(superset.text, /Event date: 2026-06-22/u);
-  assert.match(superset.text, /north and south reading rooms/u);
-  assert.doesNotMatch(result.context, /Archive catalog of north records/u);
+  assert.match(superset.text, /south reading room/u);
+  assert.equal(result.context.match(/Archive catalog of north records/gu)?.length, 1);
 });
 
 test('an episode displays each folded event range together with its own source message date', async t => {
@@ -152,17 +155,87 @@ test('an episode displays each folded event range together with its own source m
     add(`${id}-event`, `Puppy adoptions: Lin adopted ${id}.`, [anchor],
       { title: id, metadata: { eventTimeSourceId: anchor, eventTimeRange: { startDate, endDate, precision: 'week' } } });
   }
-  add('adoption-episode', 'Puppy adoptions brought Coco and Shadow to Lin’s home.', [],
-    { kind: 'episode', title: 'Puppy adoptions' });
+  const content = 'Puppy adoptions: Lin adopted coco. Puppy adoptions: Lin adopted shadow.';
+  add('adoption-episode', content, [], { kind: 'episode', title: 'Puppy adoptions' });
   const members = ['coco-event', 'shadow-event'];
   for (const id of members) repository.upsertEdge({ agentId, relation: 'part_of_episode', fromMemoryId: id,
     toMemoryId: 'adoption-episode' });
   repository.updateStructureSummary({ agentId, memoryId: 'adoption-episode', title: 'Puppy adoptions',
-    content: 'Puppy adoptions brought Coco and Shadow to Lin’s home.', sourceMemoryIds: members });
+    content, sourceMemoryIds: members });
   const result = await search('puppy adoptions', { anchorMemoryIds: ['adoption-episode'],
     options: { maximumContextMemories: 3 } });
   assert.deepEqual(result.records.map(record => record.memoryId), ['adoption-episode']);
   const [{ text }] = result.records;
   assert.match(text, /coco \[Event week: 2023-07-24 to 2023-07-30\]\nSource message date: 2023-08-11/u);
   assert.match(text, /shadow \[Event week: 2023-07-31 to 2023-08-06\]\nSource message date: 2023-08-13/u);
+});
+
+test('a rolling episode cannot replace a selected duration it omits or contradicts', async t => {
+  for (const summary of ['那段时间她经常走路回家。', '她第一次走路回家用了四十分钟。']) {
+    await t.test(summary, async t => {
+      const { repository, source, add, search } = fixture(t);
+      const fact = '她第一次走路回家用了快一个钟头。';
+      const anchor = source('walk', fact);
+      add('walk', fact, [anchor], { title: '走路回家', eventDate: '2026-07-03' });
+      add('episode', summary, [], { kind: 'episode', title: '通勤记录' });
+      repository.updateStructureSummary({ agentId, memoryId: 'episode', title: '通勤记录',
+        content: summary, sourceMemoryIds: ['walk'] });
+
+      const result = await search('走路回家', { options: { language: 'zh', maximumContextMemories: 2 } });
+      assert.deepEqual(result.graph.contextSelection.decisions[0].memoryIds, ['walk']);
+      assert.deepEqual(result.graph.contextSelection.evidenceFolds ?? [], []);
+      const record = result.records.find(record => record.memoryId === 'walk');
+      assert.match(record.text, /记忆编号：walk[\s\S]*她第一次走路回家用了快一个钟头。/u);
+      assert.ok(result.records.find(record => record.memoryId === 'episode').text.includes(summary));
+    });
+  }
+});
+
+test('a broad topic leaves selected naming exceptions and changes of byline in the delivered records', async t => {
+  const { repository, source, add, search } = fixture(t);
+  const facts = [
+    ['deadline', '截稿日称呼例外', '截稿日仍叫秦渡，不叫先生。'],
+    ['byline', '节目单署名变更', '节目单署名由秦渡改为沈砚，海报不改。'],
+  ];
+  for (const [id, title, fact] of facts) add(id, fact, [source(id, fact)], { title });
+  const summary = '截稿日的称呼和节目单的署名各有约定。平时可以称先生。';
+  add('topic', summary, [], { kind: 'topic', title: '称呼与署名约定' });
+  repository.updateStructureSummary({ agentId, memoryId: 'topic', title: '称呼与署名约定',
+    content: summary, sourceMemoryIds: facts.map(([id]) => id) });
+
+  for (const [id, query, fact] of facts) {
+    const result = await search(query, { options: { language: 'zh', maximumContextMemories: 3 } });
+    assert.deepEqual(result.graph.contextSelection.decisions[0].memoryIds, [id]);
+    assert.ok(!result.graph.contextSelection.evidenceFolds?.some(fold => fold.memoryId === id));
+    assert.ok(result.records.find(record => record.memoryId === id).text.includes(fact));
+  }
+});
+
+test('identical names attached to distinct people do not establish summary coverage', async t => {
+  const { repository, source, add, search } = fixture(t);
+  const fact = '小祝的包裹送到街角便利店。';
+  const anchor = source('parcel', fact);
+  const people = ['customer', 'clerk'].map(key => {
+    const person = repository.upsertEntity({ agentId, kind: 'person', canonicalName: '小祝', identityKey: key });
+    repository.bindActorEntity({ agentId, actorRole: 'user', actorKey: key, entityId: person.id, displayName: '小祝' });
+    return person;
+  });
+  const statement = (person, prefix = '') => ({ text: prefix + fact,
+    personSpans: [{ start_utf16: prefix.length, end_utf16: prefix.length + 2, entity_id: person.id }] });
+  add('parcel', statement(people[0]), [anchor], { title: '街角便利店' });
+  const summary = statement(people[1], '记录了两次取件。');
+  add('episode', summary, [], { kind: 'episode', title: '取件记录' });
+  repository.updateStructureSummary({ agentId, memoryId: 'episode', title: '取件记录',
+    content: summary, sourceMemoryIds: ['parcel'] });
+
+  assert.notEqual(people[0].id, people[1].id);
+  const memory = { agentId, withRepository: read => read(repository),
+    search: (query, { options }) => search(query, { options }) };
+  const session = createMemorySearchSession({ memory, language: 'zh', maximumContextMemories: 2 });
+  t.after(() => session.close());
+  const result = await session.execute({ query: '街角便利店' });
+  assert.deepEqual(new Set(result.memoryIds), new Set(['parcel', 'episode']));
+  const references = [...result.text.matchAll(/⟦(P\d+)⟧的包裹送到街角便利店/gu)].map(([, id]) => id);
+  assert.equal(new Set(references).size, 2);
+  assert.equal(result.text.match(/同名人物/gu)?.length, 2);
 });

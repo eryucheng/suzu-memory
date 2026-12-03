@@ -1,9 +1,11 @@
-import { BIG_NEURON_KINDS, readStructureSummaryMaterial, reportedStateEvidenceAvailable } from '@suzu-memory/core';
+import { BIG_NEURON_KINDS, memoryPersonText, readStructureSummaryMaterial, reportedStateEvidenceAvailable } from '@suzu-memory/core';
+import { sanitizeRecallText } from './context-renderer.mjs';
 import { lexicalScore } from './query.mjs';
 
 export const EVIDENCE_FOLD_WINDOW = 40;
 const DERIVED_KINDS = new Set(['event', 'episode', 'topic', 'fact', 'reflection']);
 const STATEMENT_FAMILIES = new Set(['', 'not_applicable', 'unspecified']);
+const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 const isDerived = node => node.status === 'active' && DERIVED_KINDS.has(node.kind)
   && STATEMENT_FAMILIES.has(node.state_family || '') && !node.metadata?.manuallyEdited
   && !node.metadata?.preferenceEvidence && !node.metadata?.stateEvidence
@@ -21,8 +23,22 @@ function isSubset(left, right) {
 export function createEvidencePacker({ repository, database, agentId, eligibleMemoryIds, allowsSource,
   relationsFor, protectedIds, maximum, requestedPeople, speakerEntity, preparedQuery, scoreLexical }) {
   const directSources = new Map(), verbatimSources = new Map(), summaryMembers = new Map();
-  const personSpans = new Map();
+  const personSpans = new Map(), statements = new Map();
   let readLinks;
+
+  function bodyStatements(node) {
+    if (!statements.has(node.id)) {
+      const { text, personSpans: spans } = sanitizeRecallText(memoryPersonText(repository, node, 'content'));
+      const keys = new Set();
+      for (const { segment, index } of sentences.segment(text)) {
+        const people = spans.filter(span => span.start_utf16 < index + segment.length && span.end_utf16 > index)
+          .map(span => [span.start_utf16 - index, span.end_utf16 - index, span.entity_id]);
+        keys.add(JSON.stringify([segment.trimEnd(), people]));
+      }
+      statements.set(node.id, keys);
+    }
+    return statements.get(node.id);
+  }
 
   function peopleInStatement(node) {
     if (!requestedPeople?.size) return new Set();
@@ -118,19 +134,23 @@ export function createEvidencePacker({ repository, database, agentId, eligibleMe
       }
       return true;
     };
-    const derivedCovers = (large, small) => isDerived(large) && large.reality === small.reality
+    const sharesDerivedEvidence = (large, small) => isDerived(large) && large.reality === small.reality
       && spaces.get(large.id) === spaces.get(small.id)
       && isSubset(sources.get(small.id), sources.get(large.id))
       && peopleInStatement(small).isSubsetOf(peopleInStatement(large));
+    // Provenance says where a summary came from. Only statements still present
+    // in its rendered body can replace a derived record without losing details.
+    const derivedCovers = (large, small) => sharesDerivedEvidence(large, small)
+      && isSubset(bodyStatements(small), bodyStatements(large));
     // Two records tied by an applied explanation have distinct roles even
     // when their sources match. The original quotation can represent both.
     const byId = new Map(derived.map(node => [node.id, node]));
     const comparable = derived.filter(node => derived.some(other => other !== node
-      && (derivedCovers(other, node) || derivedCovers(node, other))));
+      && (sharesDerivedEvidence(other, node) || sharesDerivedEvidence(node, other))));
     const relationEndpoints = new Set();
     for (const { fromMemoryId, toMemoryId } of relationsFor(comparable)) {
       const from = byId.get(fromMemoryId), to = byId.get(toMemoryId);
-      if (!from || from === to || !(derivedCovers(to, from) || derivedCovers(from, to))) continue;
+      if (!from || from === to || !(sharesDerivedEvidence(to, from) || sharesDerivedEvidence(from, to))) continue;
       relationEndpoints.add(fromMemoryId);
       relationEndpoints.add(toMemoryId);
     }
