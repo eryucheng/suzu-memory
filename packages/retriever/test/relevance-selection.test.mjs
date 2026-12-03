@@ -53,7 +53,7 @@ for (const language of [
     repository.upsertEdge({ agentId: 'relevance-agent', fromMemoryId: 'question', toMemoryId: 'answer',
       relation: 'followed_by', weight: 1 });
     const preparedQuery = prepareLexicalQuery(language.query);
-    const result = selectRankedContext({ database: repository.database, agentId: 'relevance-agent',
+    const result = selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent',
       candidates: [{ node: repository.getMemory('question'), score: 1 }],
       eligibleMemoryIds: new Set(['question', 'answer']), preparedQuery,
       scoreLexical: createSeedLexicalScorer(preparedQuery, { includeQuestions: true }), maximum: 2 });
@@ -73,7 +73,7 @@ test('a matched reply brings its preceding turn into the same context budget', t
   repository.upsertEdge({ agentId: 'relevance-agent', fromMemoryId: 'prompt', toMemoryId: 'reply',
     relation: 'followed_by', weight: 1 });
   const preparedQuery = prepareLexicalQuery('before the class');
-  const select = maximum => selectRankedContext({ database: repository.database, agentId: 'relevance-agent',
+  const select = maximum => selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent',
     candidates: [{ node: repository.getMemory('reply'), score: 1 }], eligibleMemoryIds: new Set(['prompt', 'reply']),
     preparedQuery, scoreLexical: createSeedLexicalScorer(preparedQuery), maximum });
   assert.deepEqual(select(2).nodes.map(node => node.id), ['prompt', 'reply']);
@@ -1357,7 +1357,7 @@ for (const language of [
 
 function selectWithScores(repository, entries, { maximum = 2, eligibleMemoryIds, ...options } = {}) {
   const candidates = entries.map(([id, score]) => ({ node: repository.getMemory(id), score }));
-  return selectRankedContext({ database: repository.database, agentId: 'relevance-agent', candidates,
+  return selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent', candidates,
     eligibleMemoryIds: eligibleMemoryIds || new Set(repository.database.prepare('SELECT id FROM memory_nodes').all().map(row => row.id)),
     preparedQuery: prepareLexicalQuery('activities'),
     embeddingVectors: new Map(candidates.map(candidate => [candidate.node.id, new Float32Array([1, 0])])),
@@ -1448,7 +1448,7 @@ test('copies from the same utterance give their places to other sources', t => {
     candidates.push({ node, score });
   }
   const nodeById = new Map([raw, ...candidates.map(c => c.node)].map(node => [node.id, node]));
-  const result = selectRankedContext({ database: repository.database, agentId, candidates, nodeById,
+  const result = selectRankedContext({ database: repository.database, repository, agentId, candidates, nodeById,
     eligibleMemoryIds: new Set(nodeById.keys()), maximum: 3, preparedQuery: prepareLexicalQuery('设计后来怎样了？') });
   assert.deepEqual(result.nodes.map(node => node.id), ['quoted', 'progress', 'other']);
 });
@@ -1601,7 +1601,7 @@ test('a same-source paraphrase at cosine 0.85 does not crowd out a different clu
   const source = repository.upsertSource({ agentId: 'relevance-agent', sourceKind: 'conversation',
     externalId: 'coffee', content: '早上手冲浅烘咖啡很香。', worldId: 'story', worldFrame: 'fictional' });
   for (const id of ['first', 'repeated']) repository.linkSource(id, source.id);
-  const result = selectRankedContext({ database: repository.database, agentId: 'relevance-agent',
+  const result = selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent',
     candidates: [['first', 0.95], ['repeated', 0.92], ['other', 0.88]].map(([id, score]) => ({ node: repository.getMemory(id), score })),
     eligibleMemoryIds: new Set(['first', 'repeated', 'other']), preparedQuery: prepareLexicalQuery('咖啡'),
     embeddingVectors: new Map([['first', [1, 0]], ['repeated', [0.85, Math.sqrt(1 - 0.85 ** 2)]]]), maximum: 2 });

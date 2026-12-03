@@ -348,6 +348,16 @@ function namedAnchor(message, start, end, name) {
     : { start, end, repeated: matches.length > 1 };
 }
 
+function addressSpans(message, { start, end }, name, aliases) {
+  const quote = message.text.slice(start, end);
+  const names = [...entityLabelMatches(quote, name)];
+  const matches = names.length ? names : aliases.flatMap(alias => [...entityLabelMatches(quote, alias)]);
+  return matches.length ? matches.map(span => ({ start: start + span.start, end: start + span.end })) : [{ start, end }];
+}
+
+const namesakeBefore = /(?:另(?:外)?一[个位](?:同名的)?|第[二2][个位]|\b(?:another|other|second)\s+)\s*[“"'「『]?$/iu;
+const namesakeAfter = /^\s*[（(]\s*(?:另(?:外)?一[个位](?:人|同名者)?|第[二2][个位]人?|(?:the\s+)?(?:other|second)(?:\s+(?:one|person))?)\s*[）)]/iu;
+
 export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId, declarations = [], entityTable }) {
   const evidence = declaration.evidence;
   const location = evidence && locateExtractionEvidence(evidence.sourceRef, findMessage);
@@ -378,11 +388,19 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
   const selected = namedAnchor(message, start, end, declaration.name);
   if (evidence && selected.repeated) missingAnchor();
   const sameNameInText = /同名|重名|都叫|\bsame name\b|\bboth (?:named|called)\b/iu.test(message.text);
+  const literal = [...entityLabelMatches(message.text, declaration.name)];
+  const isNameAnchor = literal.some(span => span.start === selected.start && span.end === selected.end);
+  const namesakes = isNameAnchor && literal.length > 1 && literal.some(span =>
+    namesakeBefore.test(message.text.slice(0, span.start)) || namesakeAfter.test(message.text.slice(span.end)));
   const repeated = evidence && occurrences.length > 1;
   const identityAt = (start, end) => personModel?.anchorIdentities(message, start, end, world) || [];
-  const identities = (repeated ? occurrences : [occurrences[0]]).map(({ start, end }) => identityAt(start, end));
+  // A saved name can match every occurrence in the message. Explicitly
+  // distinguished namesakes need a binding at their own source coordinates.
+  const identities = (repeated ? occurrences : [occurrences[0]]).map(span => namesakes ? [] : identityAt(span.start, span.end));
   const ids = new Set(identities.flat());
   const competitors = entityTable ? entityTable.values() : declarations;
+  const ownSpans = occurrences.filter(occurrence => occurrence.message === message)
+    .flatMap(occurrence => addressSpans(message, occurrence, declaration.name, aliasesInScope));
   for (const other of competitors) {
     if (other.ref === declaration.ref || !['person', 'agent'].includes(other.kind)) continue;
     const otherName = entityLabelKey(other.name);
@@ -395,24 +413,20 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
       !entityLabelMatches(otherText, term).next().done);
     for (const span of entityLabelMatches(otherText, otherLabel)) {
       const offset = otherLocation?.offset || 0;
-      const otherAnchor = namedAnchor(message, span.start + offset, span.end + offset, other.name);
-      if (occurrences.some(occurrence => {
-        if (occurrence.message !== message) return false;
-        const ownAnchor = namedAnchor(message, occurrence.start, occurrence.end, declaration.name);
-        return ownAnchor.start === otherAnchor.start && ownAnchor.end === otherAnchor.end;
-      })) missingAnchor();
+      const otherSpans = addressSpans(message, { start: span.start + offset, end: span.end + offset }, other.name, other.aliases);
+      if (otherSpans.some(otherSpan => ownSpans.some(own => own.start === otherSpan.start && own.end === otherSpan.end))) missingAnchor();
     }
   }
-  if (ids.size > 1 || repeated && (sameNameInText || (ids.size
+  if (ids.size > 1 || repeated && (sameNameInText || namesakes || (ids.size
     ? identities.some(group => group.length !== 1)
     : personRoleCode(stripPossessivePrefix(name)) || entityLabelKey(label) !== name))) missingAnchor();
 
+  const selectedSpans = addressSpans(message, { start, end }, declaration.name, aliasesInScope);
+  const coordinate = selectedSpans.length === 1 ? selectedSpans[0] : selected;
   const fingerprint = [agentId, message.id || message.memoryRef, message.timestamp, message.text, personWorldKey(world), declaration.kind];
   const idAt = (start, end) => 'entity-' + createHash('sha256').update(JSON.stringify([...fingerprint, start, end])).digest('hex').slice(0, 24);
-  const literal = [...entityLabelMatches(message.text, declaration.name)];
-  const canonical = !sameNameInText && !/另一个|\banother\b/iu.test(label) && !personRoleCode(stripPossessivePrefix(name))
-    && literal.some(span => span.start === selected.start && span.end === selected.end)
-    && new Set(literal.flatMap(span => identityAt(span.start, span.end))).size <= 1 ? literal : [selected];
+  const canonical = !sameNameInText && !namesakes && !personRoleCode(stripPossessivePrefix(name)) && isNameAnchor
+    && new Set(literal.flatMap(span => identityAt(span.start, span.end))).size <= 1 ? literal : [coordinate];
   const persistedAt = (start, end) => {
     const entity = personModel?.persistedPerson(idAt(start, end), world);
     if (entity && entityLabelKey(entity.canonical_name) !== name) missingAnchor();

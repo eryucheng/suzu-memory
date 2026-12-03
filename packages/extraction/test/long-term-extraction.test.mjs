@@ -246,6 +246,34 @@ test('one form-of-address occurrence cannot bind two different names', t => {
   assert.throws(() => normalizeGeneratedLongTermExtraction(claim(entities[1]), built), /缺少可定位/u);
 });
 
+test('long and short quotes compete for the same form of address without changing the stored quotation', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const messages = [{ id: 'coach', role: 'user', text: '那位教练先到车站。' }];
+  const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository, messages });
+  const entities = [['张三', '教练'], ['李四', '那位教练']].map(([name, quote], index) => ({
+    ref: 'E' + (index + 1), name, kind: 'person', aliases: ['教练'], evidence: { sourceRef: 'M0001', quote },
+  }));
+  const memories = entities.map(({ ref }) => ({
+    ...evidenceEvent, subject: { ref }, content: messages[0].text, entityRefs: [ref],
+  }));
+  const { output, failures } = inspectGeneratedLongTermExtraction({ entities, memories }, built);
+  assert.deepEqual(output.memories, []);
+  assert.deepEqual(failures.map(failure => failure.index), [0, 1]);
+
+  const claim = index => ({ entities: [entities[index]], memories: [memories[index]] });
+  const longQuote = normalizeGeneratedLongTermExtraction(claim(1), built);
+  assert.deepEqual(longQuote.memories[0].entityMentions[0].evidence, {
+    sourceRef: 'M0001', quote: '那位教练', start_utf16: 0, end_utf16: 4,
+  });
+  const shortQuote = normalizeGeneratedLongTermExtraction(claim(0), built);
+  const saved = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+    messages: built.messages, generatedMemories: shortQuote.memories, batchId: 'recorded-coach' });
+  assert.equal(saved.candidateResults[0].status, 'created');
+  assert.throws(() => normalizeGeneratedLongTermExtraction(claim(1), built), /缺少可定位/u);
+});
+
 test('two fragments of one message can identify one person while keeping separate quote offsets', t => {
   const database = openMemoryDatabase(':memory:');
   t.after(() => database.close());
@@ -259,14 +287,52 @@ test('two fragments of one message can identify one person while keeping separat
     memories: [{ ...evidenceEvent, subject: { ref: 'E' + index }, content: index === 1 ? '小林进来了。' : '小林坐下了。' }],
   }, built).memories[0];
   const first = normalize(1), second = normalize(2);
-  assert.deepEqual([first, second].map(memory => memory.entityMentions[0].evidence.start_utf16),
-    [0, text.lastIndexOf('小林')]);
+  assert.deepEqual([first, second].map(memory => {
+    const { start_utf16, end_utf16 } = memory.entityMentions[0].evidence;
+    return [start_utf16, end_utf16];
+  }), [[0, 2], [text.lastIndexOf('小林'), text.lastIndexOf('小林') + 2]]);
   const report = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
     messages: built.messages, generatedMemories: [first, second], batchId: 'one-person-two-quotes' });
   assert.deepEqual(report.candidateResults.map(result => result.status), ['created', 'created']);
   const subjects = report.candidateResults.map(({ memoryId }) => repository.getMemory(memoryId).subject_key);
   assert.ok(subjects[0]);
   assert.equal(subjects[0], subjects[1]);
+});
+
+test('short name quotes in separate fragments preserve identities distinguished by the parent message', async t => {
+  for (const [first, second, names] of [
+    ['小林先到。', '另一个小林后来到。', ['小林', '小林']],
+    ['小林先到。', '另一位小林后来到。', ['小林', '小林']],
+    ['小林先到。', '第二个小林后来到。', ['小林', '小林']],
+    ['小林先到。', '另外一个小林后来到。', ['小林', '小林']],
+    ['Mira came first.', ' Another Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' The other Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' A second Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' Mira (the other one) came much later.', ['Mira', 'Mira']],
+    ['李荔先进去。', '李莉后来坐下。', ['李荔', '李莉']],
+  ]) {
+    await t.test(first + second, t => {
+      const database = openMemoryDatabase(':memory:');
+      t.after(() => database.close());
+      const repository = new MemoryRepository(database);
+      const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository,
+        messages: [{ id: 'two-people', role: 'user', text: first + second }] });
+      const entities = names.map((name, index) => ({
+        ref: 'E' + (index + 1), kind: 'person', name, aliases: [], evidence: { sourceRef: 'M0001.' + (index + 1), quote: name },
+      }));
+      const payload = { entities, memories: entities.map(({ ref }, index) => ({
+        ...evidenceEvent, content: index ? second.trimStart() : first, subject: { ref },
+      })) };
+      const { memories } = normalizeGeneratedLongTermExtraction(payload, built);
+      const ids = memories.map(memory => memory.entityMentions[0].entityId);
+      assert.notEqual(ids[0], ids[1]);
+      const saved = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+        messages: built.messages, generatedMemories: memories, batchId: 'two-people' });
+      assert.deepEqual(saved.candidateResults.map(result => result.status), ['created', 'created']);
+      const subjects = saved.candidateResults.map(({ memoryId }) => repository.getMemory(memoryId).subject_key);
+      assert.notEqual(subjects[0], subjects[1]);
+    });
+  }
 });
 
 test('E and P references in prose share the same escape protocol through draft round trips', () => {

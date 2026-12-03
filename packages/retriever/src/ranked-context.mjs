@@ -128,7 +128,7 @@ function cosine(left, right) {
 /** Choose complete evidence units after discovery. Record limits apply here,
  * not to graph seeds; neighboring dialogue never bypasses this selection. */
 export function selectRankedContext({
-  database, agentId, candidates, eligibleMemoryIds,
+  database, repository, agentId, candidates, eligibleMemoryIds,
   preparedQuery, scoreLexical = createSeedLexicalScorer(preparedQuery), embeddingVectors = new Map(), maximum,
   stateView = null, preferredMemoryId, revisions, disputes, nodeById, allowsSource, options = {},
 }) {
@@ -177,6 +177,16 @@ export function selectRankedContext({
     }
     return features.get(node.id);
   };
+  const contentPeople = new Map();
+  function contentPeopleKey(node) {
+    if (!contentPeople.has(node.id)) {
+      const { content } = repository.listMemoryPersonSpans(node.id);
+      contentPeople.set(node.id, JSON.stringify(content.map(span => [span.start_utf16, span.end_utf16, span.entity_id])));
+    }
+    return contentPeople.get(node.id);
+  }
+  const sameBody = (node, other, left, right) => left.text && left.text === right.text
+    && contentPeopleKey(node) === contentPeopleKey(other);
   const pairedUtterance = (from, to, timeOrder) => database.prepare(`
     SELECT node.* FROM memory_edges AS edge
     JOIN memory_nodes AS node ON node.id = edge.${to} AND node.agent_id = edge.agent_id
@@ -272,7 +282,7 @@ export function selectRankedContext({
     if (similarities.has(key)) return similarities.get(key);
     const left = describe(node), right = describe(other);
     if (left.world !== right.world) return 0;
-    if (left.identityKnown && left.key === right.key && left.text && left.text === right.text) return 1;
+    if (left.identityKnown && left.key === right.key && sameBody(node, other, left, right)) return 1;
     // Related subject matter is not duplicate information. A shared source
     // is required before semantic similarity lowers a distinct fact's rank.
     const containment = Math.min(left.terms.size, right.terms.size) >= 2 ? overlap(left.terms, right.terms, Math.min) : 0;
@@ -313,7 +323,7 @@ export function selectRankedContext({
         // Other overlap only lowers priority; different facts are never deleted.
         const duplicate = !unit.versionPair && fresh.every(node => [...selected.values()].some(other => {
           const a = describe(node), b = describe(other);
-          if (!a.text || a.text !== b.text || a.world !== b.world) return false;
+          if (a.world !== b.world || !sameBody(node, other, a, b)) return false;
           const sameHolder = node.subject_role !== 'unknown' && node.subject_role === other.subject_role && node.subject_key === other.subject_key;
           if (sameHolder && quotedByState(other, node)) return !carriesStateFrame(node, stateView, options);
           return a.identityKnown && a.key === b.key || sameHolder && quotedByState(node, other)

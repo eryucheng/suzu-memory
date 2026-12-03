@@ -174,6 +174,38 @@ test('same-body facts retain distinct structured subjects and fold only into a s
   }
 });
 
+test('same-body facts with the same subject retain different object identities', async t => {
+  const { repository, source, add, search } = fixture(t);
+  repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: 'zhang', displayName: '张三' });
+  const objects = ['first-zhou', 'second-zhou'].map(actorKey => repository.ensureActorEntity({
+    agentId, actorRole: 'other', actorKey, displayName: '小周',
+  }).entity.id);
+  const text = '与小周确认了联系人名单。';
+  const anchor = source('contacts', '张三确认了两份联系人名单，随后核对了编号。');
+  const statement = (entityId, suffix = '') => ({ text: text + suffix,
+    personSpans: [{ start_utf16: 1, end_utf16: 3, entity_id: entityId }] });
+  const subject = { subjectRole: 'other', subjectKey: 'zhang' };
+  for (const [id, object] of [['first', objects[0]], ['second', objects[1]], ['duplicate', objects[0]]]) {
+    add(id, statement(object), [anchor], { ...subject, kind: 'fact', title: '联系人名单 ' + id });
+  }
+  const query = '确认联系人名单';
+  const options = { language: 'zh', maximumContextMemories: 2 };
+  const paired = await search(query, { anchorMemoryIds: ['first'], options });
+  assert.deepEqual(new Set(paired.records.map(record => record.memoryId)), new Set(['first', 'second']));
+  assert.deepEqual(paired.graph.contextSelection.evidenceFolds ?? [], []);
+
+  const withoutLimitPressure = await search(query, { anchorMemoryIds: ['first'],
+    options: { ...options, maximumContextMemories: 3 } });
+  assert.deepEqual(new Set(withoutLimitPressure.records.map(record => record.memoryId)), new Set(['first', 'second']));
+  assert.deepEqual(withoutLimitPressure.graph.contextSelection.evidenceFolds ?? [], []);
+
+  add('summary', statement(objects[0], '随后核对了编号。'), [anchor], { ...subject, title: '联系人名单的补记' });
+  const covered = await search(query, { anchorMemoryIds: ['summary'],
+    options: { ...options, maximumContextMemories: 4, excludedMemoryIds: ['duplicate'] } });
+  assert.deepEqual(new Set(covered.records.map(record => record.memoryId)), new Set(['summary', 'second']));
+  assert.deepEqual(covered.graph.contextSelection.evidenceFolds, [{ memoryId: 'first', recipientId: 'summary' }]);
+});
+
 test('an episode displays each folded event range together with its own source message date', async t => {
   const { repository, source, add, search } = fixture(t);
   for (const [id, occurredAt, startDate, endDate] of [

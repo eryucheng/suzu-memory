@@ -103,14 +103,20 @@ test('resuming the same E keeps its validated identity when the original draft c
 });
 
 test('resuming an E at a second occurrence retains identity only when both fragments support the same person', async t => {
-  for (const samePerson of [true, false]) {
-    await t.test(samePerson ? 'same person' : 'explicit namesakes', async () => {
-      const text = samePerson ? '小林进来了。小林坐下了。' : '小林进来了。另一个同名的小林坐下了。';
+  for (const [name, firstClause, secondClause, samePerson] of [
+    ['小林', '小林进来了。', '小林坐下了。', true],
+    ['小林', '小林进来了。', '小林坐在另一个车站。', true],
+    ['小林', '小林进来了。', '另一个同名的小林坐下了。', false],
+    ['小林', '小林先到。', '另一个小林后来到。', false],
+    ['Mira', 'Mira came first.', ' Another Mira came much later.', false],
+  ]) {
+    const text = firstClause + secondClause;
+    await t.test(text, async () => {
       const built = buildLongTermExtractionInput({ identity: IDENTITY, messages: [{ id: 'two-fragments', role: 'user', text }] });
-      const declaration = index => ({ ref: 'E1', kind: 'person', name: '小林', aliases: [],
-        evidence: { sourceRef: 'M0001.' + index, quote: '小林' } });
+      const declaration = index => ({ ref: 'E1', kind: 'person', name, aliases: [],
+        evidence: { sourceRef: 'M0001.' + index, quote: name } });
       const candidate = index => ({ index, evidenceSourceRefs: ['M0001'], reason: 'Restore a saved draft.',
-        draft: { entities: [declaration(index)], memories: [{ title: '小林', content: index === 1 ? '小林进来了。' : '小林坐下了。',
+        draft: { entities: [declaration(index)], memories: [{ title: name, content: index === 1 ? firstClause : secondClause.trimStart(),
           classification: { category: 'event' }, subject: { ref: 'E1' }, actors: [], reality: 'real', evidenceMode: 'explicit',
           temporalState: 'historical', confidence: 1, importance: 0.7, sourceRefs: ['M0001'], entityRefs: ['E1'] }] } });
       const state = { agentId: AGENT_ID, messages: built.messages, participants: built.participants,
@@ -120,14 +126,17 @@ test('resuming an E at a second occurrence retains identity only when both fragm
         generator: async () => { requests++; throw new Error('Offline replay'); } });
       if (!samePerson) {
         assert.equal(result.recoveredCount, 1);
-        assert.match(result.state.candidates[0].reason, /E1 is bound to 小林/u);
+        assert.equal(result.memories[0].entityMentions[0].evidence.fragmentRef, 'M0001.1');
+        assert.deepEqual(result.state.candidates.map(({ index, reason }) => [index, reason]), [
+          [2, 'Entity E1 is bound to ' + name + '; use a new reference for a different entity.'],
+        ]);
         return;
       }
       assert.equal(requests, 0);
       assert.equal(result.recoveredCount, 2);
       const [first, second] = result.memories.map(memory => memory.entityMentions[0]);
       assert.equal(first.entityId, second.entityId);
-      assert.deepEqual([first.evidence.start_utf16, second.evidence.start_utf16], [0, text.lastIndexOf('小林')]);
+      assert.deepEqual([first.evidence.start_utf16, second.evidence.start_utf16], [0, text.lastIndexOf(name)]);
     });
   }
 });

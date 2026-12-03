@@ -39,7 +39,7 @@ export function selectRetrievalContext({ database, repository, agentId, primaryC
       ...(stateView.representations(primary)?.nodes || [])].filter(node => node && node.id !== primary.id)
       .map(node => ({ node, score: focus.score * 0.9, admission: 'state-linked' })) : [];
   const maximum = Math.max(1, normalizedEvidenceLimit(options.maximumContextMemories, 5));
-  const selection = selectRankedContext({ database, agentId, preparedQuery, scoreLexical,
+  const selection = selectRankedContext({ database, repository, agentId, preparedQuery, scoreLexical,
     candidates: fuseCandidateLanes([...admitted, ...candidates, ...seeds.candidates, ...relatedStates],
       discovered.candidates || [], Number.MAX_SAFE_INTEGER),
     eligibleMemoryIds: readAnchorQuotation ? { has: id => eligibleMemoryIds.has(id) || reached.has(id) } : eligibleMemoryIds,
