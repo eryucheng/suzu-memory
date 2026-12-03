@@ -7,6 +7,10 @@ const calendarDatePoint = String.raw`\d{4}(?:-\d{2}(?:-\d{2})?)?`;
 const compactCalendarDate = new RegExp(`^${calendarDatePoint}$`, 'u');
 const compactCalendarRange = new RegExp(`^${calendarDatePoint}(?:\\.\\.${calendarDatePoint})?$`, 'u');
 const compactCalendarOffset = /^(-?\d+)(day|week|month|year)$/u;
+const seasonMonths = { spring: 3, summer: 6, autumn: 9, winter: 12 };
+const seasonOrders = ['last', 'this', 'next'];
+const calendarOffsetFields = ['offset', 'weekday', 'day', 'month'];
+const namedCalendarFields = ['previousWeekday', 'season', 'seasonOrder'];
 
 function validDate(year, month, day) {
   if (!Number.isInteger(Number(year)) || Number(year) < 1 || Number(year) > 9999) return null;
@@ -23,8 +27,17 @@ export function addCalendarDays(day, amount) {
   return date.toISOString().slice(0, 10);
 }
 
+function weekdayIndex(day) {
+  return (new Date(`${day}T12:00:00Z`).getUTCDay() + 6) % 7;
+}
+
 function monday(day) {
-  return addCalendarDays(day, -((new Date(`${day}T12:00:00Z`).getUTCDay() + 6) % 7));
+  return addCalendarDays(day, -weekdayIndex(day));
+}
+
+function previousWeekday(anchor, weekday) {
+  const distance = (weekdayIndex(anchor) - (weekday - 1) + 7) % 7;
+  return addCalendarDays(anchor, -(distance || 7));
 }
 
 function monthRange(year, month) {
@@ -86,8 +99,17 @@ export function calendarArgumentFields(anchor, language = 'zh') {
       description: describe(`基于${anchor}。今天用 0day，本周 0week，本月 0month，今年 0year。昨天 -1day，上月 -1month，下周 1week。`,
         `Relative to the ${anchor}. Use 0day for today, 0week for this week, 0month for this month, 0year for this year, -1day for yesterday, -1month for last month, and 1week for next week.`) },
     weekday: { type: 'integer', minimum: 1, maximum: 7,
-      description: describe('offset 以 week 结尾时可指定星期几，周一=1 至周日=7。整个星期时省略。「上周五」取基准日之前最近的周五，包括本周已经过去的周五。',
-        `With a week offset, use Monday (1) through Sunday (7) to select a weekday. Omit for the whole week. For “last Friday,” select the Friday before the ${anchor}, including a Friday earlier in the current week.`) },
+      description: describe('配合 week 偏移选择周一至周日自然周中的一天，周一=1 至周日=7。整个星期时省略。',
+        'With a week offset, select Monday (1) through Sunday (7) within that calendar week. Omit for the whole week.') },
+    previousWeekday: { type: 'integer', minimum: 1, maximum: 7,
+      description: describe(`取${anchor}之前最近一次星期几，周一=1 至周日=7。表示最近过去的周五时填 5，单独使用。`,
+        `Select the most recent specified weekday strictly before the ${anchor}, Monday (1) through Sunday (7). Use 5 on its own for “last Friday” or “on Friday” describing a past event.`) },
+    season: { type: 'string', enum: Object.keys(seasonMonths),
+      description: describe('用 spring、summer、autumn、winter 指定季节，搭配 seasonOrder。',
+        'Select spring, summer, autumn (fall), or winter. Pair with seasonOrder.') },
+    seasonOrder: { type: 'string', enum: seasonOrders,
+      description: describe(`搭配 season。last 取${anchor}之前最近结束的该季节，this 取基准年内开始的，next 取基准日后最近开始的。`,
+        `Pair with season. Use last for the latest season that ended before the ${anchor}, this for the season starting in the anchor year, or next for the first season that starts after the anchor.`) },
     month: { type: 'integer', minimum: 1, maximum: 12,
       description: describe('配合 year 偏移选月份。去年 5 月用 -1year，month 填 5。',
         'Select a month within a year offset. For May of last year, use -1year and month 5.') },
@@ -170,7 +192,7 @@ function absoluteCalendarPeriod(date) {
 function resolveCompactCalendarPoint(anchor, value) {
   if (value.boundary !== undefined && value.boundary !== 'start' && value.boundary !== 'end') return null;
   if (Object.hasOwn(value, 'date')) {
-    if (['offset', 'weekday', 'day', 'month'].some(key => Object.hasOwn(value, key))) return null;
+    if (calendarOffsetFields.some(key => Object.hasOwn(value, key))) return null;
     return selectCalendarBoundary(absoluteCalendarPeriod(value.date), value.boundary);
   }
   const match = typeof value.offset === 'string' && compactCalendarOffset.exec(value.offset);
@@ -179,8 +201,25 @@ function resolveCompactCalendarPoint(anchor, value) {
   return selectCalendarBoundary(range, value.boundary);
 }
 
+function resolveNamedCalendarPoint(anchor, value) {
+  if (!validWindow(window(anchor))
+    || ['date', 'unit', ...calendarOffsetFields].some(key => Object.hasOwn(value, key))
+    || (value.boundary !== undefined && !['start', 'end'].includes(value.boundary))) return null;
+  const { previousWeekday: weekday, season, seasonOrder } = value;
+  if (Object.hasOwn(value, 'previousWeekday')) {
+    if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7
+      || Object.hasOwn(value, 'season') || Object.hasOwn(value, 'seasonOrder')) return null;
+    const dates = window(previousWeekday(anchor, weekday));
+    return validWindow(dates) ? { ...dates, precision: 'day' } : null;
+  }
+  if (typeof season !== 'string' || !Object.hasOwn(seasonMonths, season) || !seasonOrders.includes(seasonOrder)) return null;
+  const dates = relativeSeasonRange(anchor, seasonMonths[season], seasonOrder);
+  return validWindow(dates) ? selectCalendarBoundary({ ...dates, precision: 'range' }, value.boundary) : null;
+}
+
 function resolveCalendarPoint(anchor, value, compact) {
   if (!value || typeof value !== 'object') return null;
+  if (namedCalendarFields.some(key => Object.hasOwn(value, key))) return resolveNamedCalendarPoint(anchor, value);
   if (compact) return resolveCompactCalendarPoint(anchor, value);
   if (value.date == null) {
     return selectCalendarBoundary(resolveRelativeCalendarDate(anchor, value), value.boundary);
@@ -213,6 +252,18 @@ export function recentCalendarWindows(today) {
 function seasonRange(year, startMonth) {
   return window(monthRange(year, startMonth)?.startDate,
     monthRange(year + (startMonth === 12 ? 1 : 0), (startMonth + 1) % 12 + 1)?.endDate);
+}
+
+function relativeSeasonRange(anchor, startMonth, order) {
+  const year = Number(anchor.slice(0, 4));
+  const current = seasonRange(year, startMonth);
+  if (order === 'last' && (!current.endDate || current.endDate >= anchor)) {
+    const previous = seasonRange(year - 1, startMonth);
+    return previous.endDate >= anchor ? seasonRange(year - 2, startMonth) : previous;
+  }
+  if (order === 'next' && current.startDate <= anchor) return seasonRange(year + 1, startMonth);
+  if (!order && current.startDate > anchor) return seasonRange(year - 1, startMonth);
+  return current;
 }
 
 function result(text, match, coreWindow, {
@@ -559,26 +610,19 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
     const date = validDate(match[1], match[2], match[3]);
     return date ? format(text, includeYearQualifier(text, match), window(date)) : unmatched(text);
   }
-  const seasonMonths = { spring: 3, summer: 6, autumn: 9, fall: 9, winter: 12 };
   match = [...text.matchAll(/\b(?:(last|previous|this|current|next)\s+|(?:in|during)\s+(?:the\s+)?)?(spring|summer|autumn|fall|winter)(?:\s+(?:of\s+)?(\d{4})|\s+(last|previous|this|current|next)\s+year)?\b/giu)]
     .find(value => value[1] || value[3] || value[4] || /^(?:in|during)\b/iu.test(value[0]));
   if (match) {
     const label = match[1]?.toLowerCase();
-    const startMonth = seasonMonths[match[2].toLowerCase()];
+    const season = match[2].toLowerCase();
+    const startMonth = seasonMonths[season === 'fall' ? 'autumn' : season];
     let year = match[3] ? Number(match[3]) : contextYear(text, match, today);
     const currentYear = Number(today.slice(0, 4));
-    const range = y => seasonRange(y, startMonth);
-    if (year === null) {
-      year = currentYear;
-      if (['last', 'previous'].includes(label)) {
-        if (range(year).endDate >= today) year--;
-      } else if (label === 'next') {
-        if (range(year).startDate <= today) year++;
-      } else if (!label && range(year).startDate > today) year--;
-    }
     if (match[4]) year = currentYear + (['last', 'previous'].includes(match[4].toLowerCase()) ? -1
       : match[4].toLowerCase() === 'next' ? 1 : 0);
-    return result(text, includeYearQualifier(text, match), range(year));
+    const dates = year === null ? relativeSeasonRange(today, startMonth, label === 'previous' ? 'last' : label)
+      : seasonRange(year, startMonth);
+    return result(text, includeYearQualifier(text, match), dates);
   }
   match = text.match(/\b(?:the\s+)?(first|second)\s+half\s+of\s+(?:(last|previous|this|current|next)\s+year|(\d{4}))\b/iu)
     || text.match(/\b(?:the\s+)?end\s+of\s+(?:(last|previous|this|current|next)\s+year|(\d{4}))\b/iu);
@@ -746,11 +790,10 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
   match = text.match(/\b(last|previous|this|current|next)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/iu);
   if (match) {
     const label = match[1].toLowerCase();
-    const weekday = addCalendarDays(monday(today), WEEKDAYS[match[2].toLowerCase()]);
-    // English "last Monday" is the preceding occurrence, not necessarily
-    // Monday in the previous calendar week. "This Monday" names this week.
-    const day = ['last', 'previous'].includes(label) ? weekday < today ? weekday : addCalendarDays(weekday, -7)
-      : label === 'next' ? weekday > today ? weekday : addCalendarDays(weekday, 7) : weekday;
+    const index = WEEKDAYS[match[2].toLowerCase()];
+    if (['last', 'previous'].includes(label)) return format(text, match, window(previousWeekday(today, index + 1)));
+    const weekday = addCalendarDays(monday(today), index);
+    const day = label === 'next' && weekday <= today ? addCalendarDays(weekday, 7) : weekday;
     return format(text, match, window(day));
   }
   match = text.match(/\b(last|previous|this|current|next)\s+(weekend|week|month|year)\b/iu);

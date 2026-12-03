@@ -1,4 +1,4 @@
-import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSourceView, eventSourceMaterial, modelCalendarFields,
+import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSourceView, eventSourceMaterial, eventSourceCalendarDate, modelCalendarFields,
   readOrganizationInput, OrganizationInputChangedError, OrganizationCandidateError,
   expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
   prepareModelRequest, modelRequestTokenBudget, runModelRequestBatches, withModelReferences, updateAssociationGraph,
@@ -68,10 +68,18 @@ function prepareSummary(repository, agentId, memoryId, extraMemberIds, kind) {
 }
 
 const summaryText = ({ title, content }) => ({ title, content });
+
 function summaryMember(repository, memory) {
-  const sources = repository.listMemorySources(memory.id);
+  const view = executionEventSourceView(repository, memory.agent_id);
+  const sources = repository.listMemorySources(memory.id).filter(source => !view || view.sourceIds.has(source.id));
+  const anchorId = memory.metadata?.eventTimeSourceId;
+  const candidates = sources.filter(source => source.lifecycle === 'active'
+    && (anchorId ? source.id === anchorId : source.relation !== 'reported_state_reinforce'));
+  const dates = new Set(candidates.map(source => eventSourceCalendarDate(source, repository.timeZone)));
+  const sourceDate = dates.size === 1 ? dates.values().next().value : '';
   return { kind: memory.kind,
     ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange'], sources),
+    ...(sourceDate && { sourceDate }),
     ...(memory.kind === 'event' && { temporalState: memory.temporal_state }) };
 }
 

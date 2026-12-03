@@ -804,11 +804,51 @@ test('an episode summary uses the stored plan date', async t => {
     const { newMembers, members } = JSON.parse(request.modelInput ?? request.input);
     const [invite] = (newMembers ?? members).filter(member => member.eventDate === '2026-09-13');
     assert.equal(invite.temporalState, 'planned');
+    assert.equal(invite.sourceDate, '2026-09-06');
     assert.equal(invite.source, undefined);
     return { output: { title: 'Museum visit', content: 'Lin and Mira agreed to visit the museum on September 13.' } };
   } });
   assert.match(summary.content, /on September 13/u);
   assert.equal(f.repository.getMemory('invite').metadata.eventTimeSourceId, source.id);
+});
+
+test('episode summaries receive the original report dates alongside member event weeks', async t => {
+  const f = fixture(t), { repository, agentId } = f;
+  const cocoWeek = { startDate: '2023-07-24', endDate: '2023-07-30', precision: 'week' };
+  const shadowWeek = { startDate: '2023-07-31', endDate: '2023-08-06', precision: 'week' };
+  const report = (id, occurredAt, content) => repository.upsertSource({ agentId, sourceKind: 'conversation',
+    externalId: id, occurredAt, content });
+  const coco = report('coco-report', '2023-08-10T16:10:00Z', 'I got a puppy named Coco two weeks ago.');
+  const shadow = report('shadow-report', '2023-08-13T07:14:00Z', 'I adopted Shadow from a shelter last week.');
+  for (const [id, content, source, range] of [
+    ['coco', 'Lin got Coco two weeks before the message.', coco, cocoWeek],
+    ['shadow', 'Lin adopted Shadow the week before the message.', shadow, shadowWeek],
+  ]) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', title: id, content,
+      metadata: { eventTimeRange: range, ...(id === 'coco' && { eventTimeSourceId: source.id }) } });
+    repository.linkSource(id, source.id);
+  }
+  repository.linkSource('coco', shadow.id);
+  repository.upsertMemory({ id: 'puppy-state', agentId, kind: 'fact', layer: 'semantic',
+    content: 'Lin named the shelter puppy Shadow.', eventDate: '2023-08-13' });
+  const memberIds = ['coco', 'shadow', 'puppy-state'];
+  const bounds = deriveEpisodeBoundary(memberIds.map(id => repository.getMemory(id)), repository.timeZone);
+  assert.deepEqual(bounds, { eventDate: null, eventStart: '2023-07-24', eventEnd: '2023-08-13' });
+  const proposal = proposeMemoryStructure(repository, { ...creation(memberIds, 'Puppy adoptions'), ...bounds,
+    agentId, content: 'Lin adopted two puppies.' });
+  const episode = repository.getMemory(proposal.result_memory_id);
+  assert.deepEqual([episode.event_date, episode.event_start, episode.event_end], [null, '2023-07-24', '2023-08-13']);
+
+  await generateStructureSummary({ ...f, memoryId: episode.id, generator: async request => {
+    const { members } = JSON.parse(request.modelInput ?? request.input);
+    const byTitle = new Map(members.map(member => [member.title, member]));
+    assert.deepEqual(byTitle.get('coco').eventTimeRange, cocoWeek);
+    assert.equal(byTitle.get('coco').sourceDate, '2023-08-11');
+    assert.deepEqual(byTitle.get('shadow').eventTimeRange, shadowWeek);
+    assert.equal(byTitle.get('shadow').sourceDate, '2023-08-13');
+    assert.equal(members.find(member => member.eventDate === '2023-08-13').sourceDate, undefined);
+    return { output: { title: 'Puppy adoptions', content: 'Lin adopted Coco and Shadow.' } };
+  } });
 });
 
 test('typed episodes append only previousSummary and the new members on consecutive requests', async t => {

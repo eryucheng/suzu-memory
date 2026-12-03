@@ -775,6 +775,7 @@ export async function retrieveMemories({
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
     const recallSources = loadRecallSources(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
       ...chain.nodes.map(node => node.id), ...(chain.unfoldedNodes || []).map(node => node.id),
+      ...(chain.folded || []).map(({ node }) => node.id),
       ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
     ], sourceView?.allowsSource, options.timeZone);
     const actorNames = new Map([

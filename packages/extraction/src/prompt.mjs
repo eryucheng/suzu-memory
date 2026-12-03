@@ -20,7 +20,7 @@ import {
   entityNameKey, personRoleCode, KINSHIP_ROLE_ALIASES, personModelTable, extractedMemoryWorld,
   isMemoryKindAllowedForStateFamily,
   isStatefulMemoryKind,
-  timestampInTimeZone, detectTextLanguage,
+  timestampInTimeZone, sourceCalendarTimeKnown, detectTextLanguage,
 } from "@suzu-memory/core";
 import { collectExtractionActors, extractionParticipantNameKey, resolveExtractionActor, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { createExtractionPersonModel, anchorExtractionPerson, extractionPersonText } from './person-model.mjs';
@@ -199,6 +199,8 @@ export function assignMemoryRefs(messages = [], start = 1) {
   }));
 }
 
+const weekdayLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
 function formatMessages(messages, {
   includeRefs = false,
   language = "unknown",
@@ -213,7 +215,11 @@ function formatMessages(messages, {
     const source = message.eventSource;
     const participant = resolveExtractionSpeaker(message, participants);
     const context = source ? { spaceId: source.spaceId, spaceKind: source.topology?.spaceKind || source.topology?.kind } : null;
-    const header = `${includeRefs ? `[${message.memoryRef}] ` : ""}[${timestampInTimeZone(message.timestamp, timeZone) || message.timestamp || ""}] ${
+    const localTimestamp = timestampInTimeZone(message.timestamp, timeZone);
+    const weekday = localTimestamp && sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata ?? message.metadata })
+      ? weekdayLabels[new Date(localTimestamp.slice(0, 10) + 'T12:00:00Z').getUTCDay()] : '';
+    const timestamp = localTimestamp || message.timestamp || '';
+    const header = `${includeRefs ? `[${message.memoryRef}] ` : ""}[${timestamp}${weekday ? ` (${weekday})` : ''}] ${
       message.worldFrame ? `[world=${message.worldFrame}:${message.worldId || "primary"}] ` : ""
     }${language === "mixed" && message.sourceLanguage && message.sourceLanguage !== "unknown"
       ? `[source-language=${message.sourceLanguage}] ` : ""
@@ -457,8 +463,6 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
     ref: description('本条内提供时间依据的证据。', 'Evidence reference that anchors the time.'),
     date: description('YYYY、YYYY-MM、YYYY-MM-DD，或含首尾的 2023-05..2023-07。', 'YYYY, YYYY-MM, YYYY-MM-DD or inclusive range 2023-05..2023-07.'),
     offset: description('相对发言日。本周 0week，上月 -1month，下周 1week。', 'Relative to the message date. 0week for this week, -1month for last month, 1week for next week.'),
-    weekday: description('配合 week 偏移，周一=1 到周日=7。上周五指发言日前最近的周五。',
-      'With week offsets, Monday=1 through Sunday=7. For last Friday, choose the latest Friday before the message date.'),
     month: description('配合 year 偏移选择月份。', 'Select a month within a year offset.'),
     day: description('配合 month 偏移，或 year 偏移加 month。', 'Select a day within a month offset, or a year offset with month.'),
     boundary: description('选周期首日或末日。整个周期时省略。', 'Select the first or last day of a period. Omit for the whole period.'),

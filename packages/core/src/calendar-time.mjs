@@ -89,8 +89,12 @@ export function calendarDateKey(value, timeZone) {
 export function deriveEpisodeBoundary(members, timeZone) {
   const occurred = members.filter(memory => !['plan', 'open_loop'].includes(memory.kind));
   const evidence = (occurred.length ? occurred : members)
-    .map(memory => modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd']));
-  const dates = evidence.flatMap(memory => [memory.eventDate, memory.eventStart, memory.eventEnd])
+    .map(memory => modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange']));
+  const dates = evidence.flatMap(({ eventDate, eventStart, eventEnd, eventTimeRange }) => {
+    const { startDate, endDate } = eventTimeRange ?? {};
+    const hasRange = isValidCalendarDate(startDate) && isValidCalendarDate(endDate) && startDate <= endDate;
+    return [eventDate, eventStart, eventEnd, ...(hasRange ? [startDate, endDate] : [])];
+  })
     .map(value => calendarDateKey(value, timeZone)).filter(isValidCalendarDate).sort();
   const byInstant = (left, right) => Date.parse(left) - Date.parse(right);
   const exact = value => Number.isFinite(Date.parse(value));

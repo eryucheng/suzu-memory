@@ -438,15 +438,17 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, 
     const unique = new Map();
     for (const { node: origin } of lifted?.get(node.id) || []) {
       const calendar = eventCalendarLabel(origin, options, copy);
+      const sourceDate = options.sourceDatesByMemoryId?.get(origin.id);
       const notes = (explanations.get(origin.id) || []).map(formatExplanation);
       const differentWorld = personWorldKey(node) !== personWorldKey(origin);
       const reality = realityLabel(origin, copy);
-      if (!calendar && !notes.length && !(differentWorld && reality)) continue;
+      if (!calendar && !sourceDate && !notes.length && !(differentWorld && reality)) continue;
       const title = origin.title === node.content ? '' : origin.title || '';
       const identity = joinPersonText([reality, ...(title
         ? [sanitizeRecallText(options.personText?.(origin, 'title') ?? normalizePersonText(title))] : [])]);
       const heading = joinPersonText([identity, ...(calendar ? ['[' + calendar + ']'] : [])].filter(part => part.text ?? part), ' ');
-      let label = joinPersonText([...(heading.text ? [heading] : []), ...notes], '\n');
+      let label = joinPersonText([...(heading.text ? [heading] : []),
+        ...(sourceDate ? [copy.sourceDate + copy.colon + sourceDate] : []), ...notes], '\n');
       if (differentWorld && label.personSpans.length) {
         label = normalizePersonText((options.projectPage ?? literalProjection)(
           [{ record: { world: origin }, value: label }]).texts[0]);
