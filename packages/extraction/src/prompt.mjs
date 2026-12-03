@@ -54,8 +54,8 @@ const text = { type: 'string', minLength: 1 };
 const stateKey = { ...text, description: description('按状态的维度、对象和适用范围命名的简短稳定键。',
   'A short stable key based on the state’s dimension, object, and scope.') };
 const stateLabel = { ...text, description: description('概括这项人物信息的简短命题。', 'A short proposition summarizing this fact about a person.') };
-const memoryContentDescription = description('直接描述这条记忆记录的事项。people 中的人用 ⟦P1⟧ 指称，原话引文保留字面文字。',
-  'Describe the matter recorded in this memory directly. Refer to people in the people table as ⟦P1⟧ and preserve the exact wording of quotations.');
+const memoryContentDescription = description('概括这条记忆记录的事项或事实，people 中的人用 ⟦P1⟧ 指称。',
+  'Summarize the event or fact recorded in this memory directly. Refer to people in the people table as ⟦P1⟧.');
 const score = { type: 'number', minimum: 0, maximum: 1 };
 const person = { type: 'object', anyOf: [
   objectSchema({ ref: { type: 'string', pattern: '^[PE][1-9][0-9]*$' } }),

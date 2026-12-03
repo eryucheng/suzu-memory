@@ -514,7 +514,7 @@ test("long-term extraction executor uses the production schema contract", async 
   assert.match(request.modelInput, /〔1〕今天下雨。/u);
   const fields = request.modelSchema.properties.memories.items.properties;
   assert.equal(fields.evidence.type, 'array');
-  assert.match(fields.content.description, /直接描述/u);
+  assert.match(fields.content.description, /概括这条记忆记录的事项或事实/u);
   assert.deepEqual(fields.time.anyOf.map(branch => branch.type), ['object', 'string', 'null']);
   const calendar = fields.time.anyOf[0].properties;
   assert.ok(!Object.hasOwn(calendar, 'unit'));
