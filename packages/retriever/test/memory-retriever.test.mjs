@@ -2559,6 +2559,11 @@ test("bounds convergence-only route audit without hiding its total", async () =>
   assert.equal(result.seedRouting.convergenceCandidateCount, 15);
   assert.equal(result.seedRouting.candidates.length, 10);
   assert.equal(result.seedRouting.omittedConvergenceCandidateCount, 5);
+  const audited = await retrieveMemories({ databasePath, agentId: 'agent-test', query: '蓝色盒子在哪里',
+    options: { strongLexicalScore: 100, fullCandidateAudit: true } });
+  assert.equal(audited.seedRouting.candidates.length, 15);
+  assert.equal(audited.seedRouting.omittedConvergenceCandidateCount, 0);
+  assert.deepEqual(audited.records, result.records);
 });
 
 test("falls back to lexical retrieval and retains charged embedding failures", async t => {

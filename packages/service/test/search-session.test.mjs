@@ -11,6 +11,51 @@ import { retrieveMemories, closeRetrievalWorker, DEFAULT_RETRIEVAL_OPTIONS } fro
 const record = (id, text = id) => ({ memoryId: id, text: `记忆编号：${id}\n${text}` });
 const reply = records => ({ status: records.length ? 'ready' : 'no-match', records });
 
+test('model search exposes a compact flat contract and accepts legacy and loose time arguments', async t => {
+  const requests = [];
+  const session = createMemorySearchSession({ language: 'en', maximumSearches: Infinity,
+    persistTrace: true, searchOptions: { now: '2026-09-22T10:00:00Z' }, memory: { search(query, options) {
+      requests.push({ query, ...options });
+      return reply([]);
+    } } });
+  t.after(() => session.close());
+  const { parameters } = session.tool;
+  assert.deepEqual(parameters.required, ['query']);
+  assert.deepEqual(Object.keys(parameters.properties).sort(), ['anchors', 'date', 'limit', 'offset', 'order', 'personRefs', 'query', 'topic']);
+  assert.ok(JSON.stringify([{ type: 'function', function: session.tool }]).length < 1300);
+  const query = 'Museum visits';
+  await session.execute({ query, date: ' 2023-05 .. 2023-07 ', topic: '', order: 'recent', limit: '4', extra: true });
+  await session.execute({ query, time: { offset: '1week', weekday: '3', through: { offset: '1week', weekday: 5 } } });
+  await session.execute({ query, order: 'latest', topic: 'museum', personRefs: ['m1'] });
+  await session.execute({ query, time: { topic: 'museum' } });
+  await session.execute({ query });
+  assert.deepEqual(requests.map(request => request.time), [
+    { date: '2023-05-01', through: { date: '2023-07-31' }, topic: '' },
+    { date: '2026-09-30', through: { date: '2026-10-02' }, topic: undefined },
+    { order: 'latest', topic: 'museum' },
+    undefined,
+  ]);
+  assert.equal(requests[0].options.maximumContextMemories, 4);
+  assert.deepEqual(requests[2].personEntityIds, []);
+  assert.deepEqual(requests.map(request => request.options.strictCalendar), [true, true, true, false]);
+  assert.ok(requests.every(request => request.persistTrace && !request.reactivate));
+  await assert.rejects(session.execute({ query, date: '2023-02-31' }), { code: 'INVALID_MEMORY_QUERY' });
+  await assert.rejects(session.execute({ query: '  ' }), { code: 'INVALID_MEMORY_QUERY' });
+});
+
+test('extra valid anchors are capped after deduplication and a single reference is accepted', async t => {
+  const captured = [];
+  const session = createMemorySearchSession({ memory: { search(query, { anchors }) {
+    captured.push(anchors);
+    return reply(query === 'first' ? ['first', 'second', 'third', 'fourth'].map(id => record(id)) : []);
+  } } });
+  t.after(() => session.close());
+  await session.execute({ query: 'first' });
+  await session.execute({ query: 'linked', anchors: ['m1', ' m1 ', 'm2', 'm3', 'm4'] });
+  await session.execute({ query: 'one link', anchors: 'm4' });
+  assert.deepEqual(captured, [[], ['first', 'second', 'third'], ['fourth']]);
+});
+
 test('calendar arguments distinguish concurrent searches for the same topic', async t => {
   const memory = { search(_query, { time }) { return reply([record(time.date)]); } };
   const session = createMemorySearchSession({ memory, searchOptions: { now: '2026-09-22T10:00:00Z' } });

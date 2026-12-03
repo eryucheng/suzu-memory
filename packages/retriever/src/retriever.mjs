@@ -819,7 +819,8 @@ export async function retrieveMemories({
       ...(embeddingProvider ? ['vector'] : []), ...(anchors.length ? ['continuation'] : [])];
     const seedRouting = seedRoutingAudit({ plannedRoutes,
       executedRoutes: plannedRoutes.filter(route => route !== 'bm25' || bm25.status === 'ready'),
-      candidates, convergenceCandidates, primaryMemoryId: primary?.id || '', bm25Routing: bm25.audit,
+      candidates, convergenceCandidates, fullCandidateAudit: options.fullCandidateAudit,
+      primaryMemoryId: primary?.id || '', bm25Routing: bm25.audit,
       routeStatus: { lexical: matchedRouteStatus(candidates, convergenceCandidates, 'lexical'),
         bm25: bm25.status === 'ready' ? matchedRouteStatus(candidates, convergenceCandidates, 'bm25') : bm25.status,
         entity: entities.matches.length ? 'matched' : 'no-match',
