@@ -65,10 +65,10 @@ export function buildMemoryBenchmarkMessages({ sample, question, mode, recentTur
 
 /**
  * One timeline per sample. Questions at a checkpoint finish before any later
- * history is written. Concurrent readers open that same database read-only.
+ * history is written. Concurrent readers share the database at that checkpoint.
  */
 export async function runMemoryBenchmark({ dataset: input, config: configInput, outputDirectory,
-  modes = ['memory'], concurrency = 3, maximumSearches = 6, recentTurns = 0, requireSearch = true, language = 'en',
+  modes = ['memory'], concurrency = 3, maximumSearches = 6, recentTurns = 0, requireSearch = true, persistTrace = true, language = 'en',
   maximumMaintenancePasses = 1000, resume = false, complete: injectedComplete,
   grade = gradeExactBenchmarkAnswer, graderId = 'exact-v1', fetchImpl = globalThis.fetch,
   environment = process.env, signal: externalSignal, onProgress = () => {} } = {}) {
@@ -79,7 +79,9 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
   benchmarkInteger(maximumSearches, 6, 'maximumSearches');
   benchmarkInteger(recentTurns, 0, 'recentTurns', 0);
   benchmarkInteger(maximumMaintenancePasses, 1000, 'maximumMaintenancePasses');
-  if (typeof requireSearch !== 'boolean' || typeof grade !== 'function' || !graderId) throw new TypeError('Valid retrieval and grading settings are required.');
+  if (typeof requireSearch !== 'boolean' || typeof persistTrace !== 'boolean' || typeof grade !== 'function' || !graderId) {
+    throw new TypeError('Valid retrieval and grading settings are required.');
+  }
   if (injectedComplete !== undefined && typeof injectedComplete !== 'function') throw new TypeError('complete must be a function.');
   if (grade !== gradeExactBenchmarkAnswer && graderId === 'exact-v1') throw new Error('A custom grader requires its own graderId.');
   if (grade === gradeExactBenchmarkAnswer) {
@@ -97,7 +99,7 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
       .filter(key => Object.hasOwn(provider.extraBody, key)).map(key => [key, provider.extraBody[key]])) };
   const settings = { protocol: MEMORY_BENCHMARK_VERSION, dataset: dataset.name,
     datasetSha256: digest(dataset), implementationSha256: benchmarkImplementationHash(),
-    modes, concurrency: maximum, maximumSearches, recentTurns, requireSearch, maximumMaintenancePasses, graderId, language,
+    modes, concurrency: maximum, maximumSearches, recentTurns, requireSearch, persistTrace, maximumMaintenancePasses, graderId, language,
     answerInstruction: dataset.answerInstruction || copy.answer,
     memoryInstruction: requireSearch ? copy.search : copy.optionalSearch,
     generation: publicProvider(config.providers.generation), embedding: publicProvider(config.providers.embedding),
@@ -282,6 +284,7 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
     async function prepare(cutoff, now) {
       if (state.cursor > cutoff) throw new Error('Unfinished question precedes the persisted timeline; use a fresh run directory.');
       const memory = makeMemory(false);
+      let keepOpen = false;
       const host = createChatHostMemoryAdapter({ memory, hostId: 'suzu-memory-benchmark',
         identity: { ...sample.identity, spaceId: memory.agentId, defaultWorldId: sample.world.id, defaultWorldFrame: sample.world.frame } });
       preparationReaders.set(sample.id, () => {
@@ -357,8 +360,12 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
           state.effectiveDefaults = memory.defaults;
           writeJson(statePath, redact(state));
         }
-      } finally { preparationReaders.delete(sample.id); await memory.close(); }
-      return makeMemory(true);
+        keepOpen = persistTrace;
+        return persistTrace ? memory : makeMemory(true);
+      } finally {
+        preparationReaders.delete(sample.id);
+        if (!keepOpen) await memory.close();
+      }
     }
     const checkpoints = [...new Set(sample.questions.map(question => question.cutoff))].sort((a, b) => a - b);
     for (const cutoff of checkpoints) {
@@ -383,7 +390,7 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
         if (tasks.some(task => task.mode === 'memory' && !task.response)) {
           const now = questions.map(question => question.now).sort()[0];
           reader = await prepare(cutoff, now);
-          reader.initialize();
+          if (!persistTrace) reader.initialize();
         }
       } catch (error) {
         const diagnostic = auditFailure(error);
@@ -411,8 +418,9 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
                 const result = await reader.search(query, options);
                 if (result.vector?.status === 'error' || result.vector?.warning) throw new Error(result.vector.warning || 'Vector search failed.');
                 return result;
-              }, { signal })) }, maximumSearches, language,
+              }, { signal })) }, maximumSearches, language, persistTrace,
             searchOptions: { now: question.now, world: sample.world,
+              options: { fullCandidateAudit: persistTrace },
               queryPerspective: { speakerRole: 'user', speakerKey: sample.identity.primaryUserId,
                 speakerNames: [sample.identity.primaryUserName], addresseeRole: 'agent',
                 addresseeKey: sample.identity.companionId, addresseeNames: [sample.identity.companionName] } } }) : null;
@@ -422,7 +430,7 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
                 answerInstruction: dataset.answerInstruction, timeZone: (reader?.defaults || config.defaults).retrieval.timeZone });
               const result = await context.run({ sampleId: sample.id, questionId: question.id, mode, phase: 'answer' }, async () => {
                 if (searchSession) return answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch, language,
-                  onSearch: (query, page) => row.retrievals.push({ query, status: page.status, vector: page.result?.vector,
+                  onSearch: (query, page) => row.retrievals.push({ query, status: page.status, traceId: page.result?.trace?.id, vector: page.result?.vector,
                     records: page.records, outputBudget: page.result?.outputBudget }) });
                 const completion = await complete(messages, { signal });
                 if (completion.message?.tool_calls?.length || !completion.message?.content?.trim()) throw new Error('Control answer must be plain text.');

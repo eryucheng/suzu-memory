@@ -1,4 +1,4 @@
-import { calendarArgumentFields, resolveCalendarArguments, dateKeyInTimeZone, decodePersonText, personTextEntityIds, slicePersonText, createPersonTextAccessor,
+import { resolveCalendarArguments, dateKeyInTimeZone, decodePersonText, personTextEntityIds, slicePersonText, createPersonTextAccessor,
   executionEventSourceView, personModelTextInstruction } from '@suzu-memory/core';
 import { DEFAULT_RETRIEVAL_OPTIONS, fitRecallRecords, recallRecordLabel, createRecallPersonProjection } from '@suzu-memory/retriever';
 
@@ -10,31 +10,26 @@ function memorySearchTool(language) {
   const say = wording(language);
   return Object.freeze({
     name: 'suzu_memory_search',
-    description: say('检索此前交流中的人物、事情或原话。people 提供人物对照，relationships 按持有人、关系、对端排列。回答可用 ⟦编号⟧ 引用已返回的人物。事件日期是事发日，获知时间是消息提供信息的时间。把日期参数、order 和 topic 放在 time 内。证据不足时改写查询或用 anchors 查关联。继续读取用相同参数。',
-      'Search previous conversations for people, events, or quotations. The people table maps references to people; relationships list holder, relation, and counterpart. In your answer, enclose a returned people reference in ⟦ ⟧. Event date is when the event happened. Reported at is when the information was shared. Put calendar fields, order, and topic inside time. Rephrase the query or use anchors to find more evidence. Repeat the same arguments to continue an unfinished record.'),
+    description: say('检索此前对话中的人物、事件或原话。用 ⟦P1⟧ 引用人物。关系按持有人、关系、对端排列。继续读同一条时沿用原参数。',
+      'Search past conversations for people, events, or quotes. Cite people as ⟦P1⟧. Relationships list holder, relation, and counterpart. Repeat the same arguments to continue reading a record.'),
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        query: { type: 'string', minLength: 1, maxLength: 2000,
-          description: say('完整的检索问题，保留时间原意。', 'The complete search question, preserving its original timing.') },
-        time: {
-          type: 'object', additionalProperties: false,
-          description: say('明确日期或区间用 date，例如 2023-05..2023-07。相对自然周期用 offset。相对区间用 through 填结束，例如下周三到周五填 {"offset":"1week","weekday":3,"through":{"offset":"1week","weekday":5},"topic":""}。距今多久（如两个月前）保留在 query 中，省略 time。',
-            'Use date for a stated period or range, such as 2023-05..2023-07. Use offset for relative calendar periods. For a relative range, set through to its end. For next Wednesday through Friday, use {"offset":"1week","weekday":3,"through":{"offset":"1week","weekday":5},"topic":""}. Keep elapsed-time expressions like two months ago in query and omit time.'),
-          properties: {
-            ...calendarArgumentFields(say('查询日', 'query date'), language),
-            order: { type: 'string', enum: ['latest', 'recent'], description: say('time.order 取 latest 查询上次，取 recent 查询最近。使用时省略日历参数。',
-              'Set time.order to latest for the last occurrence or recent for recent occurrences. Omit calendar fields when using this field.') },
-            topic: { type: 'string', maxLength: 2000, description: say('省略时沿用 query。只按日期查时填空字符串。',
-              'Defaults to query. Use an empty string for a date-only search.') },
-          },
-        },
+        query: { type: 'string', description: say('检索问题，保留原有时间措辞。', 'Search question, keeping its original time wording.') },
+        date: { type: 'string', description: say('限定日历范围，如 2023、2023-05、2023-05-12 或 2023-05..2023-07。',
+          'Filter by date or inclusive range, e.g. 2023, 2023-05, 2023-05-12, or 2023-05..2023-07.') },
+        offset: { type: 'string', description: say('相对日历周期，如 -1day、0week、-1month 或 1year。',
+          'Relative calendar period, e.g. -1day, 0week, -1month, or 1year.') },
+        order: { type: 'string', enum: ['latest', 'recent'], description: say('无日期范围时，用于查上次或最近。',
+          'Last occurrence or recent activity without a date filter.') },
+        topic: { type: 'string', description: say('指定日期范围内的检索主题。空字符串表示只查日期。',
+          'Topic within the date range. Use an empty string to browse by date.') },
         limit: { type: 'integer', minimum: 1, maximum: 10,
-          description: say('本次返回条数，省略时沿用检索配置。', 'Number of records to return. Omit to use the retrieval default.') },
+          description: say('返回条数。', 'Number of records.') },
         personRefs: { type: 'array', items: { type: 'string' },
-          description: say('已经返回的 people 表中的人物编号。', 'Person references from a people table already returned in this answer.') },
+          description: say('people 表中的编号，如 P1。', 'Returned people references, e.g. P1.') },
         anchors: { type: 'array', maxItems: 3, items: { type: 'string' },
-          description: say('此前返回的记忆编号，如 m1。', 'Memory references already returned, such as m1.') },
+          description: say('沿返回的记忆编号查关联，如 m1。', 'Follow returned memory references, e.g. m1.') },
       }, required: ['query'],
     },
   });
@@ -42,40 +37,40 @@ function memorySearchTool(language) {
 export const MEMORY_SEARCH_TOOL = memorySearchTool('zh');
 const ENGLISH_MEMORY_SEARCH_TOOL = memorySearchTool('en');
 
-function searchToolTime(value, schema, anchor, say) {
-  const checkFields = (fields, properties, path) => {
-    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
-      throw invalid(say(`${path} 应为对象。`, `${path} must be an object.`));
-    }
-    const unknown = Object.keys(fields).find(key => !Object.hasOwn(properties, key));
-    if (unknown !== undefined) throw invalid(say(`${path}.${unknown} 不是有效字段。明确时间填 date（如 2023-05），相对时间填 offset（如 -1month）。`,
-      `${path}.${unknown} is not supported. Use date for a stated period (e.g. 2023-05) or offset for relative time (e.g. -1month).`));
-    for (const [key, field] of Object.entries(fields)) {
-      const { type, minimum, maximum } = properties[key];
-      if (type === 'integer' && (!Number.isInteger(field) || field < minimum || field > maximum)) {
-        throw invalid(say(`${path}.${key} 应为 ${minimum} 至 ${maximum} 的整数。`,
-          `${path}.${key} must be an integer from ${minimum} to ${maximum}.`));
-      }
-    }
-  };
-  checkFields(value, schema.properties, 'time');
-  const { topic, order, ...calendar } = value;
-  if (topic !== undefined && (typeof topic !== 'string' || topic.length > 2000)) {
-    throw invalid(say('time.topic 应为最多 2000 字符的字符串，只按日期查时填空字符串。',
-      'Use a string of up to 2,000 characters for time.topic. Use an empty string for a date-only search.'));
+// Translate model input into the service's structured time format. Keep the legacy
+// calendar selectors available to callers without advertising them to every reader.
+function calendarPoint({ date, offset, weekday, month, day, boundary } = {}) {
+  const point = typeof date === 'string' && date.trim() ? { date: date.trim().replace(/\s*\.\.\s*/u, '..') }
+    : typeof offset === 'string' && offset.trim() ? { offset: offset.trim().toLowerCase() } : null;
+  if (!point) return null;
+  const selectors = point.date ? {} : { weekday, month, day };
+  for (const [key, value] of Object.entries(selectors)) {
+    if (typeof value === 'number' || (typeof value === 'string' && /^\d+$/u.test(value.trim()))) point[key] = Number(value);
   }
-  if (order !== undefined) {
-    if (!schema.properties.order.enum.includes(order) || Object.keys(calendar).length) {
-      throw invalid(say('time.order 请选择 latest 或 recent，并只搭配 topic。', 'Use latest or recent for time.order, with topic only.'));
-    }
-    return { topic, order };
-  }
-  if (Object.hasOwn(calendar, 'through')) checkFields(calendar.through, schema.properties.through.properties, 'time.through');
-  const range = resolveCalendarArguments(anchor, calendar, { compact: true });
-  if (!range) throw invalid(say('无法解析 time。请填写有效的 date（如 2023-05）或 offset（如 -1month）。through 的结束不得早于起点。',
-    'Could not read time. Provide a valid date (e.g. 2023-05) or offset (e.g. -1month). The end in through must be on or after the start.'));
-  return { topic, date: range.startDate, ...(range.endDate !== range.startDate && { through: { date: range.endDate } }) };
+  if (boundary === 'start' || boundary === 'end') point.boundary = boundary;
+  return point;
 }
+
+function searchToolTime({ time, date, offset, order, topic }, anchor, say) {
+  const legacy = typeof time === 'string' ? { date: time } : time;
+  const point = calendarPoint({ ...legacy, ...(date != null && { date }), ...(offset != null && { offset }) });
+  const through = legacy?.through && calendarPoint(legacy.through);
+  const range = point && resolveCalendarArguments(anchor, through ? { ...point, through } : point, { compact: true });
+  if ((point && !range) || (legacy?.through != null && !through)) {
+    throw invalid(say('请输入有效的日期、日期区间或偏移量，例如 2023-05..2023-07 或 -1month。',
+      'Provide a valid date, range, or offset, such as 2023-05..2023-07 or -1month.'));
+  }
+  const signaledTopic = topic ?? legacy?.topic;
+  const searchTopic = typeof signaledTopic === 'string' && signaledTopic.length <= 2000 ? signaledTopic.trim() : undefined;
+  if (range) return { topic: searchTopic, date: range.startDate,
+    ...(range.endDate !== range.startDate && { through: { date: range.endDate } }) };
+  const ordering = order ?? legacy?.order;
+  if (ordering === 'latest' || ordering === 'recent') return { topic: searchTopic, order: ordering };
+  return undefined;
+}
+
+const referencesFrom = value => (Array.isArray(value) ? value : [value])
+  .filter(ref => typeof ref === 'string' && ref.trim()).map(ref => ref.trim());
 
 const positive = (value, fallback, label) => {
   const number = Number(value ?? fallback);
@@ -142,6 +137,7 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
 }
 
 export function createMemorySearchSession({ memory, searchOptions = {}, maximumSearches = 6, answerProjection, language = 'zh',
+  persistTrace = searchOptions.persistTrace ?? false,
   signal: ownerSignal = searchOptions.signal,
   maximumContextMemories = searchOptions.options?.maximumContextMemories
     ?? memory?.defaults?.retrieval?.maximumContextMemories ?? DEFAULT_RETRIEVAL_OPTIONS.maximumContextMemories,
@@ -161,10 +157,10 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
   const stats = { calls: 0, searches: 0, duplicateQueries: 0, duplicateRecords: 0,
     emittedRecords: 0, emittedChars: 0 };
   const remaining = () => ({ searches: Math.max(0, maximumCalls - stats.calls) });
-  const notice = (status, value) => {
+  const notice = (status, value, result) => {
     const text = value.slice(0, maximumChars);
     stats.emittedChars += text.length;
-    return { status, text, memoryIds: [], records: [], remaining: remaining() };
+    return { status, text, memoryIds: [], records: [], ...(result && { result }), remaining: remaining() };
   };
   const close = (reason = new DOMException('Memory search session closed.', 'AbortError')) => {
     if (closedReason) return;
@@ -203,47 +199,38 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
     async execute(args, { signal } = {}) {
       signal?.throwIfAborted();
       if (closedReason) throw closedReason;
-      if (!args || typeof args !== 'object' || Array.isArray(args)
-        || Object.keys(args).some(key => !Object.hasOwn(tool.parameters.properties, key))) {
-        throw invalid(say('工具参数只接受 query、time、limit、anchors 和 personRefs。order 和 topic 填在 time 内。',
-          'Use query, time, limit, anchors, or personRefs at the top level. Put order and topic inside time.'));
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        throw invalid(say('工具参数应为包含 query 的对象。', 'Provide an object with a query field.'));
       }
       const query = typeof args?.query === 'string' ? args.query.trim() : '';
       if (!query || query.length > 2000) throw invalid(say('query 应为 1—2000 字符。', 'query must have 1 to 2,000 characters.'));
-      if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 10)) {
-        throw invalid(say('limit 应为 1—10 的整数。', 'limit must be an integer from 1 to 10.'));
-      }
-      const anchors = args.anchors ?? [];
-      if (!Array.isArray(anchors) || anchors.length > 3 || anchors.some(id => typeof id !== 'string' || !id.trim())) {
-        throw invalid(say('anchors 应为最多三个记忆编号。', 'Use up to three memory references in anchors.'));
-      }
-      if (anchors.some(reference => !memoryIdsByReference.has(reference.trim()))) {
+      const anchors = [...new Set(referencesFrom(args.anchors))];
+      if (anchors.some(reference => !memoryIdsByReference.has(reference))) {
         throw invalid(say('anchors 只能使用本次回答已返回的记忆编号，例如 m1。', 'Use references already returned in this answer, such as m1, in anchors.'));
       }
-      const personRefs = args.personRefs ?? [];
-      if (!Array.isArray(personRefs) || personRefs.some(ref => typeof ref !== 'string' || !projection.resolvePerson(ref))) {
-        throw invalid(say('personRefs 只能使用本次回答已经列出的 people 编号。', 'Use personRefs from the people table already returned in this answer.'));
-      }
-      const personEntityIds = [...new Set(personRefs.map(projection.resolvePerson))].sort();
-      const { time: requestedTime = searchOptions.time } = args;
+      const personEntityIds = [...new Set(referencesFrom(args.personRefs).map(projection.resolvePerson).filter(Boolean))].sort();
       const now = searchOptions.now ?? new Date();
-      const requestDay = requestedTime == null ? null : dateKeyInTimeZone(now,
-        searchOptions.options?.timeZone ?? memory.defaults?.retrieval?.timeZone);
-      const time = args.time == null ? requestedTime ?? undefined : searchToolTime(args.time, tool.parameters.properties.time, requestDay, say);
+      const modelTime = args.date != null || args.offset != null || args.order != null || args.time != null;
+      const requestDay = modelTime || searchOptions.time != null ? dateKeyInTimeZone(now,
+        searchOptions.options?.timeZone ?? memory.defaults?.retrieval?.timeZone) : null;
+      const toolTime = modelTime ? searchToolTime(args, requestDay, say) : undefined;
+      const time = toolTime ?? searchOptions.time ?? undefined;
       if (stats.calls >= maximumCalls) {
         return notice('budget-exhausted', say('本次检索次数已用完。', 'Search limit reached.'));
       }
       stats.calls++;
-      const limit = Math.min(args.limit ?? maximumRecords, maximumRecords);
-      const normalizedAnchors = [...new Set(anchors.map(reference => memoryIdsByReference.get(reference.trim())))].sort();
+      const requestedLimit = ['number', 'string'].includes(typeof args.limit) ? Number(args.limit) : NaN;
+      const limit = Math.min(Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 10) : maximumRecords,
+        maximumRecords);
+      const normalizedAnchors = anchors.slice(0, 3).map(reference => memoryIdsByReference.get(reference)).sort();
       const excludedMemoryIds = [...new Set([
         ...(Array.isArray(searchOptions.options?.excludedMemoryIds) ? searchOptions.options.excludedMemoryIds : []), ...seen,
       ])].sort();
       const recordOffsets = Object.fromEntries(positions);
       const timeKey = JSON.stringify(time, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-      const key = JSON.stringify([query.normalize('NFKC').replace(/\s+/gu, ' '), args.limit ?? null,
-        normalizedAnchors, personEntityIds, excludedMemoryIds, recordOffsets, requestDay, timeKey, args.time != null]);
+      const key = JSON.stringify([query.normalize('NFKC').replace(/\s+/gu, ' '), limit,
+        normalizedAnchors, personEntityIds, excludedMemoryIds, recordOffsets, time ? requestDay : null, timeKey, Boolean(toolTime)]);
       let pending = requests.get(key);
       if (pending?.controller.signal.aborted) { requests.delete(key); pending = null; }
       if (pending) stats.duplicateQueries++;
@@ -253,8 +240,8 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
         const request = pending;
         request.promise = Promise.resolve().then(() => memory.search(query, { ...searchOptions, anchors: normalizedAnchors,
           time, now, personEntityIds,
-          persistTrace: false, reactivate: false, signal: request.controller.signal,
-          options: { ...searchOptions.options, strictCalendar: args.time != null, maximumReturnedCandidates: limit,
+          persistTrace: persistTrace === true, reactivate: false, signal: request.controller.signal,
+          options: { ...searchOptions.options, strictCalendar: Boolean(toolTime), maximumReturnedCandidates: limit,
             maximumContextMemories: limit, maximumContextChars: maximumChars, excludedMemoryIds, recordOffsets, deferRecordRendering: true, language },
         })).then(result => { request.settled = true; return result; }, error => {
           request.settled = true;
@@ -312,11 +299,11 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
       const text = prefix + fitted.text + footer;
       if (!records.length) {
         if (page.records.some(record => !seen.has(record.memoryId))) {
-          return notice(result.status, say('匹配记录超出本次返回长度。', 'The matching records exceed the response budget.'));
+          return notice(result.status, say('匹配记录超出本次返回长度。', 'The matching records exceed the response budget.'), result);
         }
         return notice(result.status === 'ready' ? 'already-seen' : result.status,
           result.status === 'ready' ? say('本次检索没有新增记录。', 'No new records from this search.')
-            : say('未找到匹配记录。', 'No matching records found.'));
+            : say('未找到匹配记录。', 'No matching records found.'), result);
       }
       for (const [index, id] of memoryIds.entries()) {
         const delivered = fitted.records[index];

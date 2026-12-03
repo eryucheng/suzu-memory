@@ -10,9 +10,10 @@ export function memoryBenchmarkUsage() {
   return `suzu-memory-benchmark --dataset <dataset.json> --config <memory.json> --output <run-directory>
   [--language en|zh] [--concurrency 3] [--maximum-searches 6] [--recent-turns 0]
   [--modes memory,no-memory,full-history] [--grader <grader.mjs>]
-  [--resume] [--progress | --open-progress] [--allow-no-search]
+  [--resume] [--progress | --open-progress] [--allow-no-search] [--no-trace]
 
 记忆组默认强制作答前检索。--allow-no-search 显式允许模型不检索。
+记忆组默认保存候选检索轨迹。--no-trace 关闭写入。
 默认按参考答案精确评分；开放题通过 --grader 接入题库自身的评分规则。
 --language 选择题库语言，英语用 en，中文用 zh。默认 en。
 --progress 提供本地进度地址；--open-progress 同时打开进度窗口。
@@ -21,7 +22,7 @@ export function memoryBenchmarkUsage() {
 
 export async function runMemoryBenchmarkCli({ args = process.argv.slice(2), stdout = process.stdout,
   environment = process.env, signal, fetchImpl, complete } = {}) {
-  const values = {}, switches = new Set(['resume', 'progress', 'open-progress', 'allow-no-search', 'help']);
+  const values = {}, switches = new Set(['resume', 'progress', 'open-progress', 'allow-no-search', 'no-trace', 'help']);
   const options = new Set(['dataset', 'config', 'output', 'language', 'concurrency', 'maximum-searches', 'recent-turns', 'modes', 'grader']);
   for (let index = 0; index < args.length; index++) {
     const key = args[index] === '-h' ? 'help' : args[index].replace(/^--/u, '');
@@ -45,7 +46,7 @@ export async function runMemoryBenchmarkCli({ args = process.argv.slice(2), stdo
       modes: values.modes ? values.modes.split(',') : ['memory'], concurrency: values.concurrency === undefined ? 3 : Number(values.concurrency),
       maximumSearches: values['maximum-searches'] === undefined ? 6 : Number(values['maximum-searches']),
       recentTurns: values['recent-turns'] === undefined ? 0 : Number(values['recent-turns']),
-      resume: Boolean(values.resume), requireSearch: !values['allow-no-search'], language: values.language,
+      resume: Boolean(values.resume), requireSearch: !values['allow-no-search'], persistTrace: !values['no-trace'], language: values.language,
       ...(grader ? { grade: grader.grade, graderId: createHash('sha256').update(fs.readFileSync(graderPath)).digest('hex') } : {}),
       environment, signal, fetchImpl, complete, onProgress: event => {
         progress?.update(event);

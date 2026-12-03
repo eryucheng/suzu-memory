@@ -291,6 +291,7 @@ export function seedRoutingAudit({
   executedRoutes = [],
   candidates = [],
   convergenceCandidates = [],
+  fullCandidateAudit = false,
   primaryMemoryId = "",
   routeStatus = {},
   bm25Routing = {},
@@ -299,7 +300,7 @@ export function seedRoutingAudit({
   const convergenceOnly = convergenceCandidates.filter(
     (candidate) => !directIds.has(candidate.node.id),
   );
-  const auditedConvergence = convergenceOnly.slice(0, 10);
+  const auditedConvergence = fullCandidateAudit ? convergenceOnly : convergenceOnly.slice(0, 10);
   const all = new Map();
   for (const candidate of [...candidates, ...auditedConvergence]) {
     if (all.has(candidate.node.id)) continue;
@@ -310,6 +311,14 @@ export function seedRoutingAudit({
         ? candidate.admission || "independent"
         : "convergence-only",
       fusedScore: Number(candidate.score),
+      ...(fullCandidateAudit ? {
+        queryRoute: candidate.queryRoute || null,
+        vectorSimilarity: Number.isFinite(candidate.similarity) ? candidate.similarity : null,
+        bm25Score: candidate.bm25?.normalizedScore || 0,
+        entityScore: candidate.entityScore || 0,
+        temporalRanking: candidate.temporalRanking || null,
+        routeContributions: candidate.routeContributions || {},
+      } : {}),
       routes: (candidate.routeMatches || []).map((route) => ({
         route: route.route,
         strength: route.strength,
