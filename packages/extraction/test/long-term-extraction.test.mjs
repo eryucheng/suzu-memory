@@ -908,6 +908,65 @@ test('person anchor allows possessive and relational forms of address while reje
   }, built), /quoted anchor must match/u);
 });
 
+test('person anchor aligns kinship synonyms and word-bounded phrase quotes while rejecting mismatches', () => {
+  const identity = { companionId: 'host', companionName: 'Jolene', primaryUserId: 'deborah', primaryUserName: 'Deborah' };
+  const built = buildLongTermExtractionInput({ identity, messages: [
+    { id: 'm1', role: 'user', speaker: 'Deborah', timestamp: '2026-08-04T09:00:00Z', text: 'I lost my dad two days ago, and I still miss my mom every day.' },
+    { id: 'm2', role: 'assistant', speaker: 'Jolene', timestamp: '2026-08-04T09:05:00Z', text: 'me and my partner played Detroit last week with our friend Mina.' },
+  ] });
+  const entities = [
+    { ref: 'E1', kind: 'person', name: "Deborah's father", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my dad' } },
+    { ref: 'E2', kind: 'person', name: "Deborah's mother", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my mom' } },
+    { ref: 'E3', kind: 'person', name: "Jolene's partner", aliases: [], evidence: { sourceRef: 'M0002', quote: 'me and my partner' } },
+  ];
+  const memories = [
+    { classification: { category: 'event' }, title: "Deborah's father passed away", content: "Deborah's father passed away two days earlier.",
+      subject: { ref: 'E1' }, actors: [{ role: 'experiencer', person: { ref: 'P2' } }], entityRefs: ['E1'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null, confidence: 1, importance: 0.9, evidence: ['M0001'] },
+    { classification: { category: 'identity', target: { identityField: 'other', fieldCardinality: 'single' } },
+      title: "Deborah's mother", content: "Deborah's mother is missed by ⟦P2⟧.", subject: { ref: 'E2' }, actors: [], entityRefs: ['E2'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'current', time: null, confidence: 0.9, importance: 0.7, evidence: ['M0001'] },
+    { classification: { category: 'event' }, title: 'Gaming', content: "⟦P1⟧ played Detroit with Jolene's partner.",
+      subject: { ref: 'P1' }, actors: [{ role: 'participant', person: { ref: 'E3' } }], entityRefs: ['E3'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null, confidence: 0.9, importance: 0.6, evidence: ['M0002'] },
+  ];
+  const normalized = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  assert.equal(normalized.length, 3);
+  assert.equal(normalized[0].entityMentions[0].evidence.quote, 'my dad');
+  assert.equal(normalized[1].entityMentions[0].evidence.quote, 'my mom');
+  assert.equal(normalized[2].entityMentions[0].evidence.quote, 'me and my partner');
+  assert.ok(normalized[0].personSpans.content.some(span => span.entity_id === normalized[0].entityMentions[0].entityId));
+  assert.ok(normalized[2].personSpans.content.some(span => span.entity_id === normalized[2].entityMentions[0].entityId));
+
+  const zhBuilt = buildLongTermExtractionInput({ identity: { companionId: 'host', companionName: '小铃', primaryUserId: 'xia', primaryUserName: '小夏' },
+    messages: [{ id: 'z1', role: 'user', speaker: '小夏', timestamp: '2026-08-04T09:00:00Z', text: '我和我爸去看了我继爸。' }] });
+  const zhMemories = normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E1', kind: 'person', name: '小夏的父亲', aliases: [], evidence: { sourceRef: 'M0001', quote: '我和我爸' } }],
+    memories: [{ classification: { category: 'event' }, title: '出门', content: '小夏的父亲和⟦P2⟧一起出门。',
+      subject: { ref: 'E1' }, actors: [], entityRefs: ['E1'], reality: 'real', evidenceMode: 'explicit',
+      temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] }],
+  }, zhBuilt).memories;
+  assert.equal(zhMemories.length, 1);
+
+  for (const [name, sourceRef, quote] of [
+    ["Deborah's mother", 'M0001', 'my dad'],
+    ["Deborah's father", 'M0001', 'my mom'],
+    ['Mina', 'M0002', 'friend'],
+    ["Jolene's art", 'M0002', 'me and my partner'],
+  ]) {
+    assert.throws(() => normalizeGeneratedLongTermExtraction({
+      entities: [{ ref: 'E1', kind: 'person', name, aliases: [], evidence: { sourceRef, quote } }],
+      memories: [{ ...memories[0], evidence: [sourceRef] }],
+    }, built), /quoted anchor must match/u);
+  }
+  assert.throws(() => normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E1', kind: 'person', name: '小夏的父亲', aliases: [], evidence: { sourceRef: 'M0001', quote: '我继爸' } }],
+    memories: [{ classification: { category: 'event' }, title: '探望', content: '小夏的父亲。',
+      subject: { ref: 'E1' }, actors: [], entityRefs: ['E1'], reality: 'real', evidenceMode: 'explicit',
+      temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] }],
+  }, zhBuilt), /原话锚点应对应姓名或称谓/u);
+});
+
 test('extraction decoder normalizes temporalState ongoing to in_progress', () => {
   const built = buildLongTermExtractionInput({
     messages: [{ id: 'm1', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'I am working on my thesis.' }],

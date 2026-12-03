@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { actorEntityId, createPersonModelCodec, createPersonFactView, listPersonFacts, personEntity, personWorldKey,
   boundActorEntity, entityLabelKey, entityLabelMatches, entityNameKey, extractedMemoryWorld, memoryWorldScope,
-  KINSHIP_ROLE_ALIASES, personNameTerms, mergePersonModelTables, normalizePersonText, decodePersonText, encodePersonText } from '@suzu-memory/core';
+  KINSHIP_ROLE_ALIASES, personRoleCode, personNameTerms, mergePersonModelTables, normalizePersonText, decodePersonText, encodePersonText } from '@suzu-memory/core';
 import { collectExtractionActors, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { extractionRelationshipComparison, readExtractionRelationships } from './relationship-judgment.mjs';
 import { locateExtractionEvidence } from './evidence-references.mjs';
@@ -261,13 +261,26 @@ function stripPossessivePrefix(labelKey) {
   return stripped || labelKey;
 }
 
+function kinshipRoleAliases(roleCode) {
+  if (!roleCode) return [];
+  const role = roleCode.replaceAll('_', ' ');
+  return [...new Set([role, ...(KINSHIP_ROLE_ALIASES.get(role) || [])].map(entityLabelKey).filter(Boolean))];
+}
+
 function personAnchorMatchesName(quote, name) {
   const quoteKey = entityLabelKey(quote);
   const nameKey = entityLabelKey(name);
-  if ([...entityLabelMatches(quoteKey, nameKey)].length) return true;
+  if (!quoteKey || !nameKey) return false;
+  if (!entityLabelMatches(quoteKey, nameKey).next().done) return true;
   const quoteCore = stripPossessivePrefix(quoteKey);
   const nameCore = stripPossessivePrefix(nameKey);
-  return Boolean(quoteCore) && quoteCore === nameCore;
+  if (!quoteCore || !nameCore) return false;
+  if (quoteCore === nameCore) return true;
+  const quoteRole = personRoleCode(quoteCore);
+  const nameRole = personRoleCode(nameCore);
+  if (quoteRole && nameRole) return quoteRole === nameRole;
+  const terms = [nameCore, ...kinshipRoleAliases(nameRole)];
+  return terms.some(term => !entityLabelMatches(quoteKey, term).next().done);
 }
 
 export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId }) {
