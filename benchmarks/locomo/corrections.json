@@ -137,6 +137,13 @@
     },
     {
       "sampleId": "conv-41",
+      "questionIndex": 10,
+      "before": { "evidence": ["D7:1"] },
+      "after": { "evidence": ["D7:5"] },
+      "reason": "D7:5 中 Maria 说自己在收容所做志愿服务时遇见 Jean。D7:1 记录的是写作课。"
+    },
+    {
+      "sampleId": "conv-41",
       "questionIndex": 48,
       "before": { "answer": "The sunday before 3` July 2023" },
       "after": { "answer": "The Sunday before July 31, 2023 (July 30, 2023)" },
