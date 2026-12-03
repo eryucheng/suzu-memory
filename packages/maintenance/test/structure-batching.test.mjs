@@ -392,7 +392,7 @@ test('terminal partial organization remains visible in workload health on a fres
   f.seed(0);
   f.seed(1);
   const structureGenerator = Object.assign(async () => {
-    throw Object.assign(new Error('Organization returned invalid JSON.'), { code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT' });
+    throw Object.assign(new Error('Model output was truncated.'), { code: 'MAX_TOKENS' });
   }, { supportsPlannedOrganization: true, supportsCombinedConsolidation: true });
   const result = await runSemanticMemoryMaintenance({ repository: f.repository, agentId: 'owner',
     structureGenerator, flushStructure: true });
@@ -406,6 +406,50 @@ test('terminal partial organization remains visible in workload health on a fres
   const progress = maintenanceWorkStatus(status, { structureGenerator });
   assert.equal(progress.total, 0);
   assert.equal(progress.failures, 1);
+});
+
+test('malformed planned organization stays queued across maintenance passes until it recovers or exhausts retries', async t => {
+  const filename = path.join(createTestDirectory(path.join(os.tmpdir(), 'suzu-malformed-organization-')), 'memory.db');
+  const f = fixture(t, filename);
+  f.seed(0);
+  f.seed(1);
+  let calls = 0;
+  const structureGenerator = Object.assign(async () => {
+    calls++;
+    throw Object.assign(new Error('Organization returned invalid JSON.'), { code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT' });
+  }, { supportsPlannedOrganization: true, supportsCombinedConsolidation: true });
+  const inspect = () => {
+    const reopened = closeAfterTests(openMemoryDatabase(filename, { readOnly: true }));
+    const status = inspectMaintenance({ repository: new MemoryRepository(reopened), agentId: 'owner' });
+    return { status, progress: maintenanceWorkStatus(status, { structureGenerator }) };
+  };
+
+  const first = await runSemanticMemoryMaintenance({ repository: f.repository, agentId: 'owner',
+    structureGenerator, flushStructure: true });
+  assert.equal(first.status, 'completed');
+  assert.equal(first.consolidation.results[0].status, 'retry-pending');
+  assert.equal(inspect().status.consolidationRuns.planned, 1);
+  assert.equal(inspect().progress.total, 1);
+  assert.equal(inspect().progress.failures, 0);
+
+  const second = await runSemanticMemoryMaintenance({ repository: f.repository, agentId: 'owner', structureGenerator });
+  assert.equal(second.status, 'completed');
+  assert.equal(second.consolidation.results[0].status, 'retry-pending');
+  assert.equal(inspect().status.consolidationRuns.planned, 1);
+
+  const third = await runSemanticMemoryMaintenance({ repository: f.repository, agentId: 'owner', structureGenerator });
+  assert.equal(third.status, 'completed-with-failures');
+  assert.equal(third.consolidation.results[0].status, 'failed');
+  const terminal = inspect();
+  assert.equal(terminal.status.consolidationRuns.planned, 0);
+  assert.equal(terminal.status.consolidationRuns.failed, 1);
+  assert.equal(terminal.progress.total, 0);
+  assert.equal(terminal.progress.failures, 1);
+
+  const callsAtLimit = calls;
+  const fourth = await runSemanticMemoryMaintenance({ repository: f.repository, agentId: 'owner', structureGenerator });
+  assert.equal(fourth.consolidation.selected, 0);
+  assert.equal(calls, callsAtLimit);
 });
 
 test('an added history link makes the queue ready immediately across database connections', t => {

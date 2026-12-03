@@ -1665,3 +1665,183 @@ test('a nested summary blocks regeneration but does not block adding topic membe
   assert.equal((await run()).status, 'already-finished');
   assert.equal(decisions, 1); assert.equal(summaries, 1);
 });
+
+test('planned organization requeues a blocked malformed part, preserves completed outputs, and fills only missing work on retry', async t => {
+  const f = splitOrganizationFixture(t, ':memory:', null);
+  f.plan = planMemoryConsolidation({ ...f, triggerMemoryIds: f.plan.triggerIds, organizeNewMemories: true,
+    metadata: { newMemoryPlan: { version: 2, groups: [
+      { memoryIds: ['a-closed', 'b-refund'] }, { memoryIds: ['c-train', 'd-arrived'] },
+    ] } } });
+  const calls = [];
+  let attempt = 1;
+  const generator = Object.assign(async request => {
+    if (request.schemaName === singleSummaryName || request.schemaName === STRUCTURE_SUMMARY_BATCH_NAME) {
+      const input = JSON.parse(request.input);
+      calls.push({ schema: request.schemaName, members: (input.members || input.memories || []).map(m => m.title).sort() });
+      return { output: summaryResult(request, { title: 'Itinerary stage', content: 'The museum closure and subsequent train travel.' }) };
+    }
+    assert.equal(request.schemaName, ORGANIZATION_SCHEMA_NAME);
+    const input = JSON.parse(request.input);
+    const anchors = input.relationContext?.anchorMemoryIds || input.retrospectiveContext.triggerMemoryIds;
+    calls.push({ schema: request.schemaName, anchors, tasks: input.tasks });
+    if (attempt === 1 && anchors.includes('a-closed') && anchors.includes('b-refund')) {
+      throw Object.assign(new Error('Unexpected non-whitespace character after JSON'), {
+        code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT',
+      });
+    }
+    if (attempt === 1 && anchors.length === 1 && anchors[0] === 'a-closed') {
+      return { output: {
+        relations: { proposals: [{ relation: 'causes', fromMemoryId: 'museum-booking', toMemoryId: 'a-closed',
+          evidenceSourceIds: [f.museumSource.id], confidence: 0.9, rationale: 'Booking preceded the closure discovery.' }] },
+        continuity: noContinuation(input.continuityEvents || []),
+      } };
+    }
+    if (anchors.includes('c-train')) {
+      return { output: {
+        structure: { proposals: [creation(['c-train', 'd-arrived'], 'Train journey')] },
+        relations: { proposals: [{ relation: 'causes', fromMemoryId: 'a-closed', toMemoryId: 'c-train',
+          evidenceSourceIds: [f.museumSource.id, f.source.id], confidence: 0.9, rationale: 'Because the museum closed, Lin took the train instead.' }] },
+        continuity: noContinuation(input.continuityEvents || []),
+      } };
+    }
+    if (anchors.length === 1 && anchors[0] === 'a-closed') {
+      assert.deepEqual(input.tasks, ['structure']);
+      return { output: { structure: { proposals: [creation(['museum-booking', 'a-closed'], 'Museum closure')] } } };
+    }
+    return { output: { structure: { proposals: [] }, relations: { proposals: [] }, continuity: noContinuation(input.continuityEvents || []) } };
+  }, { supportsCombinedConsolidation: true, supportsPlannedOrganization: true });
+
+  const run = () => runMemoryConsolidation({ ...f, runId: f.plan.id, structureGenerator: generator, relationGenerator: generator });
+  const first = await run();
+  assert.equal(first.status, 'retry-pending', first.error);
+  assert.equal(first.run.status, 'planned');
+  assert.equal(first.run.attempt_count, 1);
+  assert.equal(first.run.failureHistory.length, 1);
+  assert.equal(first.run.failureHistory[0].details.errorCode, 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT');
+  assert.deepEqual(first.run.failureHistory[0].details.blockedParts.map(item => item.anchorMemoryIds), [['a-closed']]);
+  assert.deepEqual(first.run.failureHistory[0].details.blockedParts[0].missingOutputs, ['structure']);
+  assert.equal(f.repository.listStructureProposals(f.agentId).length, 1, 'Healthy group structure proposal must be committed on attempt 1.');
+  assert.equal(f.repository.listRelationProposals(f.agentId).length, 2, 'Completed relations from both groups must be preserved.');
+  assert.ok(f.repository.listClaimableConsolidationRuns(f.agentId).some(run => run.id === f.plan.id));
+
+  attempt = 2;
+  const callsBeforeRetry = calls.length;
+  const second = await run();
+  assert.equal(second.status, 'completed', second.error);
+  assert.equal(second.run.status, 'completed');
+  assert.equal(second.run.error_message, '');
+  const retryCalls = calls.slice(callsBeforeRetry);
+  assert.deepEqual(retryCalls.filter(item => item.schema === ORGANIZATION_SCHEMA_NAME), [
+    { schema: ORGANIZATION_SCHEMA_NAME, anchors: ['a-closed'], tasks: ['structure'] },
+  ]);
+  assert.equal(retryCalls.filter(item => item.schema === singleSummaryName).length, 1, 'Only the newly staged group should be summarized.');
+  assert.equal(f.repository.listStructureProposals(f.agentId).length, 2);
+  assert.equal(f.repository.listRelationProposals(f.agentId).length, 2);
+  assert.equal(second.run.structureProposalIds.length, 2);
+  assert.equal(second.run.relationProposalIds.length, 2);
+
+  const callsAfterFinish = calls.length;
+  assert.equal((await run()).status, 'already-finished');
+  assert.equal(calls.length, callsAfterFinish);
+});
+
+test('planned organization stops retrying malformed blocked parts at maxAttempts and preserves healthy proposals', async t => {
+  const f = splitOrganizationFixture(t, ':memory:', null);
+  f.plan = planMemoryConsolidation({ ...f, triggerMemoryIds: f.plan.triggerIds, organizeNewMemories: true,
+    metadata: { newMemoryPlan: { version: 2, groups: [
+      { memoryIds: ['a-closed', 'b-refund'] }, { memoryIds: ['c-train', 'd-arrived'] },
+    ] } } });
+  const orgCalls = [];
+  const generator = Object.assign(async request => {
+    if (request.schemaName === singleSummaryName) {
+      return { output: { title: 'Train journey', content: 'Lin took the train and arrived.' } };
+    }
+    const { relationContext: { anchorMemoryIds }, continuityEvents } = JSON.parse(request.input);
+    orgCalls.push(anchorMemoryIds);
+    if (anchorMemoryIds.includes('a-closed')) {
+      throw Object.assign(new Error('Unexpected non-whitespace character after JSON'), {
+        code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT',
+      });
+    }
+    return { output: {
+      structure: { proposals: anchorMemoryIds.includes('c-train') ? [creation(['c-train', 'd-arrived'], 'Train journey')] : [] },
+      relations: { proposals: anchorMemoryIds.includes('c-train') ? [{ relation: 'causes', fromMemoryId: 'a-closed', toMemoryId: 'c-train',
+        evidenceSourceIds: [f.museumSource.id, f.source.id], confidence: 0.9, rationale: 'Because the museum closed, Lin took the train instead.' }] : [] },
+      continuity: noContinuation(continuityEvents || []),
+    } };
+  }, { supportsCombinedConsolidation: true, supportsPlannedOrganization: true });
+
+  const run = () => runMemoryConsolidation({ ...f, runId: f.plan.id, structureGenerator: generator, relationGenerator: generator });
+  const first = await run();
+  assert.equal(first.status, 'retry-pending');
+  assert.equal(first.run.attempt_count, 1);
+  assert.equal(f.repository.listStructureProposals(f.agentId).length, 1);
+  assert.equal(f.repository.listRelationProposals(f.agentId).length, 1);
+
+  const second = await run();
+  assert.equal(second.status, 'retry-pending');
+  assert.equal(second.run.attempt_count, 2);
+
+  const third = await run();
+  assert.equal(third.status, 'failed');
+  assert.equal(third.run.status, 'failed');
+  assert.equal(third.run.review_state, 'pending');
+  assert.equal(third.run.attempt_count, 3);
+  assert.equal(third.run.failureHistory.length, 3);
+  assert.ok(third.run.failureHistory.every(entry => entry.details.errorCode === 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT'));
+  assert.equal(third.run.structureProposalIds.length, 1);
+  assert.equal(third.run.relationProposalIds.length, 1);
+  assert.ok(third.run.metadata.organizationProgress.parts.some(part => part.status === 'blocked'
+    && part.errorCode === 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT'));
+  assert.equal(orgCalls.filter(anchors => anchors.includes('c-train')).length, 1, 'Completed sibling group must never be replayed.');
+  assert.ok(!f.repository.listClaimableConsolidationRuns(f.agentId).some(run => run.id === f.plan.id));
+
+  const totalCalls = orgCalls.length;
+  assert.equal((await run()).status, 'already-finished');
+  assert.equal(orgCalls.length, totalCalls);
+});
+
+test('planned organization retries a malformed structure summary failure without replaying membership or sibling summaries', async t => {
+  const f = fixture(t);
+  let orgCalls = 0, summaryCalls = 0;
+  let failRefundSummary = true;
+  const generator = Object.assign(async request => {
+    if (request.schemaName === ORGANIZATION_SCHEMA_NAME) {
+      orgCalls++;
+      const input = JSON.parse(request.input);
+      return { output: {
+        structure: { proposals: [creation(['old', 'closed'], 'Museum closure'), creation(['cancelled', 'refund'], 'Refund')] },
+        relations: { proposals: [] },
+        continuity: noContinuation(input.continuityEvents || []),
+      } };
+    }
+    summaryCalls++;
+    const input = JSON.parse(request.input);
+    const groups = input.groups || [{ key: 'single', members: input.members }];
+    const hasRefund = (input.memories || input.members || []).some(memory => memory.title === 'refund');
+    if (failRefundSummary && hasRefund) {
+      if (input.groups?.length === 2) {
+        const closure = input.groups.find(group => group.memberIds.every(id =>
+          input.memories.find(memory => memory.id === id)?.title !== 'refund'));
+        return { output: { [closure.key]: { title: 'Museum closure', content: 'Lin planned a visit and learned the museum was closed.' } } };
+      }
+      throw Object.assign(new Error('Summary returned invalid JSON.'), { code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT' });
+    }
+    return { output: summaryResult(request, { title: 'Refund', content: 'Lin cancelled the visit and received a refund.' }) };
+  }, { supportsCombinedConsolidation: true, supportsPlannedOrganization: true });
+
+  const run = () => runMemoryConsolidation({ ...f, runId: f.plan.id, structureGenerator: generator, relationGenerator: generator });
+  const first = await run();
+  assert.equal(first.status, 'retry-pending', first.error);
+  assert.equal(first.run.status, 'planned');
+  assert.equal(f.repository.listStructureProposals(f.agentId).length, 1);
+  assert.equal(first.run.failureHistory[0].details.failedStructurePlans.length, 1);
+
+  failRefundSummary = false;
+  const summariesBeforeRetry = summaryCalls;
+  const second = await run();
+  assert.equal(second.status, 'completed', second.error);
+  assert.equal(orgCalls, 1, 'Completed organization membership must not be replayed.');
+  assert.equal(summaryCalls, summariesBeforeRetry + 1, 'Only the failed summary should be retried.');
+  assert.equal(f.repository.listStructureProposals(f.agentId).length, 2);
+});

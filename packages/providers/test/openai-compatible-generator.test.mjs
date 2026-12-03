@@ -368,3 +368,44 @@ test("retries a broken HTTP response envelope without exposing its body", async 
       && !error.message.includes("private upstream proxy body"),
   );
 });
+
+test("recovers a complete JSON object followed by trailing prose while rejecting structural JSON corruption", async () => {
+  const runContent = async content => {
+    const generate = createOpenAiCompatibleStructuredGenerator({
+      connection: { baseUrl: "https://api.example.test/v1", model: "fixture", apiKey: "secret" },
+      fetchImpl: async () => response({ choices: [{ finish_reason: "stop", message: { content } }] }),
+    });
+    return generate({ input: "evidence", systemPrompt: "analyze" });
+  };
+
+  for (const content of [
+    '{"structure":{"creations":[],"attachments":[]},"note":"a } and \\"quote\\" inside"}\n\nNote: No new groups were needed.',
+    '```json\n{"structure":{"creations":[],"attachments":[]}}\n```\n说明：已完成整理。',
+    '{"ok":true} Done.',
+  ]) {
+    const result = await runContent(content);
+    assert.equal(typeof result.output, "object");
+    assert.ok(!Array.isArray(result.output));
+  }
+
+  for (const corrupted of [
+    '{"structure":{"creations":[]}}, "relations":{"proposals":[]}}',
+    '{"structure":{"creations":[]}} "relations":{"proposals":[]}}',
+    '{"a":1}{"a":2}',
+    '{"a":1}\n{"a":2}',
+    '{"a":1}\nCorrection: {"a":2}',
+    '```json\n{"a":1}\n```\n```json\n{"a":2}\n```',
+    '{"a":1}}',
+    '{"a":1} }',
+    '{"a":1}garbage',
+    '{"a":1}\ntrue',
+    '{"a":1}\n[1, 2]',
+    '{"a":1',
+  ]) {
+    await assert.rejects(
+      () => runContent(corrupted),
+      error => error.code === "MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT" && /不是有效 JSON/u.test(error.message),
+      `Expected strict rejection for: ${corrupted}`,
+    );
+  }
+});

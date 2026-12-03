@@ -42,6 +42,38 @@ function jsonText(value) {
   return clean(value).replace(/^\uFEFF/u, '').replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '').trim();
 }
 
+function leadingJsonObject(text) {
+  if (!text.startsWith('{')) return null;
+  const closing = [];
+  let quoted = false, escaped = false, end = 0;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') closing.push(char === '{' ? '}' : ']');
+    else if (char === '}' || char === ']') {
+      if (closing.pop() !== char) return null;
+      if (!closing.length) { end = index + 1; break; }
+    }
+  }
+  if (!end || end >= text.length) return null;
+  const rawTrailing = text.slice(end);
+  let trailing = rawTrailing.trim();
+  const closedFence = trailing.startsWith('```');
+  if (closedFence) trailing = trailing.slice(3).trim();
+  else if (!/^\s/u.test(rawTrailing)) return null;
+  if (trailing && (/^[,:{}[\]"]/u.test(trailing) || /[{}]/u.test(trailing)
+    || /^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/u.test(trailing))) return null;
+  const parsed = JSON.parse(text.slice(0, end));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed;
+}
+
 function parseJsonContent(value, english) {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   const text = jsonText(value);
@@ -54,6 +86,12 @@ function parseJsonContent(value, english) {
     }
     return parsed;
   } catch (cause) {
+    try {
+      const recovered = leadingJsonObject(text);
+      if (recovered) return recovered;
+    } catch {
+      // Preserve the original strict JSON parse failure.
+    }
     const error = new Error((english ? 'The memory provider did not return valid JSON: ' : '记忆处理 API 返回的不是有效 JSON：') + cause.message, { cause });
     error.code = 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT';
     Object.defineProperty(error, 'rawOutput', { value });

@@ -17,8 +17,67 @@ import { prepareStructureMemberships, stageStructureMemberships, finalizeStructu
 import { ORGANIZATION_PLAN_VERSION, organizationBudget, planNewMemoryGroups, newOrganizationPart,
   partitionOrganizationPart, prepareOrganizationPart } from './organization-token-budget.mjs';
 
+const NON_RETRYABLE_CONSOLIDATION_ERROR_CODES = new Set([
+  "MEMORY_STRUCTURE_INPUT_TOO_LARGE",
+  "MEMORY_STATE_ANALYSIS_INPUT_TOO_LARGE",
+  "INPUT_EVENT_CHUNK_LIMIT",
+  "MEMORY_STRUCTURE_OUTPUT_FULL",
+  "MEMORY_OUTPUT_LIMIT",
+  "MAX_TOKENS",
+]);
+
 function clean(value) {
   return String(value ?? "").trim();
+}
+
+function isRetryableConsolidationErrorCode(code) {
+  const normalized = clean(code);
+  return Boolean(normalized) && !NON_RETRYABLE_CONSOLIDATION_ERROR_CODES.has(normalized);
+}
+
+function isRetryableStructurePlanFailure(group) {
+  return Boolean(group && !group.proposalId && group.failure
+    && group.failure.category === "execution-failure"
+    && isRetryableConsolidationErrorCode(group.failure.code));
+}
+
+function retryableStaleOutputs(part) {
+  if (part.status !== "completed" || part.result?.status !== "partial-failure") return [];
+  const covered = new Set([...(part.coveredOutputs || []), ...(part.completedOutputs || [])]);
+  return ["structure", "relations", "continuity"].filter(key =>
+    !covered.has(key) && part[key]?.status === "partial-failure"
+    && part[key].rejected?.some(item => item.category === "stale-input" && item.retryable));
+}
+
+function resumeRetryablePlannedWork(progress) {
+  for (const part of progress.parts || []) {
+    if (part.status === "blocked" && isRetryableConsolidationErrorCode(part.errorCode)) {
+      const covered = [...new Set([...(part.coveredOutputs || []), ...(part.completedOutputs || [])])];
+      if (covered.length) part.coveredOutputs = covered;
+      else delete part.coveredOutputs;
+      part.status = "pending";
+      delete part.outputRetried;
+      delete part.error;
+      delete part.errorCode;
+      delete part.providerDiagnostics;
+      delete part.missingOutputs;
+      delete part.decodeErrors;
+      delete part.completedOutputs;
+      continue;
+    }
+    const staleOutputs = retryableStaleOutputs(part);
+    if (staleOutputs.length) {
+      const covered = [...new Set([...(part.coveredOutputs || []), ...(part.completedOutputs || [])])];
+      if (covered.length) part.coveredOutputs = covered;
+      for (const key of staleOutputs) delete part[key];
+      part.status = "pending";
+      delete part.result;
+      delete part.completedOutputs;
+    }
+  }
+  for (const group of progress.structurePlans || []) {
+    if (isRetryableStructurePlanFailure(group)) delete group.failure;
+  }
 }
 
 function proposalIds(result) {
@@ -227,6 +286,9 @@ export async function runMemoryConsolidation({
     return { prepared, request, budgetOverflow };
   };
   try {
+    if (planned && run.attempt_count > 1 && progress.planVersion === ORGANIZATION_PLAN_VERSION) {
+      resumeRetryablePlannedWork(progress);
+    }
     if ((unified || run.metadata.accumulatedStructureBatchId) && !progress.associations
       && progress.parts.some(part => part.status === 'pending' && !part.associations && !part.coveredOutputs?.includes('associations'))) {
       await syncOrganizationCandidateEmbeddings({ repository, agentId: normalizedAgentId, memoryIds: run.triggerIds,
@@ -404,11 +466,81 @@ export async function runMemoryConsolidation({
         warnings: [...(structure?.warnings || []), ...final.warnings] };
       checkpoint();
     }
+    const retryableBlockedParts = planned
+      ? progress.parts.filter(part => part.status === "blocked" && isRetryableConsolidationErrorCode(part.errorCode))
+      : [];
+    const retryablePlanFailures = planned
+      ? progress.structurePlans.filter(isRetryableStructurePlanFailure)
+      : [];
+    const retryablePartialParts = planned
+      ? progress.parts.filter(part => retryableStaleOutputs(part).length > 0)
+      : [];
     if (planned && !inputsCurrent()) {
       const before = new Map(inputVersion().memories.map(memory => [memory.id, memory.fingerprint]));
       const after = readOrganizationWorkInput(repository, normalizedAgentId, run.triggerIds);
       const changed = after.memories.filter(memory => memory.fingerprint !== before.get(memory.id)).map(memory => memory.id);
-      if (changed.length) return replan(changed);
+      if (changed.length) {
+        const incompleteIds = [
+          ...retryableBlockedParts.flatMap(part => part.relationContext?.anchorMemoryIds || []),
+          ...retryablePartialParts.flatMap(part => part.relationContext?.anchorMemoryIds || []),
+          ...retryablePlanFailures.flatMap(group => group.memberIds || []),
+        ];
+        return replan([...new Set([...changed, ...incompleteIds])]);
+      }
+    }
+    if (retryableBlockedParts.length || retryablePlanFailures.length || retryablePartialParts.length) {
+      const blockedPartDetails = retryableBlockedParts.map(part => ({
+        partId: part.id,
+        anchorMemoryIds: part.relationContext?.anchorMemoryIds || [],
+        coveredOutputs: [...new Set([...(part.coveredOutputs || []), ...(part.completedOutputs || [])])],
+        missingOutputs: part.missingOutputs || [],
+        errorCode: clean(part.errorCode),
+        error: clean(part.error),
+      }));
+      const failedPlanDetails = retryablePlanFailures.map(group => ({
+        planId: group.id,
+        kind: group.kind,
+        operation: group.operation,
+        memberIds: group.memberIds || [],
+        errorCode: clean(group.failure?.code),
+        error: clean(group.failure?.error),
+      }));
+      const stalePartDetails = retryablePartialParts.map(part => ({
+        partId: part.id,
+        anchorMemoryIds: part.relationContext?.anchorMemoryIds || [],
+        staleOutputs: retryableStaleOutputs(part),
+      }));
+      const primaryError = clean(retryableBlockedParts[0]?.error || retryablePlanFailures[0]?.failure?.error)
+        || "Organization left incomplete retryable work; pending items remain queued for retry.";
+      const primaryErrorCode = clean(retryableBlockedParts[0]?.errorCode
+        || retryablePlanFailures[0]?.failure?.code
+        || "MEMORY_ORGANIZATION_INCOMPLETE_WORK");
+      const failed = repository.failConsolidationRun({
+        agentId: normalizedAgentId,
+        runId: run.id,
+        structureProposalIds: structureIds,
+        relationProposalIds: relationIds,
+        errorMessage: primaryError,
+        retry: true,
+        errorDetails: {
+          stage: "retrospective-consolidation",
+          errorCode: primaryErrorCode,
+          errorName: "Error",
+          category: "incomplete-organization-work",
+          ...(blockedPartDetails.length ? { blockedParts: blockedPartDetails } : {}),
+          ...(failedPlanDetails.length ? { failedStructurePlans: failedPlanDetails } : {}),
+          ...(stalePartDetails.length ? { staleParts: stalePartDetails } : {}),
+          providerDiagnostics: retryableBlockedParts[0]?.providerDiagnostics || {},
+        },
+        workerId,
+      });
+      return {
+        status: failed.status === "planned" ? "retry-pending" : "failed",
+        error: primaryError,
+        run: failed,
+        structure,
+        relations,
+      };
     }
     const partial = planned && (blocked || progress.parts.some(part => part.result?.status === 'partial-failure')
       || progress.structurePlans.some(group => group.failure));
@@ -439,7 +571,7 @@ export async function runMemoryConsolidation({
       structureProposalIds: structureIds,
       relationProposalIds: relationIds,
       errorMessage: error.message,
-      retry: !["MEMORY_STRUCTURE_INPUT_TOO_LARGE", "MEMORY_STRUCTURE_OUTPUT_FULL", "MEMORY_OUTPUT_LIMIT", "MAX_TOKENS"].includes(error.code),
+      retry: !NON_RETRYABLE_CONSOLIDATION_ERROR_CODES.has(error.code),
       errorDetails: {
         stage: "retrospective-consolidation",
         errorCode: clean(error.code),
