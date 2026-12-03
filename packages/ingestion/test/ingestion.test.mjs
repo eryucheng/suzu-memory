@@ -103,18 +103,20 @@ test('resuming the same E keeps its validated identity when the original draft c
 });
 
 test('resuming an E at a second occurrence retains identity only when both fragments support the same person', async t => {
-  for (const [name, firstClause, secondClause, samePerson] of [
+  for (const [name, firstClause, secondClause, samePerson, secondQuote = name] of [
     ['小林', '小林进来了。', '小林坐下了。', true],
     ['小林', '小林进来了。', '小林坐在另一个车站。', true],
     ['小林', '小林进来了。', '另一个同名的小林坐下了。', false],
     ['小林', '小林先到。', '另一个小林后来到。', false],
+    ['小林', '小林先到。', '另一个叫小林的人后来到。', false, '另一个叫小林的人'],
     ['Mira', 'Mira came first.', ' Another Mira came much later.', false],
+    ['Mira', 'Mira came first.', ' Another person named Mira came much later.', false, 'Another person named Mira'],
   ]) {
     const text = firstClause + secondClause;
     await t.test(text, async () => {
       const built = buildLongTermExtractionInput({ identity: IDENTITY, messages: [{ id: 'two-fragments', role: 'user', text }] });
       const declaration = index => ({ ref: 'E1', kind: 'person', name, aliases: [],
-        evidence: { sourceRef: 'M0001.' + index, quote: name } });
+        evidence: { sourceRef: 'M0001.' + index, quote: index === 1 ? name : secondQuote } });
       const candidate = index => ({ index, evidenceSourceRefs: ['M0001'], reason: 'Restore a saved draft.',
         draft: { entities: [declaration(index)], memories: [{ title: name, content: index === 1 ? firstClause : secondClause.trimStart(),
           classification: { category: 'event' }, subject: { ref: 'E1' }, actors: [], reality: 'real', evidenceMode: 'explicit',

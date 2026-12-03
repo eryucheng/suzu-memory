@@ -299,13 +299,15 @@ test('two fragments of one message can identify one person while keeping separat
   assert.equal(subjects[0], subjects[1]);
 });
 
-test('short name quotes in separate fragments preserve identities distinguished by the parent message', async t => {
-  for (const [first, second, names] of [
+test('name quotes in separate fragments preserve identities distinguished by the parent message', async t => {
+  for (const [first, second, names, secondQuote = names[1]] of [
     ['小林先到。', '另一个小林后来到。', ['小林', '小林']],
+    ['小林先到。', '另一个叫小林的人后来到。', ['小林', '小林'], '另一个叫小林的人'],
     ['小林先到。', '另一位小林后来到。', ['小林', '小林']],
     ['小林先到。', '第二个小林后来到。', ['小林', '小林']],
     ['小林先到。', '另外一个小林后来到。', ['小林', '小林']],
     ['Mira came first.', ' Another Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' Another person named Mira came much later.', ['Mira', 'Mira'], 'Another person named Mira'],
     ['Mira came first.', ' The other Mira came much later.', ['Mira', 'Mira']],
     ['Mira came first.', ' A second Mira came much later.', ['Mira', 'Mira']],
     ['Mira came first.', ' Mira (the other one) came much later.', ['Mira', 'Mira']],
@@ -318,7 +320,8 @@ test('short name quotes in separate fragments preserve identities distinguished 
       const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository,
         messages: [{ id: 'two-people', role: 'user', text: first + second }] });
       const entities = names.map((name, index) => ({
-        ref: 'E' + (index + 1), kind: 'person', name, aliases: [], evidence: { sourceRef: 'M0001.' + (index + 1), quote: name },
+        ref: 'E' + (index + 1), kind: 'person', name, aliases: [],
+        evidence: { sourceRef: 'M0001.' + (index + 1), quote: index === 0 ? name : secondQuote },
       }));
       const payload = { entities, memories: entities.map(({ ref }, index) => ({
         ...evidenceEvent, content: index ? second.trimStart() : first, subject: { ref },
@@ -326,6 +329,7 @@ test('short name quotes in separate fragments preserve identities distinguished 
       const { memories } = normalizeGeneratedLongTermExtraction(payload, built);
       const ids = memories.map(memory => memory.entityMentions[0].entityId);
       assert.notEqual(ids[0], ids[1]);
+      assert.equal(memories[1].entityMentions[0].evidence.quote, secondQuote);
       const saved = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
         messages: built.messages, generatedMemories: memories, batchId: 'two-people' });
       assert.deepEqual(saved.candidateResults.map(result => result.status), ['created', 'created']);

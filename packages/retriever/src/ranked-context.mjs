@@ -5,7 +5,8 @@ import { createSeedLexicalScorer } from './seed-routes.mjs';
 import { closedStateLabel, goalCalendarLabel, stateStatusLabel } from './context-renderer.mjs';
 import { hasLeadingDialogueReference, memoryWorldsCompatible, reportedStateEvidenceAvailable } from '@suzu-memory/core';
 
-const clean = value => String(value || '').normalize('NFKC').toLowerCase().trim();
+const normalize = value => String(value || '').normalize('NFKC').toLowerCase();
+const clean = value => normalize(value).trim();
 const occurrenceKey = node => [node.world_id, node.world_frame, node.subject_role, node.subject_key,
   node.kind === 'utterance' ? node.metadata?.speaker : '', node.event_date, node.event_start,
   node.valid_from, node.valid_to, node.evidence_mode, node.representation_layer, node.temporal_state,
@@ -181,7 +182,16 @@ export function selectRankedContext({
   function contentPeopleKey(node) {
     if (!contentPeople.has(node.id)) {
       const { content } = repository.listMemoryPersonSpans(node.id);
-      contentPeople.set(node.id, JSON.stringify(content.map(span => [span.start_utf16, span.end_utf16, span.entity_id])));
+      if (!content.length) {
+        contentPeople.set(node.id, '[]');
+      } else {
+        const normalized = normalize(node.content);
+        const leading = normalized.length - normalized.trimStart().length;
+        const end = normalized.trimEnd().length;
+        const position = offset => Math.max(0, Math.min(end, normalize(node.content.slice(0, offset)).length) - leading);
+        contentPeople.set(node.id, JSON.stringify(content.map(span =>
+          [position(span.start_utf16), position(span.end_utf16), span.entity_id])));
+      }
     }
     return contentPeople.get(node.id);
   }

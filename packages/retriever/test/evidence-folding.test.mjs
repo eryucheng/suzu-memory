@@ -206,6 +206,24 @@ test('same-body facts with the same subject retain different object identities',
   assert.deepEqual(covered.graph.contextSelection.evidenceFolds, [{ memoryId: 'first', recipientId: 'summary' }]);
 });
 
+test('same-body facts deduplicate matching person spans after Unicode normalization', async t => {
+  const { repository, source, add, search } = fixture(t);
+  repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: 'zhang', displayName: '张三' });
+  const { entity: zhou } = repository.ensureActorEntity({
+    agentId, actorRole: 'other', actorKey: 'zhou', displayName: '小周',
+  });
+  const text = '已核对Ⅱ号联系人名单，与小周确认通过。';
+  const anchor = source('contacts', text);
+  for (const [id, body] of [['first', text], ['duplicate', text.replace('Ⅱ', 'II')]]) {
+    const start = body.indexOf('小周');
+    add(id, { text: body, personSpans: [{ start_utf16: start, end_utf16: start + 2, entity_id: zhou.id }] },
+      [anchor], { subjectRole: 'other', subjectKey: 'zhang', kind: 'fact', title: '已核对联系人名单' });
+  }
+  const result = await search('核对联系人名单', { anchorMemoryIds: ['first'],
+    options: { language: 'zh', maximumContextMemories: 2 } });
+  assert.deepEqual(result.records.map(record => record.memoryId), ['first']);
+});
+
 test('an episode displays each folded event range together with its own source message date', async t => {
   const { repository, source, add, search } = fixture(t);
   for (const [id, occurredAt, startDate, endDate] of [

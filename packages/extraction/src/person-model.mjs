@@ -355,7 +355,7 @@ function addressSpans(message, { start, end }, name, aliases) {
   return matches.length ? matches.map(span => ({ start: start + span.start, end: start + span.end })) : [{ start, end }];
 }
 
-const namesakeBefore = /(?:另(?:外)?一[个位](?:同名的)?|第[二2][个位]|\b(?:another|other|second)\s+)\s*[“"'「『]?$/iu;
+const namesakeBefore = /(?:另(?:外)?一[个位](?:同名的)?(?:\s*(?:名叫|叫))?|第[二2][个位]|\b(?:another|other|second)\s+(?:(?:person\s+)?(?:named|called)\s+)?)\s*[“"'「『]?$/iu;
 const namesakeAfter = /^\s*[（(]\s*(?:另(?:外)?一[个位](?:人|同名者)?|第[二2][个位]人?|(?:the\s+)?(?:other|second)(?:\s+(?:one|person))?)\s*[）)]/iu;
 
 export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId, declarations = [], entityTable }) {
