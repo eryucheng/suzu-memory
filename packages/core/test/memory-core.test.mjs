@@ -4415,6 +4415,23 @@ test('a stored dream frame is used when deriving a memory world from real speech
   assert.deepEqual(extractedMemoryWorld(candidate, source), { reality: 'fictional', worldId: 'chat', worldFrame: 'dream' });
 });
 
+test('real and default drafts inherit an explicit narrative source world', () => {
+  const story = { world_id: 'story', world_frame: 'fictional' };
+  for (const [source, reality, frame] of [
+    [story, 'fictional', 'fictional'],
+    [{ ...story, reality: 'roleplay' }, 'roleplay', 'fictional'],
+    [{ ...story, world_frame: 'dream' }, 'fictional', 'dream'],
+    [{ ...story, world_frame: 'hypothetical' }, 'hypothetical', 'hypothetical'],
+  ]) {
+    const expected = { reality, worldId: 'story', worldFrame: frame };
+    for (const candidate of [{}, { reality: null }, { reality: 'real' }]) {
+      assert.deepEqual(extractedMemoryWorld(candidate, source), expected);
+    }
+  }
+  assert.deepEqual(extractedMemoryWorld({ reality: 'roleplay' }, story),
+    { reality: 'roleplay', worldId: 'story', worldFrame: 'fictional' });
+});
+
 for (const removal of ['delete members', 'unlink members', 'edit world']) test(`retires a manually authored container association when we ${removal}`, () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
   const repository = new MemoryRepository(database);

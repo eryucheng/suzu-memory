@@ -89,29 +89,33 @@ test('fictional conversations archive and recall the same host actors within eac
   const repository = new MemoryRepository(database);
   const agentId = 'story-archive';
   const identity = { agentId, companionId: 'melanie', companionName: 'Melanie', primaryUserId: 'caroline', primaryUserName: 'Caroline' };
-  const save = (id, worldId, worldFrame, activity) => {
+  const save = (id, worldId, worldFrame, activity, reality) => {
     const built = buildLongTermExtractionInput({ repository, identity, messages: [{ id, worldId, worldFrame,
       role: 'user', speaker: 'Caroline', text: `Melanie and I ${activity}.`, timestamp: '2026-10-10T08:00:00Z' }] });
     const refs = new Map(Object.entries(built.personModel.people).map(([ref, [, name]]) => [name, ref]));
     const [user, companion] = [refs.get('Caroline'), refs.get('Melanie')];
     const draft = { classification: { category: 'event' }, subject: { ref: user },
       actors: [{ role: 'participant', person: { ref: companion } }], title: activity,
-      content: `⟦${user}⟧ and ⟦${companion}⟧ ${activity}.`, reality: worldFrame === 'fictional' ? 'fictional' : 'real',
+      content: `⟦${user}⟧ and ⟦${companion}⟧ ${activity}.`, ...(reality !== undefined && { reality }),
       evidenceMode: 'explicit', temporalState: 'historical', revisionAction: 'add', confidence: 1, importance: .7,
       sourceRefs: [built.messages[0].memoryRef] };
+    const expectedReality = worldFrame === 'relational' ? 'real' : 'fictional';
     const { memories } = normalizeGeneratedLongTermExtraction({ memories: [draft] }, built);
+    assert.equal(memories[0].reality, expectedReality);
     const archived = archiveLongTermEvidence({ repository, agentId, identity, batchId: id, messages: built.messages,
       generatedMemories: memories, recordedAt: '2026-10-10T08:01:00Z' });
     assert.equal(archived.memoriesStored, 1);
     const memoryId = archived.candidateResults[0].memoryId;
-    assert.equal(repository.getMemory(memoryId).subject_key, 'caroline');
+    const stored = repository.getMemory(memoryId);
+    assert.equal(stored.subject_key, 'caroline');
+    assert.deepEqual([stored.reality, stored.world_id, stored.world_frame], [expectedReality, worldId, worldFrame]);
     assert.equal(repository.listMemorySources(memoryId)[0].content, `Melanie and I ${activity}.`);
     return { memoryId, people: repository.listMemoryPersonSpans(memoryId).content.map(span => span.entity_id) };
   };
   const ordinary = save('ordinary', 'home', 'relational', 'visited the orchard');
-  const story = save('first', 'lake', 'fictional', 'lit a blue lantern');
+  const story = save('first', 'lake', 'fictional', 'lit a blue lantern', 'real');
   const other = save('other', 'garden', 'fictional', 'lit a red lantern');
-  const later = save('later', 'lake', 'fictional', 'sailed across the lake');
+  const later = save('later', 'lake', 'fictional', 'sailed across the lake', null);
   assert.deepEqual(later.people, story.people);
   assert.equal(new Set([...ordinary.people, ...story.people, ...other.people]).size, 6);
   database.close();
@@ -125,6 +129,30 @@ test('fictional conversations archive and recall the same host actors within eac
     personEntityIds: [story.people[0]], world: { id: 'lake', frame: 'fictional' }, now: '2026-10-10T09:00:00Z' });
   assert.ok(selected.records.some(record => record.kind === 'utterance' && record.text.includes('Melanie and I lit a blue lantern.')));
   assert.ok(selected.records.every(record => record.world.worldId === 'lake'));
+});
+
+test('an in-world draft can only use person references from its source world', () => {
+  const identity = { companionId: 'suzu', companionName: 'Suzu', primaryUserId: 'lin', primaryUserName: 'Lin' };
+  const worlds = [['home', 'relational'], ['lake', 'fictional'], ['garden', 'fictional']];
+  const built = buildLongTermExtractionInput({ identity, messages: worlds.map(([worldId, worldFrame]) => ({
+    id: worldId, worldId, worldFrame, role: 'user', speaker: 'Lin', text: 'I carried a lantern.',
+    timestamp: '2026-10-10T08:00:00Z',
+  })) });
+  const lin = built.participants.find(person => person.actorRole === 'user');
+  const [home, lake, garden] = built.messages.map(message => built.personModel.reference(lin, message));
+  assert.equal(new Set([home, lake, garden]).size, 3);
+  const draft = { title: 'Lantern', content: `⟦${lake}⟧ carried a lantern.`, subject: { ref: lake },
+    classification: { category: 'event' }, reality: 'real', evidenceMode: 'explicit', temporalState: 'completed',
+    confidence: 1, importance: 0.7, sourceRefs: [built.messages[1].memoryRef] };
+  const normalize = memory => normalizeGeneratedLongTermExtraction({ memories: [memory] }, built).memories[0];
+  const local = normalize(draft);
+  assert.equal(local.reality, 'fictional');
+  assert.deepEqual(local.personSpans.content.map(span => span.entity_id), [local.subjectEntityId]);
+  for (const ref of [home, garden]) {
+    assert.throws(() => normalize({ ...draft, subject: { ref } }), /Unassigned person reference/u);
+    assert.throws(() => normalize({ ...draft, content: `⟦${ref}⟧ carried a lantern.` }), /Unassigned person reference/u);
+  }
+  assert.throws(() => normalize({ ...draft, sourceRefs: [built.messages[0].memoryRef] }), /Unassigned person reference/u);
 });
 
 test('extraction requires the memory world and derives actor confidence', async t => {

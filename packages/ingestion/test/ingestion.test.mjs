@@ -3367,7 +3367,7 @@ test('repair receives its archive window, owner and read-only context', async ()
   const source = (id, text) => event({ eventId: id, world: { frame: 'fictional', id: 'story' }, content: { text } });
   const corrected = generatedEventCandidate({ title: content, content, subjectRole: 'user', subjectName: 'User',
     actorRoles: [{ role: 'experiencer', actorRole: 'user', actorName: 'User', confidence: 1 }],
-    reality: 'fictional', eventDate: '', eventStart: '', sourceRefs: ['M0001', 'M0002'] });
+    reality: 'real', eventDate: '', eventStart: '', sourceRefs: ['M0001', 'M0002'] });
   let calls = 0;
   let repairInput;
   let repairText;
@@ -3384,7 +3384,11 @@ test('repair receives its archive window, owner and read-only context', async ()
       }
       repairInput = JSON.parse(request.input);
       repairText = request.input;
-      return { output: extractionModelFixture({ results: [{ candidateIndex: 0, status: 'repaired', memories: [corrected] }] }) };
+      const ref = repairInput.sourceMessages[1].speaker;
+      const [draft] = extractionModelFixture([corrected]);
+      return { output: { results: [{ candidateIndex: 0, status: 'repaired', memories: [{
+        ...draft, subject: { ref }, actors: [{ role: 'experiencer', person: { ref }, confidence: 1 }],
+      }] }] } };
     } });
   const input = repairInput;
   assert.equal(input.memoryOwner, 'P1');
@@ -3401,6 +3405,7 @@ test('repair receives its archive window, owner and read-only context', async ()
   assert.equal(calls, 2);
   assert.deepEqual(result.generation.output.memories[0].sourceRefs, ['M0001', 'M0002']);
   assert.equal(result.generation.output.memories[0].reality, 'fictional');
+  assert.ok(result.generation.output.memories[0].subjectEntityId);
   assert.equal(result.generation.metadata.unresolvedCandidateCount, 0);
 });
 

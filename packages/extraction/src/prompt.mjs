@@ -17,7 +17,7 @@ import {
   REALITY_STATES,
   REVISION_ACTIONS,
   TEMPORAL_STATES,
-  entityNameKey, personRoleCode, KINSHIP_ROLE_ALIASES, personModelTable,
+  entityNameKey, personRoleCode, KINSHIP_ROLE_ALIASES, personModelTable, extractedMemoryWorld,
   isMemoryKindAllowedForStateFamily,
   isStatefulMemoryKind,
   timestampInTimeZone, detectTextLanguage,
@@ -1005,7 +1005,9 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     }
     const time = sourcedExtractionTime(candidate.time, timeZone, { kind, temporalState: candidate.temporalState, sourceRefs: candidate.sourceRefs },
       messagesByRef && (ref => messagesByRef.get(ref)));
-    return { ...candidate, ...(candidate.entityRefs != null ? { entityRefs: [...new Set(entityRefs)] } : {}), title: clean(candidate.title), content: clean(candidate.content), time,
+    const source = messagesByRef?.get(candidate.sourceRefs[0]);
+    const reality = candidate.reality === 'dream' ? 'dream' : extractedMemoryWorld(candidate, source).reality;
+    return { ...candidate, reality, ...(candidate.entityRefs != null ? { entityRefs: [...new Set(entityRefs)] } : {}), title: clean(candidate.title), content: clean(candidate.content), time,
       sourceRefs: [...new Set(candidate.sourceRefs)] };
   };
   const memories = [];

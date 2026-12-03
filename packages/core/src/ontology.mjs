@@ -77,11 +77,14 @@ export function memoryWorldScope(memory) {
 
 export function extractedMemoryWorld(candidate, source) {
   const world = memoryWorldScope(source ?? {});
-  const reality = candidate?.reality || world.reality;
+  const sourceFrame = world.worldFrame || 'unknown';
+  const sourceFrameIsRealCompatible = REAL_WORLD_COMPATIBLE_FRAMES.includes(sourceFrame);
+  const requestedReality = candidate?.reality || world.reality;
+  // A real draft from an explicitly narrative source describes that source's world.
+  const reality = requestedReality === 'real' && !sourceFrameIsRealCompatible ? world.reality : requestedReality;
   const fallback = NARRATIVE_FRAMES.get(reality);
   const explicitFrame = candidate?.world_frame ?? candidate?.worldFrame;
-  const sourceFrame = world.worldFrame || 'unknown';
-  const worldFrame = fallback && REAL_WORLD_COMPATIBLE_FRAMES.includes(sourceFrame)
+  const worldFrame = fallback && sourceFrameIsRealCompatible
     ? (WORLD_FRAMES.includes(explicitFrame) && !REAL_WORLD_COMPATIBLE_FRAMES.includes(explicitFrame) ? explicitFrame : fallback)
     : sourceFrame;
   return { reality: reality === 'dream' ? 'fictional' : reality, worldId: world.worldId || 'primary', worldFrame };
