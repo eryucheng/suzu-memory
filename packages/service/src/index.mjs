@@ -89,11 +89,11 @@ import {
 
 const PRODUCT_NATURAL_DECAY = Object.freeze({
   enabled: true,
-  configurationVersion: "companion-natural-decay-v2",
-  floor: 0.25,
+  configurationVersion: "companion-natural-decay-v3",
+  floor: 0.88,
   scaleDays: 30,
   decayExponent: 0.5,
-  maximumScoreReduction: 0.12,
+  maximumScoreReduction: 0.04,
 });
 
 const PRODUCT_RECALL_REACTIVATION = Object.freeze({

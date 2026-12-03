@@ -68,38 +68,29 @@ function ageFromNode(node, now) {
   return null;
 }
 
-export function buildNaturalDecayAdjustments(nodes, now, policy) {
-  if (!policy?.enabled) return new Map();
-  const executionTime = now instanceof Date ? now : new Date(now);
-  if (!Number.isFinite(executionTime.getTime())) throw new Error("自然衰退的 now 不是有效时间。");
-  const adjustments = new Map();
-  for (const node of Array.isArray(nodes) ? nodes : []) {
-    const memoryId = clean(node?.id);
-    const age = ageFromNode(node, executionTime);
-    if (!memoryId || !age) continue;
-    const retention = shiftedPowerLawRetention(age.ageDays, policy);
-    const value = policy.floor + (1 - policy.floor) * retention;
-    const reductionRatio = (1 - value) / (1 - policy.floor);
-    const scoreReduction = Math.min(
-      policy.maximumScoreReduction,
-      Math.max(0, reductionRatio * policy.maximumScoreReduction),
-    );
-    adjustments.set(memoryId, Object.freeze({
-      value,
-      retention,
-      ageDays: age.ageDays,
-      referenceTime: age.referenceTime,
-      timeBasis: age.timeBasis,
-      floor: policy.floor,
-      model: policy.model,
-      scaleDays: policy.scaleDays,
-      decayExponent: policy.decayExponent,
-      equivalentHalfLifeDays: policy.equivalentHalfLifeDays,
-      configurationVersion: policy.configurationVersion,
-      scoreAdjustment: scoreReduction === 0 ? 0 : -scoreReduction,
-    }));
-  }
-  return adjustments;
+export function naturalDecayAdjustment(node, now, policy, relevance, specificity) {
+  if (!policy?.enabled) return null;
+  const age = ageFromNode(node, now);
+  if (!age) return null;
+  const retention = shiftedPowerLawRetention(age.ageDays, policy);
+  const relevanceRatio = 1 - policy.floor;
+  const scoreReduction = specificity ? 0 : Math.min(
+    policy.maximumScoreReduction,
+    relevanceRatio * relevance * (1 - retention),
+  );
+  return Object.freeze({
+    value: policy.floor + relevanceRatio * retention,
+    retention,
+    ...age,
+    floor: policy.floor,
+    model: policy.model,
+    scaleDays: policy.scaleDays,
+    decayExponent: policy.decayExponent,
+    equivalentHalfLifeDays: policy.equivalentHalfLifeDays,
+    configurationVersion: policy.configurationVersion,
+    scoreAdjustment: scoreReduction === 0 ? 0 : -scoreReduction,
+    ...(specificity ? { bypassed: true, bypassReason: "high-specificity-match", specificity } : {}),
+  });
 }
 
 export function naturalDecayAudit(policy, {

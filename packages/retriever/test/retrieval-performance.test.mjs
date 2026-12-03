@@ -166,7 +166,9 @@ test('seed routes preserve admission and scores when lexical results are reused'
   const adjusted = { ...input,
     accessibilityAdjustments: new Map([['strong', { scoreAdjustment: -0.04 }]]),
     recallReactivationAdjustments: new Map([['strong', { scoreAdjustment: 0.02 }]]),
-    naturalDecayAdjustments: new Map([['strong', { scoreAdjustment: -0.03 }]]),
+    naturalDecayPolicy: { enabled: true, floor: 0.88, scaleDays: 30, decayExponent: 0.5,
+      maximumScoreReduction: 0.04 },
+    now: new Date('2027-01-01T00:00:00Z'),
     affectiveAdjustments: new Map([['strong', { scoreAdjustment: 0.06 }]]) };
   const collect = (shared = {}) => ({
     direct: buildOrdinarySeedCandidates({ ...adjusted, ...shared }),

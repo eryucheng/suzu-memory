@@ -20,7 +20,7 @@ import { prefilterCandidateIds } from './candidate-prefilter.mjs';
 import { createNodeReader, createRecallEligibility } from './node-reader.mjs';
 import { appliedPlasticityAudit, memoryAccessibilityAdjustment, normalizeAppliedPlasticityOptions } from "./plasticity-ranking.mjs";
 import { affectiveBiasAudit, buildAffectiveCandidateAdjustments, normalizeAffectiveBiasOptions } from "./affective-ranking.mjs";
-import { buildNaturalDecayAdjustments, naturalDecayAudit, normalizeNaturalDecayOptions } from "./natural-decay.mjs";
+import { naturalDecayAudit, normalizeNaturalDecayOptions } from "./natural-decay.mjs";
 import { buildRecallReactivationAdjustments, normalizeRecallReactivationOptions, recallReactivationAudit } from "./recall-reactivation.mjs";
 
 const sourceAuthoritySchemas = new Map();
@@ -670,7 +670,6 @@ export async function retrieveMemories({
       const ids = coarse ? [...coarse, ...provisional.map(node => node.id), ...requestedAnchors] : undefined;
       const candidateNodes = eligible.load(route.eligibleMemoryIds, ids);
       reader.hydrate(candidateNodes);
-      const decay = buildNaturalDecayAdjustments(candidateNodes.filter(node => !isProvisionalNode(node)), executionTime, decayPolicy);
       const conceptLabels = repository.listMemoryConceptLabels({ agentId: normalizedAgentId,
         memoryIds: candidateNodes.map(node => node.id) });
       projectIndexedParticipantTexts(repository, normalizedAgentId, candidateNodes, participantText);
@@ -694,7 +693,7 @@ export async function retrieveMemories({
         subjectOnlyEntityMemoryIds: personOnlyIds, sparsePersonMemoryIds: entities.sparsePersonMemoryIds,
         namedSpeakerMemoryIds: entities.namedSpeakerMemoryIds, options, includeWeakLexical: true,
         accessibilityAdjustments: accessibility, recallReactivationAdjustments: reactivation,
-        naturalDecayAdjustments: decay, naturalDecayBypassMemoryIds: new Set(specific.keys()),
+        naturalDecayPolicy: decayPolicy, now: executionTime,
         naturalDecaySpecificityByMemory: specific, affectiveAdjustments: affective.adjustments,
       }), options).map(candidate => ({ ...candidate, queryRoute: route.name }));
       return { ...route, entities, preparedQuery, scoreLexical, bm25, vector, candidates };

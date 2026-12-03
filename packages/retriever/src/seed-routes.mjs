@@ -1,6 +1,7 @@
 import { lexicalCoverage, lexicalScore, prepareLexicalQuery } from "./query.mjs";
 import { utteranceStatements } from './query-text.mjs';
 import { buildMemorySearchDocument, isProvisionalMemory, memoryIdentitySearchLabels } from '@suzu-memory/core';
+import { naturalDecayAdjustment } from "./natural-decay.mjs";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -184,8 +185,8 @@ export function buildOrdinarySeedCandidates({
   includeWeakLexical = false,
   accessibilityAdjustments = new Map(),
   recallReactivationAdjustments = new Map(),
-  naturalDecayAdjustments = new Map(),
-  naturalDecayBypassMemoryIds = new Set(),
+  naturalDecayPolicy,
+  now,
   naturalDecaySpecificityByMemory = new Map(),
   affectiveAdjustments = new Map(),
   preparedQuery = prepareLexicalQuery(query),
@@ -234,20 +235,14 @@ export function buildOrdinarySeedCandidates({
       : textWithVector || personWithSupport || speakerWithTopic ? 'corroborated' : 'convergence-only';
     if (admission === 'convergence-only' && !(includeWeakLexical && lexical.overlap)) continue;
     const prior = priorContribution(node);
-    const baseScore = routeMatches.reduce((sum, route) => sum + route.contribution, 0) + prior;
+    const relevance = routeMatches.reduce((sum, route) => sum + route.contribution, 0);
+    const baseScore = relevance + prior;
     const accessibility = accessibilityAdjustments.get(node.id) || null;
     const accessibilityAdjustment = Number(accessibility?.scoreAdjustment || 0);
-    const storedNaturalDecay = naturalDecayAdjustments.get(node.id) || null;
-    const naturalDecay = storedNaturalDecay && naturalDecayBypassMemoryIds.has(node.id)
-      ? Object.freeze({
-          ...storedNaturalDecay,
-          bypassed: true,
-          bypassReason: "high-specificity-match",
-          specificity: naturalDecaySpecificityByMemory.get(node.id),
-          scoreAdjustment: 0,
-        })
-      : storedNaturalDecay;
-    const naturalDecayAdjustment = Number(naturalDecay?.scoreAdjustment || 0);
+    const naturalDecay = naturalDecayAdjustment(
+      node, now, naturalDecayPolicy, relevance, naturalDecaySpecificityByMemory.get(node.id),
+    );
+    const naturalDecayScore = naturalDecay?.scoreAdjustment ?? 0;
     const recallReactivation = recallReactivationAdjustments.get(node.id) || null;
     const recallReactivationAdjustment = Number(recallReactivation?.scoreAdjustment || 0);
     const affectiveBias = affectiveAdjustments.get(node.id) || null;
@@ -257,7 +252,7 @@ export function buildOrdinarySeedCandidates({
       baseScore
         + accessibilityAdjustment
         + recallReactivationAdjustment
-        + naturalDecayAdjustment
+        + naturalDecayScore
         + affectiveAdjustment,
     );
     values.push({
@@ -279,7 +274,7 @@ export function buildOrdinarySeedCandidates({
         ["prior", prior],
         ["accessibility", accessibilityAdjustment],
         ["recall-reactivation", recallReactivationAdjustment],
-        ["natural-decay", naturalDecayAdjustment],
+        ["natural-decay", naturalDecayScore],
         ["affective", affectiveAdjustment],
       ]),
     });

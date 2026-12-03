@@ -431,6 +431,7 @@ test("recalls a pending Agent impression without graph propagation or learning e
     status: "archived",
     importance: 0.7,
     perspective: "agent",
+    knownAt: "2026-01-01T00:00:00.000Z",
     metadata: {
       provisional: true,
       epistemicStatus: "agent_impression",
@@ -451,21 +452,34 @@ test("recalls a pending Agent impression without graph propagation or learning e
   repository.linkMemoryEntity({ memoryId: 'provisional-go-impression', entityId: subject.id });
   database.close();
 
-  const recalled = await retrieveMemories({
+  const input = {
     databasePath,
     agentId: "agent-test",
     query: "我小时候学过围棋吗",
+    now: "2027-01-01T00:00:00.000Z",
     queryPerspective: {
       speakerRole: "user",
       speakerKey: "user",
       addresseeRole: "agent",
       addresseeKey: "agent-test",
     },
-  });
+  };
+  const naturalDecay = { enabled: true, configurationVersion: "test-natural-decay-v3",
+    floor: 0.88, scaleDays: 30, decayExponent: 0.5, maximumScoreReduction: 0.04 };
+  const recalled = await retrieveMemories({ ...input, options: { naturalDecay } });
+  const withoutDecay = await retrieveMemories(input);
   assert.equal(recalled.status, "ready");
   assert.equal(recalled.candidates[0].memoryId, "provisional-go-impression");
   assert.equal(recalled.candidates[0].provisional, true);
   assert.equal(recalled.candidates[0].provisionalReview.reviewDecisionId, decision.id);
+  const candidate = recalled.candidates[0];
+  const adjustment = candidate.naturalDecay.scoreAdjustment;
+  assert.equal(candidate.naturalDecay.ageDays, 365);
+  assert.equal(candidate.naturalDecay.bypassed, false);
+  assert.ok(adjustment < 0);
+  assert.ok(Math.abs(candidate.score - (withoutDecay.candidates[0].score
+    + candidate.provisionalReview.scoreMultiplier * adjustment)) < 1e-12);
+  assert.equal(recalled.trace.metadata.naturalDecay.adjustedCandidateCount, 1);
   assert.ok(recalled.candidates[0].routeMatches.some(route => route.route === 'bm25'));
   assert.match(recalled.context, /推断[：（]/u);
   assert.ok(recalled.context.includes('Agent 猜测用户小时候学过围棋。'));
@@ -2200,11 +2214,11 @@ test("bypasses ordinary decay only when subject time entity and content all matc
       maximumReturnedCandidates: 5,
       naturalDecay: {
         enabled: true,
-        configurationVersion: "test-natural-decay-v2",
-        floor: 0.25,
+        configurationVersion: "test-natural-decay-v3",
+        floor: 0.88,
         scaleDays: 30,
         decayExponent: 0.5,
-        maximumScoreReduction: 0.12,
+        maximumScoreReduction: 0.04,
       },
     },
   });

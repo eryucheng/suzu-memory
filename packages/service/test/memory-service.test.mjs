@@ -398,9 +398,11 @@ test("service persists the real retriever trace without changing retrieval behav
   assert.equal(result.trace.metadata.naturalDecay.enabled, true);
   assert.equal(
     result.trace.metadata.naturalDecay.configurationVersion,
-    "companion-natural-decay-v2",
+    "companion-natural-decay-v3",
   );
   assert.equal(result.trace.metadata.naturalDecay.model, "shifted-power-law");
+  assert.equal(result.trace.metadata.naturalDecay.floor, 0.88);
+  assert.equal(result.trace.metadata.naturalDecay.maximumScoreReduction, 0.04);
   assert.equal(result.trace.metadata.naturalDecay.equivalentHalfLifeDays, 90);
   assert.equal(result.trace.metadata.plasticity.enabled, false);
   assert.equal(result.trace.metadata.recallReactivation.enabled, true);
@@ -559,7 +561,9 @@ test("service allows an explicit retrieval configuration to disable product natu
     now: "2026-07-30T12:00:00.000Z",
   });
   assert.equal(result.status, "ready");
-  assert.equal(result.trace.metadata.naturalDecay.enabled, false);
+  assert.deepEqual(result.trace.metadata.naturalDecay, { enabled: false });
+  assert.equal(result.candidates[0].naturalDecay, null);
+  assert.equal(result.trace.metadata.seedRouting.candidates[0].naturalDecay, null);
 });
 
 test("service exposes the existing structured brain snapshot", () => {
