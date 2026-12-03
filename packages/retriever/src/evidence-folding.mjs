@@ -1,5 +1,5 @@
 import { BIG_NEURON_KINDS, memoryPersonText, readStructureSummaryMaterial, reportedStateEvidenceAvailable } from '@suzu-memory/core';
-import { sanitizeRecallText } from './context-renderer.mjs';
+import { recallSubjectName, sanitizeRecallText } from './context-renderer.mjs';
 import { lexicalScore } from './query.mjs';
 
 export const EVIDENCE_FOLD_WINDOW = 40;
@@ -21,7 +21,7 @@ function isSubset(left, right) {
 }
 
 export function createEvidencePacker({ repository, database, agentId, eligibleMemoryIds, allowsSource,
-  relationsFor, protectedIds, maximum, requestedPeople, speakerEntity, preparedQuery, scoreLexical }) {
+  relationsFor, protectedIds, maximum, requestedPeople, speakerEntity, actorNames, preparedQuery, scoreLexical }) {
   const directSources = new Map(), verbatimSources = new Map(), summaryMembers = new Map();
   const personSpans = new Map(), statements = new Map();
   let readLinks;
@@ -29,11 +29,13 @@ export function createEvidencePacker({ repository, database, agentId, eligibleMe
   function bodyStatements(node) {
     if (!statements.has(node.id)) {
       const { text, personSpans: spans } = sanitizeRecallText(memoryPersonText(repository, node, 'content'));
+      const binding = speakerEntity(node) || (node.subject_key ? [node.subject_role, node.subject_key] : null);
+      const subject = [binding, recallSubjectName(node, actorNames)];
       const keys = new Set();
       for (const { segment, index } of sentences.segment(text)) {
         const people = spans.filter(span => span.start_utf16 < index + segment.length && span.end_utf16 > index)
           .map(span => [span.start_utf16 - index, span.end_utf16 - index, span.entity_id]);
-        keys.add(JSON.stringify([segment.trimEnd(), people]));
+        keys.add(JSON.stringify([subject, segment.trimEnd(), people]));
       }
       statements.set(node.id, keys);
     }

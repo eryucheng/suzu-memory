@@ -187,13 +187,15 @@ export function stateStatusLabel(node, showsHistory, language) {
   return node.status === 'active' ? copy.active[node.state_phase] || '' : '';
 }
 
+export const recallSubjectName = (node, actorNames) => clean(actorNames?.get(node.subject_key));
+
 function formatStatement(node, options, maximum) {
   const copy = wording(options.language);
   const calendar = goalCalendarLabel(node, options);
   const statement = node.content;
   const text = calendar ? `${statement}\n${calendar}` : statement;
   const content = options.typed ? text : boundedText(text, maximum);
-  const name = clean(options.actorNames?.get(node.subject_key));
+  const name = recallSubjectName(node, options.actorNames);
   const escapedName = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
   const namesSubject = name && new RegExp(`(?<![\\p{Script=Latin}\\p{N}_])${escapedName}(?![\\p{Script=Latin}\\p{N}_])`, 'u').test(content);
   const subject = namesSubject ? '' : name;

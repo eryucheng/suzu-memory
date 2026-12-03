@@ -65,6 +65,25 @@ export function locateExtractionEvidence(sourceRef, findMessage) {
   return { message, text: fragment, offset };
 }
 
+/** Correct a fragment address only when its parent contains one exact occurrence. */
+export function locateEntityEvidence(sourceRef, quote, findMessage) {
+  const location = locateExtractionEvidence(sourceRef, findMessage);
+  if (location?.text.includes(quote)) return { ...location, sourceRef };
+  const [parentRef, ordinal] = sourceRef.split('.');
+  if (!ordinal) return;
+  const parent = locateExtractionEvidence(parentRef, findMessage);
+  if (!parent) return;
+  const start = parent.text.indexOf(quote);
+  if (start < 0 || parent.text.indexOf(quote, start + 1) !== -1) return;
+  let offset = 0;
+  for (const [index, text] of splitEvidenceFragments(parent.text).entries()) {
+    if (start >= offset && start + quote.length <= offset + text.length) {
+      return { message: parent.message, text, offset, sourceRef: parentRef + '.' + (index + 1) };
+    }
+    offset += text.length;
+  }
+}
+
 /** Resolve whole-message and fragment references to the same archived source. */
 export function decodeExtractionEvidence(candidate, references) {
   if (!references || !Object.hasOwn(candidate, 'evidence')) return candidate;

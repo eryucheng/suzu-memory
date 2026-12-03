@@ -166,7 +166,9 @@ export async function repairExtractionCandidates({ state, generator, repository,
   const user = participants.find(person => person.actorRole === 'user');
   const agentId = state.agentId || owner?.actorKey || 'agent';
   const preparePeople = (messages, contextWindows, language = extractionContextLanguage(messages)) => {
-    const all = [...messages, ...contextWindows.flatMap(window => [...window.previousContextMessages, ...window.continuationGuidanceMessages])];
+    const all = [...messages, ...contextWindows.flatMap(window =>
+      [...window.previousContextMessages, ...window.continuationGuidanceMessages]
+        .map(message => ({ ...message, archiveWindowId: window.id })))];
     const actors = collectExtractionActors(all, { agentId, companionId: owner?.actorKey, companionName: owner?.name,
       primaryUserId: user?.actorKey, primaryUserName: user?.name });
     const readEntityHints = repository && createExtractionEntityHintReader(repository, agentId);
@@ -369,8 +371,8 @@ export async function repairExtractionCandidates({ state, generator, repository,
           sameNameCandidates.length && instruction('按 sameNameCandidates 对应的原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。',
             'Use the evidence and relationships for sameNameCandidates to choose a P reference. If uncertain, keep the literal name in prose and use name in the person field.'),
           state.requireRelationshipJudgment && relationshipJudgmentGuidance(language),
-          instruction('people 内的 P 编号沿用原话所属世界的人物。现实对话里的梦境、假设和故事按叙事世界记录，其中出现的现实发言者仍用其来源 P 编号；故事中新角色按原话声明。',
-            'Use P references for the people in the source world. Keep the world of a dream, hypothetical, or story told in real dialogue. Use source P references for the real participants, and declare new characters from the quoted evidence.'),
+          instruction('P 编号取自主证据所在窗口及其提供的上下文，按人物所属世界使用。现实对话里的梦境、假设和故事按叙事世界记录，其中的现实来源人物用该窗口的 P 编号，新角色按原话声明。',
+            'Use P references from the primary evidence window and its supplied context, in the world each person belongs to. Keep the world of a dream, hypothetical, or story told in real dialogue. Use that window’s P references for the real people in the source and declare new characters from the quoted evidence.'),
           instruction('同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 逐字抄写。重名或重复出现时，用 M0042.2 这样的片段编号及包含姓名或称谓的唯一短引文。正文用姓名或称谓，结构化人物字段用 E 编号。',
             'Reuse E references from entities in the same window. Cite the source of a new person’s name or form of address and quote it verbatim. For repeated names or forms of address, use a fragment such as M0042.2 with a unique short quotation containing the name. Use the name in prose and the E reference in structured person fields.'),
           contextWindows.length && instruction('使用只读的 contextWindows 理解指代。', 'Use contextWindows to resolve references.'),

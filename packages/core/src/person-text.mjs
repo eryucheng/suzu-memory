@@ -104,7 +104,7 @@ export function isPersonReference(value) {
     && [...value.slice(2)].every(isDigit);
 }
 
-export function encodePersonText(value, referenceFor, coordinates) {
+export function encodePersonText(value, referenceFor, coordinates, acceptsReference = isPersonReference) {
   const { text, personSpans } = normalizePersonText(value);
   let cursor = 0;
   let wire = '';
@@ -120,7 +120,7 @@ export function encodePersonText(value, referenceFor, coordinates) {
   };
   for (const { start_utf16: start, end_utf16: end, entity_id: entity } of personSpans) {
     const reference = referenceFor(entity);
-    if (!isPersonReference(reference)) throw new RangeError('Unassigned person entity: ' + entity);
+    if (!acceptsReference(reference)) throw new RangeError('Unassigned person entity: ' + entity);
     const literal = text.slice(cursor, start);
     appendLiteral(cursor, start);
     const token = open + reference + close;
@@ -157,7 +157,7 @@ export function personTextWireView(value, referenceFor) {
   return { text, slice(start, end) { return accessor.slice(originalOffset(start), originalOffset(end)); } };
 }
 
-export function decodePersonText(wire, entityFor, labelFor = () => '人物') {
+export function decodePersonText(wire, entityFor, labelFor = () => '人物', declarationFor) {
   if (typeof wire !== 'string' || !wire.isWellFormed()) throw new TypeError('Model person text must be a well-formed string.');
   let text = '';
   const personSpans = [];
@@ -168,15 +168,22 @@ export function decodePersonText(wire, entityFor, labelFor = () => '人物') {
       cursor += 2;
       continue;
     }
-    if (char === open && wire[cursor + 1] === 'P' && isDigit(wire[cursor + 2])) {
+    const prefix = wire[cursor + 1];
+    if (char === open && (prefix === 'P' && entityFor || prefix === 'E' && declarationFor) && isDigit(wire[cursor + 2])) {
       let end = cursor + 3;
       while (isDigit(wire[end])) end++;
       if (wire[end] === close) {
         const reference = wire.slice(cursor + 1, end);
-        const entity = isPersonReference(reference) && entityFor(reference);
+        const declaration = prefix === 'E' && reference[1] !== '0' && declarationFor(reference);
+        if (prefix === 'E' && !declaration) {
+          text += wire.slice(cursor, end + 1);
+          cursor = end + 1;
+          continue;
+        }
+        const entity = declaration ? declaration.entityId : isPersonReference(reference) && entityFor(reference);
         if (typeof entity !== 'string' || !entity) throw new RangeError('Unassigned person reference: ' + reference);
         const start = text.length;
-        const label = labelFor(entity);
+        const label = declaration ? declaration.name : labelFor(entity);
         if (typeof label !== 'string' || !label.trim()) throw new TypeError('Person references require nonempty readable labels.');
         text += label;
         personSpans.push({ start_utf16: start, end_utf16: text.length, entity_id: entity });

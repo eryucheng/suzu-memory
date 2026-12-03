@@ -10,7 +10,7 @@ import { createEvidencePacker, EVIDENCE_FOLD_WINDOW } from './evidence-folding.m
 export function selectRetrievalContext({ database, repository, agentId, primaryCandidate, candidates,
   convergenceCandidates, traversalCandidates, graphMemoryIds, eligibleMemoryIds, plasticityPolicy, preparedQuery, scoreLexical,
   embeddingVectors, stateView, preferredMemoryId, disputes, nodeById, eligibleSourceIds, allowsSource, cutoffDate, calendarWindow,
-  requestedPeople, speakerEntity, options }) {
+  requestedPeople, speakerEntity, actorNames, options }) {
   const revisionEvidenceAvailable = createRevisionEvidenceFilter({ database, agentId, eligibleSourceIds, cutoffDate, timeZone: options.timeZone });
   const seeds = selectConvergedSeeds({ database, agentId, candidates: traversalCandidates, eligibleMemoryIds: graphMemoryIds,
     revisionEvidenceAvailable, options });
@@ -65,7 +65,7 @@ export function selectRetrievalContext({ database, repository, agentId, primaryC
       protectedIds.add(revision.node.id);
     }
     const pack = createEvidencePacker({ repository, database, agentId, eligibleMemoryIds, allowsSource,
-      relationsFor, protectedIds, maximum, requestedPeople, speakerEntity, preparedQuery,
+      relationsFor, protectedIds, maximum, requestedPeople, speakerEntity, actorNames, preparedQuery,
       scoreLexical: scoreLexical || createSeedLexicalScorer(preparedQuery) });
     ({ nodes, folded } = pack(selection.nodes));
     if (folded.length && selection.nodes.length === maximum && maximum < EVIDENCE_FOLD_WINDOW) {

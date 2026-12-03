@@ -76,6 +76,62 @@ test('pending repair stays pending on resume and a corrected reply uses the shar
   assert.match(resumed.memories[0].content, /^User梦见小雨/u);
 });
 
+test('resuming the same E keeps its validated identity when the original draft carries an unattested alias', async t => {
+  for (const [ref, name, alias] of [['E1', '阿岚', '守灯人阿岚'], ['E3', '秦渡', '小秦']]) {
+    await t.test(name, async () => {
+      const built = buildLongTermExtractionInput({ identity: IDENTITY, messages: [
+        { id: 'older', role: 'user', text: '前一条消息提到了' + alias + '。' },
+        { id: 'current', role: 'user', text: name + '拿起了钥匙。' },
+      ] });
+      const entity = { ref, kind: 'person', name, aliases: [alias], evidence: { sourceRef: 'M0002', quote: name } };
+      const memory = { title: '钥匙', content: name + '拿起了钥匙。', classification: { category: 'event' },
+        subject: { ref }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'historical',
+        confidence: 1, importance: 0.7, sourceRefs: ['M0002'], entityRefs: [ref] };
+      const candidate = (index, draftMemory, declaration) => ({ index, evidenceSourceRefs: ['M0002'],
+        draft: { memories: [draftMemory], entities: [declaration] }, reason: 'Restore a saved draft.' });
+      const state = { agentId: AGENT_ID, messages: built.messages, participants: built.participants,
+        candidates: [candidate(0, memory, entity), candidate(1, { ...memory, content: name + '手里有钥匙。' }, entity)] };
+      const repaired = await repairExtractionCandidates({ state, resumeSavedDrafts: true,
+        generator: async () => assert.fail('Both drafts have the same verified anchor.') });
+      assert.equal(repaired.recoveredCount, 2);
+      assert.equal(repaired.state, null);
+      const mentions = repaired.memories.map(row => row.entityMentions[0]);
+      assert.deepEqual(mentions.map(mention => mention.aliases), [[], []]);
+      assert.equal(mentions[0].entityId, mentions[1].entityId);
+    });
+  }
+});
+
+test('resuming an E at a second occurrence retains identity only when both fragments support the same person', async t => {
+  for (const samePerson of [true, false]) {
+    await t.test(samePerson ? 'same person' : 'explicit namesakes', async () => {
+      const text = samePerson ? '小林进来了。小林坐下了。' : '小林进来了。另一个同名的小林坐下了。';
+      const built = buildLongTermExtractionInput({ identity: IDENTITY, messages: [{ id: 'two-fragments', role: 'user', text }] });
+      const declaration = index => ({ ref: 'E1', kind: 'person', name: '小林', aliases: [],
+        evidence: { sourceRef: 'M0001.' + index, quote: '小林' } });
+      const candidate = index => ({ index, evidenceSourceRefs: ['M0001'], reason: 'Restore a saved draft.',
+        draft: { entities: [declaration(index)], memories: [{ title: '小林', content: index === 1 ? '小林进来了。' : '小林坐下了。',
+          classification: { category: 'event' }, subject: { ref: 'E1' }, actors: [], reality: 'real', evidenceMode: 'explicit',
+          temporalState: 'historical', confidence: 1, importance: 0.7, sourceRefs: ['M0001'], entityRefs: ['E1'] }] } });
+      const state = { agentId: AGENT_ID, messages: built.messages, participants: built.participants,
+        entities: [declaration(1)], candidates: [candidate(1), candidate(2)] };
+      let requests = 0;
+      const result = await repairExtractionCandidates({ state, resumeSavedDrafts: true,
+        generator: async () => { requests++; throw new Error('Offline replay'); } });
+      if (!samePerson) {
+        assert.equal(result.recoveredCount, 1);
+        assert.match(result.state.candidates[0].reason, /E1 is bound to 小林/u);
+        return;
+      }
+      assert.equal(requests, 0);
+      assert.equal(result.recoveredCount, 2);
+      const [first, second] = result.memories.map(memory => memory.entityMentions[0]);
+      assert.equal(first.entityId, second.entityId);
+      assert.deepEqual([first.evidence.start_utf16, second.evidence.start_utf16], [0, text.lastIndexOf('小林')]);
+    });
+  }
+});
+
 function event(overrides = {}) {
   return {
     protocolVersion: 1,

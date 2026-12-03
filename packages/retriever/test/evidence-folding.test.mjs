@@ -145,6 +145,35 @@ test('same-world derived subsets share the superset slot and refill with indepen
   assert.equal(result.context.match(/Archive catalog of north records/gu)?.length, 1);
 });
 
+test('same-body facts retain distinct structured subjects and fold only into a summary with the same subject', async t => {
+  for (const names of [['张三', '李四'], ['小林', '小林']]) {
+    await t.test(names.join(' / '), async t => {
+      const { repository, source, add, search } = fixture(t);
+      const ids = ['first', 'second'];
+      const bindings = ids.map((key, index) => repository.ensureActorEntity({
+        agentId, actorRole: 'other', actorKey: key, displayName: names[index],
+      }).entity.id);
+      assert.notEqual(bindings[0], bindings[1]);
+      const subjects = ids.map(key => ({ subjectRole: 'other', subjectKey: key }));
+      const anchor = source('contacts', names.join('和') + '各自确认了联系人名单。');
+      const content = '确认了联系人名单。';
+      ids.forEach((id, index) => add(id, content, [anchor], { kind: 'fact', ...subjects[index] }));
+      const queryPerspective = { speakerKey: ids[0], speakerNames: [names[0]], addresseeKey: ids[1], addresseeNames: [names[1]] };
+      const options = { language: 'zh', maximumContextMemories: 2 };
+      const query = '确认联系人名单';
+      const paired = await search(query, { queryPerspective, options });
+      assert.deepEqual(new Set(paired.records.map(record => record.memoryId)), new Set(ids));
+      assert.deepEqual(paired.graph.contextSelection.evidenceFolds ?? [], []);
+      ids.forEach((id, index) => assert.ok(paired.records.find(record => record.memoryId === id).text.includes('关于' + names[index])));
+
+      add('summary', content + '稍后更新了编号。', [anchor], { ...subjects[0] });
+      const covered = await search(query, { queryPerspective, anchorMemoryIds: ['summary'], options: { ...options, maximumContextMemories: 3 } });
+      assert.deepEqual(new Set(covered.records.map(record => record.memoryId)), new Set(['summary', 'second']));
+      assert.deepEqual(covered.graph.contextSelection.evidenceFolds, [{ memoryId: 'first', recipientId: 'summary' }]);
+    });
+  }
+});
+
 test('an episode displays each folded event range together with its own source message date', async t => {
   const { repository, source, add, search } = fixture(t);
   for (const [id, occurredAt, startDate, endDate] of [

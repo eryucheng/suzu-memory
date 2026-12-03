@@ -1,15 +1,30 @@
 import { createHash } from 'node:crypto';
 import { actorEntityId, createPersonModelCodec, createPersonFactView, listPersonFacts, personEntity, personWorldKey,
   boundActorEntity, entityLabelKey, entityLabelMatches, entityNameKey, extractedMemoryWorld, memoryWorldScope,
-  KINSHIP_ROLE_ALIASES, personRoleCode, personNameTerms, mergePersonModelTables, normalizePersonText, decodePersonText, encodePersonText,
-  joinPersonText, slicePersonText } from '@suzu-memory/core';
+  KINSHIP_ROLE_ALIASES, personRoleCode, personNameTerms, mergePersonModelTables, normalizePersonText, decodePersonText, encodePersonText, isPersonReference,
+} from '@suzu-memory/core';
 import { collectExtractionActors, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { extractionRelationshipComparison, readExtractionRelationships } from './relationship-judgment.mjs';
-import { locateExtractionEvidence } from './evidence-references.mjs';
+import { locateExtractionEvidence, locateEntityEvidence } from './evidence-references.mjs';
 
 const real = { reality: 'real' };
 const realWorldKey = personWorldKey(real);
 const roles = { agent: '助手', user: '用户', other: '人物' };
+const draftDeclarationPrefix = 'extraction-declaration:';
+const isDeclarationRef = ref => typeof ref === 'string' && /^E[1-9][0-9]*$/u.test(ref);
+const draftDeclaration = ref => ({ name: '⟦' + ref + '⟧', entityId: draftDeclarationPrefix + ref });
+
+function restoreDraftDeclarationSpans(value) {
+  const personSpans = [...value.personSpans];
+  // Earlier repair drafts kept E tokens in the literal gaps between P spans.
+  for (const token of value.text.matchAll(/⟦(E[1-9][0-9]*)⟧/gu)) {
+    const start = token.index, end = start + token[0].length;
+    if (!personSpans.some(span => span.start_utf16 < end && span.end_utf16 > start)) {
+      personSpans.push({ start_utf16: start, end_utf16: end, entity_id: draftDeclaration(token[1]).entityId });
+    }
+  }
+  return { ...value, personSpans: personSpans.sort((left, right) => left.start_utf16 - right.start_utf16) };
+}
 function addNamedPerson(names, name, id) {
   const label = entityLabelKey(name);
   if (!names.has(label)) names.set(label, new Set());
@@ -63,7 +78,7 @@ function messagePeople(repository, agentId, message, holder) {
 
 export function createExtractionPersonModel(repository, agentId, messages, participants, readEntityHints, language) {
   const unboundPeople = new Map(), actors = new Map(), mentions = new Map(), worlds = new Map();
-  const worldActors = new Map(), mentionsByWindow = new Map();
+  const worldActors = new Map(), actorsByWindow = new Map(), mentionsByWindow = new Map();
   const windowKey = message => JSON.stringify([message?.archiveWindowId || '', personWorldKey(message)]);
   const hintsByMessage = new Map(), observedNames = new Map(), hintMemoryIds = new Set(), namesByMessage = new Map();
   const include = (world, id) => {
@@ -77,11 +92,12 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
   const user = participants.find(person => person.actorRole === 'user');
   const actorKey = person => person.actorRole + '\u001f' + person.actorKey;
   const byActor = new Map(participants.map(person => [actorKey(person), person]));
+  const collectActors = records => collectExtractionActors(records, {
+    agentId, companionId: owner?.actorKey, companionName: owner?.name, primaryUserId: user?.actorKey, primaryUserName: user?.name,
+  }).map(person => byActor.get(actorKey(person))).filter(Boolean);
   for (const [key, records] of groupedMessages) {
     const world = records.length ? memoryWorldScope(records[0]) : real;
-    const members = groupedMessages.size === 1 ? participants : collectExtractionActors(records, {
-      agentId, companionId: owner?.actorKey, companionName: owner?.name, primaryUserId: user?.actorKey, primaryUserName: user?.name,
-    }).map(person => byActor.get(actorKey(person))).filter(Boolean);
+    const members = groupedMessages.size === 1 ? participants : collectActors(records);
     const local = new Map();
     worldActors.set(key, local);
     for (const person of members) {
@@ -93,6 +109,10 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
       if (!bound) unboundPeople.set(id, { name: person.name, role: roles[actorRole], metadata: { world } });
       include(world, id);
     }
+  }
+  for (const [key, records] of Map.groupBy(messages, windowKey)) {
+    const group = worldActors.get(personWorldKey(records[0]));
+    actorsByWindow.set(key, new Set(collectActors(records).map(person => group.get(person)).filter(Boolean)));
   }
   for (const message of messages) if (repository) {
     const speaker = resolveExtractionSpeaker(message, participants);
@@ -126,11 +146,12 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
     const target = extractedMemoryWorld(candidate, source);
     const targetKey = personWorldKey(target);
     const mentioned = mentionsByWindow.get(windowKey(source));
+    const sourceActors = actorsByWindow.get(windowKey(source));
     const local = new Set([...(worlds.get(targetKey)?.entityIds || [])].filter(id => mentioned?.has(id)
-      || sourceKey === targetKey && actors.has(id)));
+      || sourceKey === targetKey && sourceActors?.has(id)));
     // A narrative derived from real dialogue can still name the people in that dialogue.
     const frame = sourceKey === realWorldKey && ['fictional', 'hypothetical', 'dream'].includes(target.worldFrame)
-      ? new Set([...(worlds.get(sourceKey)?.entityIds || [])].filter(id => actors.has(id) || mentioned?.has(id))) : new Set();
+      ? new Set([...(worlds.get(sourceKey)?.entityIds || [])].filter(id => sourceActors?.has(id) || mentioned?.has(id))) : new Set();
     const sourcePeople = new Map();
     const decodeEntity = ref => {
       const id = byRef.get(ref);
@@ -139,8 +160,8 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
       sourcePeople.set(id, actor(ref));
       return id;
     };
-    return { decodeEntity, sourcePeople, decodeText: value => decodePersonText(value, decodeEntity, id =>
-      sourcePeople.get(id)?.name || table.people[model.references.get(id)][0]) };
+    return { decodeEntity, sourcePeople, decodeText: (value, declarationFor) => decodePersonText(value, decodeEntity, id =>
+      sourcePeople.get(id)?.name || table.people[model.references.get(id)][0], declarationFor) };
   };
   const bySource = new Map(messages.map(message => [message.memoryRef, message]));
   let previousActors;
@@ -224,20 +245,21 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
       const source = ref && bySource.get(String(ref).split('.')[0]);
       return source && memoryWorldScope(source);
     },
-    encodeDraftText: (value, world) => encodePersonText(value, id => referenceFor(id, world)),
-    decodeDraftText: text => decodePersonText(text, ref => byRef.get(ref)),
+    encodeDraftText: (value, world) => encodePersonText(value.draftWire ? value : restoreDraftDeclarationSpans(value),
+      id => id.startsWith(draftDeclarationPrefix) ? id.slice(draftDeclarationPrefix.length) : referenceFor(id, world),
+      undefined, ref => isPersonReference(ref) || isDeclarationRef(ref)),
+    decodeDraftText: text => decodePersonText(text, ref => byRef.get(ref), undefined, draftDeclaration),
     referenceFor,
     reference(person, message) {
       if (message) return model.references.get(worldActors.get(personWorldKey(message))?.get(person));
       return [...worldActors.values()].map(group => model.references.get(group.get(person))).filter(Boolean).join('、');
     },
     actor,
-    anchor(message, start, end, world, previousId, name) {
+    groundedAnchor(message, start, end, world) {
       const id = mentions.get(message)?.find(match => match.groundedRole && match.start === start && match.end === end)?.entityId;
       if (id && personEntity(repository, agentId, id, world)) return id;
-      const previous = repository && personEntity(repository, agentId, previousId, world);
-      if (previous && entityLabelKey(previous.canonical_name) === entityLabelKey(name)) return previous.id;
     },
+    persistedPerson: (id, world) => repository && personEntity(repository, agentId, id, world),
     anchorIdentities(message, start, end, world) {
       return [...new Set((mentions.get(message) || []).filter(match => match.start === start && match.end === end
         && personEntity(repository, agentId, match.entityId, world)).map(({ entityId }) => {
@@ -260,7 +282,7 @@ export function mapExtractionDraft(draft, model, { toWire = false } = {}) {
       if (!toWire && typeof value === 'string') {
         try {
           const typed = model?.decodeDraftText(value);
-          return typed?.personSpans.length ? typed : typed?.text ?? value;
+          return typed && (typed.personSpans.length || typed.text !== value) ? { ...typed, draftWire: true } : value;
         } catch { return ''; }
       }
     }
@@ -319,7 +341,14 @@ function personAnchorMatchesName(quote, name) {
   return terms.some(term => !entityLabelMatches(quoteKey, term).next().done);
 }
 
-export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId, declarations = [] }) {
+function namedAnchor(message, start, end, name) {
+  const matches = [...entityLabelMatches(message.text.slice(start, end), name)];
+  return matches.length === 1
+    ? { start: start + matches[0].start, end: start + matches[0].end }
+    : { start, end, repeated: matches.length > 1 };
+}
+
+export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId, declarations = [], entityTable }) {
   const evidence = declaration.evidence;
   const location = evidence && locateExtractionEvidence(evidence.sourceRef, findMessage);
   const anchor = location?.message;
@@ -343,35 +372,63 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
     throw new RangeError(english ? 'The person’s quoted anchor must be locatable in the cited evidence.' : '人物声明缺少可定位的原话锚点。');
   };
   if (!occurrences.length) missingAnchor();
-  let established;
-  if (evidence && occurrences.length > 1) {
-    const world = extractedMemoryWorld(candidate, anchor);
-    const identities = occurrences.map(({ message, start, end }) => personModel?.anchorIdentities(message, start, end, world) || []);
-    const ids = new Set(identities.flat());
-    const name = entityLabelKey(declaration.name);
-    const competing = declarations.some(other => other.ref !== declaration.ref
-      && [other.name, ...other.aliases].some(alias => entityLabelKey(alias) === name));
-    const sameNameInText = /同名|重名|都叫|\bsame name\b|\bboth (?:named|called)\b/iu.test(location.text);
-    if (competing || sameNameInText) missingAnchor();
-    if (ids.size === 1 && identities.every(group => group.length === 1)) established = ids.values().next().value;
-    else {
-      // Repeated literal names in a single quotation can share an anchor when the text
-      // and the identity table identify one person. Forms of address need a specific fragment.
-      if (ids.size || personRoleCode(stripPossessivePrefix(name)) || entityLabelKey(label) !== name) missingAnchor();
-    }
-  }
   const [{ message, start, end }] = occurrences;
   const world = extractedMemoryWorld(candidate, message);
-  const namedSpans = [...entityLabelMatches(message.text.slice(start, end), declaration.name)];
-  if (evidence && namedSpans.length > 1) missingAnchor();
-  const nameStart = namedSpans.length === 1 ? start + namedSpans[0].start : start;
-  const nameEnd = namedSpans.length === 1 ? start + namedSpans[0].end : end;
+  const name = entityLabelKey(declaration.name);
+  const selected = namedAnchor(message, start, end, declaration.name);
+  if (evidence && selected.repeated) missingAnchor();
+  const sameNameInText = /同名|重名|都叫|\bsame name\b|\bboth (?:named|called)\b/iu.test(message.text);
+  const repeated = evidence && occurrences.length > 1;
+  const identityAt = (start, end) => personModel?.anchorIdentities(message, start, end, world) || [];
+  const identities = (repeated ? occurrences : [occurrences[0]]).map(({ start, end }) => identityAt(start, end));
+  const ids = new Set(identities.flat());
+  const competitors = entityTable ? entityTable.values() : declarations;
+  for (const other of competitors) {
+    if (other.ref === declaration.ref || !['person', 'agent'].includes(other.kind)) continue;
+    const otherName = entityLabelKey(other.name);
+    if (repeated && otherName === name && declarations.includes(other)) missingAnchor();
+    if (otherName === name) continue;
+    const otherLocation = other.evidence && locateEntityEvidence(other.evidence.sourceRef, other.evidence.quote, findMessage);
+    if (other.evidence && otherLocation?.message !== message || !other.evidence && !declarations.includes(other)) continue;
+    const otherText = otherLocation?.text ?? message.text;
+    const otherLabel = other.evidence?.quote || [other.name, ...other.aliases].find(term =>
+      !entityLabelMatches(otherText, term).next().done);
+    for (const span of entityLabelMatches(otherText, otherLabel)) {
+      const offset = otherLocation?.offset || 0;
+      const otherAnchor = namedAnchor(message, span.start + offset, span.end + offset, other.name);
+      if (occurrences.some(occurrence => {
+        if (occurrence.message !== message) return false;
+        const ownAnchor = namedAnchor(message, occurrence.start, occurrence.end, declaration.name);
+        return ownAnchor.start === otherAnchor.start && ownAnchor.end === otherAnchor.end;
+      })) missingAnchor();
+    }
+  }
+  if (ids.size > 1 || repeated && (sameNameInText || (ids.size
+    ? identities.some(group => group.length !== 1)
+    : personRoleCode(stripPossessivePrefix(name)) || entityLabelKey(label) !== name))) missingAnchor();
+
   const fingerprint = [agentId, message.id || message.memoryRef, message.timestamp, message.text, personWorldKey(world), declaration.kind];
   const idAt = (start, end) => 'entity-' + createHash('sha256').update(JSON.stringify([...fingerprint, start, end])).digest('hex').slice(0, 24);
-  const previousId = start !== nameStart || end !== nameEnd ? idAt(start, end) : undefined;
-  const known = established || personModel?.anchor(message, start, end, world, previousId, declaration.name);
+  const literal = [...entityLabelMatches(message.text, declaration.name)];
+  const canonical = !sameNameInText && !/另一个|\banother\b/iu.test(label) && !personRoleCode(stripPossessivePrefix(name))
+    && literal.some(span => span.start === selected.start && span.end === selected.end)
+    && new Set(literal.flatMap(span => identityAt(span.start, span.end))).size <= 1 ? literal : [selected];
+  const persistedAt = (start, end) => {
+    const entity = personModel?.persistedPerson(idAt(start, end), world);
+    if (entity && entityLabelKey(entity.canonical_name) !== name) missingAnchor();
+    return entity?.id;
+  };
+  const selectedId = persistedAt(selected.start, selected.end) || persistedAt(start, end);
+  const persisted = new Set(canonical.map(span => persistedAt(span.start, span.end)).filter(Boolean));
+  const grounded = personModel?.groundedAnchor(message, start, end, world);
+  const established = ids.values().next().value;
+  const establishedPerson = personModel?.persistedPerson(established, world);
+  if (establishedPerson && established !== grounded && !personAnchorMatchesName(label, declaration.name)
+    && entityLabelKey(establishedPerson.canonical_name) !== name) missingAnchor();
+  const known = selectedId || grounded || established || (persisted.size === 1 ? persisted.values().next().value : undefined);
   const aliases = aliasesInScope.filter(name => !entityLabelMatches(String(message.text), name).next().done);
-  const entityId = known || idAt(nameStart, nameEnd);
+  const identity = persisted.size > 1 ? selected : canonical[0];
+  const entityId = known || idAt(identity.start, identity.end);
   const fragmentRef = evidence?.sourceRef !== message.memoryRef ? evidence?.sourceRef : undefined;
   return { ...declaration, aliases, entityId, world, ...(known && { known: true }),
     evidence: { sourceRef: message.memoryRef, quote: message.text.slice(start, end), start_utf16: start, end_utf16: end,
@@ -380,18 +437,9 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
 
 export function extractionPersonText(value, codec, declarations) {
   const candidates = declarations.filter(entity => entity.entityId && entity.evidence);
-  let decoded = codec ? codec.decodeText(value) : normalizePersonText(value);
-  // Saved drafts may refer to a declared person in prose by the same E used in their actor fields.
-  const parts = [];
-  let cursor = 0;
-  for (const token of decoded.text.matchAll(/⟦(E[1-9][0-9]*)⟧/gu)) {
-    const entity = candidates.find(item => item.ref === token[1]);
-    if (!entity) continue;
-    parts.push(slicePersonText(decoded, cursor, token.index), { text: entity.name,
-      personSpans: [{ start_utf16: 0, end_utf16: entity.name.length, entity_id: entity.entityId }] });
-    cursor = token.index + token[0].length;
-  }
-  if (parts.length) decoded = joinPersonText([...parts, slicePersonText(decoded, cursor)]);
+  const declarationFor = ref => candidates.find(item => item.ref === ref);
+  const decoded = codec ? codec.decodeText(value, declarationFor)
+    : decodePersonText(value, undefined, undefined, declarationFor);
   const { text, personSpans } = decoded;
   const candidateLabels = entity => [...new Set([entity.evidence.quote, entity.name].filter(Boolean))];
   for (const entity of candidates) {

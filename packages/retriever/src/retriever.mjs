@@ -763,13 +763,17 @@ export async function retrieveMemories({
       return speakers.get(node.id);
     };
     const requestedPeople = new Set(entities.matches.filter(match => isPersonEntity(match)).map(match => match.entityId));
+    const actorNames = new Map([
+      [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
+      [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
+    ].filter(([key, name]) => key && name));
     const chain = traversalCandidates.some(candidate => candidate.admission !== 'convergence-only')
       ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
       primaryCandidate, candidates, convergenceCandidates, traversalCandidates, graphMemoryIds,
       eligibleMemoryIds: contextMemoryIds, plasticityPolicy, calendarWindow,
       preparedQuery, scoreLexical, embeddingVectors: vector.vectors, stateView, preferredMemoryId, disputes, nodeById,
       eligibleSourceIds: sourceView?.sourceIds, allowsSource: sourceView?.allowsSource,
-      cutoffDate: temporal.cutoffDate, requestedPeople, speakerEntity, options: { ...options, ...stateDisplay } })
+      cutoffDate: temporal.cutoffDate, requestedPeople, speakerEntity, actorNames, options: { ...options, ...stateDisplay } })
       : { nodes: [], paths: [], activation: null, selection: null, seeds: { enabled: false, candidates: [], connections: [] } };
     signal?.throwIfAborted();
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
@@ -778,10 +782,6 @@ export async function retrieveMemories({
       ...(chain.folded || []).map(({ node }) => node.id),
       ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
     ], sourceView?.allowsSource, options.timeZone);
-    const actorNames = new Map([
-      [queryPerspective.speakerKey, queryPerspective.speakerNames?.[0]],
-      [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
-    ].filter(([key, name]) => key && name));
     const speakerEntityId = boundActorEntity(repository, normalizedAgentId, queryPerspective.speakerRole, queryPerspective.speakerKey, personWorld)?.id;
     const projectPage = createRecallPersonProjection(repository, normalizedAgentId,
       { sourceView, at: personAt, speakerEntityId, language: options.language });

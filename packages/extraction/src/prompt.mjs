@@ -25,7 +25,7 @@ import {
 import { collectExtractionActors, extractionParticipantNameKey, resolveExtractionActor, resolveExtractionSpeaker } from './participant-identity.mjs';
 import { createExtractionPersonModel, anchorExtractionPerson, extractionPersonText } from './person-model.mjs';
 import { extractionModelCalendarTime, sourcedExtractionTime, resolveExtractionCalendarTime } from './temporal-evidence.mjs';
-import { decodeExtractionEvidence, formatExtractionEvidence, isExtractionEvidenceReference, locateExtractionEvidence,
+import { decodeExtractionEvidence, formatExtractionEvidence, isExtractionEvidenceReference, locateEntityEvidence,
   EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE, EXTRACTION_MODEL_SOURCE_REFERENCE } from './evidence-references.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 import { RELATIONSHIP_JUDGMENT, normalizeExtractionRelationshipJudgment,
@@ -76,7 +76,8 @@ const TARGET_PROPERTIES = {
         'single means one value in the same time and scope, as with relationship status. multi_item means several values can coexist. sequence is a chronology of experiences.') },
   },
   belief: { object: objectTarget },
-  relationship: { counterpart: { ...person, description: description('关系中不同于 subject 的另一名参与者。', 'The other participant in the relationship.') },
+  relationship: { counterpart: { ...person, description: description('填写关系中的另一名参与者，与 subject 指向不同的人。',
+    'Identify the other participant in the relationship, a different person from subject.') },
     dimension: { type: 'string', enum: RELATIONSHIP_DIMENSIONS, description: description('亲属填 role，姓名或称谓约定填 naming，人际界限填 boundary，同事等社会关系填 other。',
       'Use role for kinship, naming for names or agreed forms of address, boundary for interpersonal limits, and other for social relationships such as coworkers.') },
     roleCode: { type: 'string', enum: ['', ...[...KINSHIP_ROLE_ALIASES.keys()].map(role => role.replaceAll(' ', '_'))],
@@ -400,7 +401,7 @@ function describeInitialClassification(classification, person, language) {
         break;
       case 'relationship': {
         const target = properties.target.properties;
-        target.counterpart = person;
+        target.counterpart = { ...person, description: target.counterpart.description };
         applyDescriptions(target, {
           dimension: description('人际界限用 boundary，同事等关系用 other。', 'boundary for interpersonal limits, other for coworkers and similar roles.'),
         }, language);
@@ -558,7 +559,10 @@ export function buildLongTermExtractionInput({
     };
   });
   const standardized = standardizedWindows.flatMap((window) => window.messages);
-  const allMessages = standardizedWindows.flatMap(window => [...window.previousContextMessages, ...window.messages, ...window.continuationGuidanceMessages]);
+  const allMessages = standardizedWindows.flatMap(window => {
+    const scoped = message => ({ ...message, archiveWindowId: window.id });
+    return [...window.previousContextMessages.map(scoped), ...window.messages, ...window.continuationGuidanceMessages.map(scoped)];
+  });
   const language = standardizedWindows[0].sourceLanguage;
   const sameLanguage = standardizedWindows.every(window => window.sourceLanguage === language);
   const promptLanguage = sameLanguage && language === 'en' ? 'en' : 'zh';
@@ -870,7 +874,7 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
   }
   if (!Array.isArray(parsed.memories)) throw new Error(say('memories 必须是数组。', 'memories must be an array.'));
   const messagesByRef = messages ? new Map(messages.map(message => [message.memoryRef, message])) : null;
-  const { byRef: entityByRef, errors: entityErrors, tableError } = extractionEntityTable(parsed.entities, {
+  const { byRef: entityByRef, errors: entityErrors, reanchors, tableError } = extractionEntityTable(parsed.entities, {
     bindings: entityBindings, inspect: Boolean(failures), english, findMessage: messagesByRef && (ref => messagesByRef.get(ref)),
   });
   const getEntity = ref => {
@@ -879,7 +883,7 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     if (issue) throw issue;
     return entity;
   };
-  const normalizeMemory = normalize ? extractionMemoryNormalizer(context, entityByRef, messagesByRef) : null;
+  const normalizeMemory = normalize ? extractionMemoryNormalizer(context, entityByRef, messagesByRef, reanchors) : null;
   const properties = LONG_TERM_EXTRACTION_SCHEMA.properties.memories.items.properties;
   const optionalFields = ['entityRefs', 'time', 'evidence', 'sourceRefs'];
   const requiredFields = Object.keys(properties).filter(key => !optionalFields.includes(key));
@@ -1005,9 +1009,10 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     }
     const evidence = candidate.sourceRefs.map(ref => messagesByRef?.get(ref)).filter(Boolean);
     const codec = context.personModel && messagesByRef && context.personModel.scope(candidate, evidence);
-    const participants = [candidate.subject, ...candidate.actors.map(actor => actor.person)];
+    const participants = [candidate.subject, ...candidate.actors.map(actor => actor.person),
+      ...(classification.target?.counterpart ? [classification.target.counterpart] : [])];
     if (codec) {
-      const people = [...participants, ...Object.values(classification.target || {})];
+      const people = [...participants, classification.target?.object, classification.target?.trigger];
       for (const entry of people) if (entry?.ref?.startsWith('P')) codec.decodeEntity(entry.ref);
     }
     const redundantPeople = entityRefs.filter(isPersonReference);
@@ -1042,14 +1047,17 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
     ...(Array.isArray(parsed.causalExcerpts) ? { causalExcerpts: parsed.causalExcerpts } : {}), memories } };
 }
 
+const entityBindingConflict = ({ ref, name }) =>
+  new Error(`Entity ${ref} is bound to ${name}; use a new reference for a different entity.`);
+
 function extractionEntityTable(value, { bindings = new Map(), inspect = false, english = false, findMessage } = {}) {
   const byRef = new Map(bindings);
-  const errors = new Map();
-  if (value == null) return { byRef, errors };
+  const errors = new Map(), reanchors = new Map();
+  if (value == null) return { byRef, errors, reanchors };
   if (!Array.isArray(value)) {
     const tableError = new Error(english ? 'entities must be an array.' : 'entities 必须是数组。');
     if (!inspect) throw tableError;
-    return { byRef, errors, tableError };
+    return { byRef, errors, reanchors, tableError };
   }
   const refs = new Set();
   for (const [index, entity] of value.entries()) {
@@ -1062,6 +1070,7 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
         throw new Error(english ? `entities[${index}] is invalid.` : `entities[${index}] 无效。`);
       }
       let evidence = entity.evidence;
+      let location;
       if (evidence != null) {
         exactFields(evidence, ['sourceRef', 'quote'], [], 'entities.evidence', english);
         const { sourceRef, quote } = evidence;
@@ -1069,11 +1078,11 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
           throw new Error(english ? 'Entity evidence requires a valid source reference and quotation.' : '实体原话锚点无效。');
         }
         if (findMessage) {
-          const location = locateExtractionEvidence(sourceRef, findMessage);
-          if (!location?.text.includes(quote)) {
+          location = locateEntityEvidence(sourceRef, quote, findMessage);
+          if (!location) {
             throw new Error(english ? `The entity quotation must appear verbatim in ${sourceRef}.` : `实体引文应逐字出现在所引用的 ${sourceRef} 中。`);
           }
-          if (!PERSONAL_ENTITY_KINDS.has(entity.kind)) evidence = { sourceRef: location.message.memoryRef, quote };
+          evidence = { sourceRef: location.sourceRef, quote };
         }
       }
       refs.add(ref);
@@ -1084,9 +1093,17 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
       } else {
         if (known.kind !== entity.kind) throw new Error(`Entity ${ref} has type ${known.kind}; use a new reference for a different type.`);
         const names = new Set([known.name, ...known.aliases].map(entityNameKey));
-        if ([entity.name, ...entity.aliases].some(name => !names.has(entityNameKey(name)))) {
-          throw new Error(`Entity ${ref} is bound to ${known.name}; use a new reference for a different entity.`);
+        const previous = location && known.evidence && locateEntityEvidence(known.evidence.sourceRef, known.evidence.quote, findMessage);
+        const sameAnchor = previous && previous.message === location.message && known.evidence.quote === evidence.quote
+          && (previous.sourceRef === location.sourceRef || location.sourceRef === location.message.memoryRef
+            || (previous.offset + previous.text.indexOf(evidence.quote) === location.offset + location.text.indexOf(evidence.quote)
+              && [previous, location].every(part => part.text.indexOf(evidence.quote) === part.text.lastIndexOf(evidence.quote))));
+        const canReanchor = previous && previous.message === location.message && PERSONAL_ENTITY_KINDS.has(known.kind);
+        if (entityNameKey(entity.name) !== entityNameKey(known.name) || (previous && !sameAnchor && !canReanchor)
+          || (!sameAnchor && entity.aliases.some(name => !names.has(entityNameKey(name))))) {
+          throw entityBindingConflict(known);
         }
+        if (canReanchor && !sameAnchor) reanchors.set(ref, evidence);
       }
     } catch (error) {
       if (!inspect) throw error;
@@ -1094,7 +1111,7 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
       if (!bindings.has(ref)) byRef.delete(ref);
     }
   }
-  return { byRef, errors };
+  return { byRef, errors, reanchors };
 }
 
 export function parseExtractionEntities(value) {
@@ -1151,8 +1168,31 @@ export function inspectGeneratedLongTermExtraction(value, context = {}, entityBi
   }
 }
 
-function extractionMemoryNormalizer(context, declarations, messagesByRef) {
+function extractionMemoryNormalizer(context, declarations, messagesByRef, reanchors) {
   const identityScope = context.entityScope || extractionEntityScope(context.messages);
+  const findMessage = ref => messagesByRef?.get(ref);
+  function normalizeMention(declaration, candidate, sources, people) {
+    if (!messagesByRef) return declaration;
+    if (PERSONAL_ENTITY_KINDS.has(declaration.kind)) {
+      const options = { candidate, sources, findMessage, personModel: context.personModel,
+        agentId: context.agentId, declarations: people, entityTable: declarations };
+      const confirmed = anchorExtractionPerson(declaration, options);
+      const updated = reanchors.get(declaration.ref);
+      if (!updated) return confirmed;
+      const moved = anchorExtractionPerson({ ...declaration, evidence: updated }, options);
+      if (moved.entityId !== confirmed.entityId) throw entityBindingConflict(declaration);
+      return moved;
+    }
+    if (!declaration.evidence) return declaration;
+    const { sourceRef, quote } = declaration.evidence;
+    const location = locateEntityEvidence(sourceRef, quote, findMessage);
+    if (!location) return declaration;
+    const index = location.text.indexOf(quote), start = location.offset + index;
+    const parent = location.message.memoryRef;
+    return { ...declaration, evidence: { sourceRef: parent, quote,
+      ...(location.sourceRef !== parent && { fragmentRef: location.sourceRef }),
+      ...(index === location.text.lastIndexOf(quote) && { start_utf16: start, end_utf16: start + quote.length }) } };
+  }
   function identity(person, actor = false) {
     if (person.scope) return { role: person.scope, key: '', name: clean(person.name), status: 'scope' };
     if (person.world) return { role: 'world', key: '', name: clean(person.world), status: 'scope' };
@@ -1167,12 +1207,7 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef) {
     const model = context.personModel;
     const referenced = extractionEntityReferences(candidate).map(ref => declarations.get(ref)).filter(Boolean);
     const people = referenced.filter(entity => PERSONAL_ENTITY_KINDS.has(entity.kind));
-    const mentions = referenced.map(declaration =>
-      PERSONAL_ENTITY_KINDS.has(declaration.kind) && messagesByRef
-        ? anchorExtractionPerson(declaration, { candidate, sources: evidence,
-          findMessage: ref => messagesByRef.get(ref), personModel: model, agentId: context.agentId,
-          declarations: people })
-        : declaration);
+    const mentions = referenced.map(declaration => normalizeMention(declaration, candidate, evidence, people));
     const title = extractionPersonText(candidate.title, codec, mentions);
     const content = extractionPersonText(candidate.content, codec, mentions);
     let { kind, stateFamily } = CATEGORIES[candidate.classification.category];
