@@ -28,16 +28,14 @@ import { extractionModelCalendarTime, sourcedExtractionTime, resolveExtractionCa
 import { decodeExtractionEvidence, formatExtractionEvidence, isExtractionEvidenceReference, locateExtractionEvidence,
   EXTRACTION_MODEL_EVIDENCE, EXTRACTION_MODEL_DATE, EXTRACTION_MODEL_SOURCE_REFERENCE } from './evidence-references.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
-import { RELATIONSHIP_JUDGMENT, relationshipJudgmentGuidance, normalizeExtractionRelationshipJudgment,
+import { RELATIONSHIP_JUDGMENT, normalizeExtractionRelationshipJudgment,
   validateExtractionRelationshipJudgment } from './relationship-judgment.mjs';
 
 const DEFAULT_PROMPT_PATH = fileURLToPath(new URL('../resources/system-prompt.md', import.meta.url));
 const ENGLISH_PROMPT_PATH = fileURLToPath(new URL('../resources/system-prompt.en.md', import.meta.url));
 
 export function loadLongTermExtractionSystemPrompt(systemPromptPath = DEFAULT_PROMPT_PATH) {
-  const prompt = readFileSync(systemPromptPath, 'utf8').trim();
-  const language = systemPromptPath === ENGLISH_PROMPT_PATH ? 'en' : systemPromptPath === DEFAULT_PROMPT_PATH ? 'zh' : null;
-  return language ? `${prompt}\n\n${relationshipJudgmentGuidance(language)}` : prompt;
+  return readFileSync(systemPromptPath, 'utf8').trim();
 }
 
 const GENERATED_ACTOR_ROLES = MEMORY_ACTOR_ROLES.filter(role => !['subject', 'speaker'].includes(role));
@@ -323,7 +321,10 @@ const modelReflection = modelClassificationBranches.find(branch => branch.proper
 modelReflection.properties.category.description = description('人物对经历表达的看法或反思。填写实际表达者及明确对象。',
   'A person’s view or reflection on an experience. Give the person who expressed it and the explicit object.');
 for (const branch of modelClassificationBranches) {
-  if (branch.properties.category.enum.includes('relationship')) branch.properties.target.required.push('judgment');
+  if (branch.properties.category.enum.includes('relationship')) {
+    delete branch.properties.target.properties.judgment;
+    delete branch.properties.target.properties.roleCode;
+  }
   if (!Object.hasOwn(branch.properties, 'label')) {
     branch.properties.revisionAction = branch.properties.category.enum.includes('event')
       ? { type: ['string', 'null'], enum: [...REVISION_ACTIONS, null], description: description('选择英文枚举值。更正用 correct，取消用 cancel。新增事件可填 null。',
@@ -396,12 +397,6 @@ function describeInitialClassification(classification, person, language) {
         target.counterpart = person;
         applyDescriptions(target, {
           dimension: description('人际界限用 boundary，同事等关系用 other。', 'boundary for interpersonal limits, other for coworkers and similar roles.'),
-          roleCode: description('对端的亲属角色，其他情况填空。', 'Kinship role of the counterpart, empty otherwise.'),
-        }, language);
-        applyDescriptions(target.judgment.properties, {
-          matchRef: description('对应关系的 R 编号，新增填空，归属不明填 ambiguous。', 'Matching R reference, empty for new, ambiguous when unresolved.'),
-          value: description('关系的称谓或主张。', 'Form of address or relationship claim.'),
-          scope: description('适用范围，未指定时填空。', 'Scope, empty when unspecified.'),
         }, language);
         break;
       }
@@ -794,6 +789,7 @@ function restoreMemoryFields(memory) {
   for (const [field, value] of Object.entries(classification)) {
     if (value === null && !fields.includes(field) && field !== 'category') delete classification[field];
   }
+  if (candidate.temporalState === 'ongoing') candidate.temporalState = 'in_progress';
   if (stateful) {
     if (candidate.revisionAction == null) candidate.revisionAction = null;
     if (classification.label == null && typeof candidate.title === 'string') classification.label = candidate.title.trim();

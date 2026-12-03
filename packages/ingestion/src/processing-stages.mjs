@@ -301,7 +301,7 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
   memoriesOverride = null, systemPrompt = '', timeZone, sourceIsCurrent, contextIsCurrent, packet, readEntityHints }) {
   const { built, request: generationRequest } = packet ?? buildCompanionExtractionRequest({ events,
     previousContextEvents, continuationGuidanceEvents, archiveWindows, identity, systemPrompt, timeZone, readEntityHints });
-  const timeContext = { ...built, requireRelationshipJudgment: !Array.isArray(memoriesOverride) };
+  const timeContext = built;
   if (Array.isArray(memoriesOverride)) {
     return {
       timeZone: built.timeZone,
@@ -364,7 +364,6 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
     if (candidates.length) {
       repair = await repairExtractionCandidates({
         state: { candidates, agentId: built.agentId, entityScope: extractionEntityScope(built.messages), entities: [...established.values()], messages, participants: built.participants, timeZone: built.timeZone,
-          requireRelationshipJudgment: true,
           contextWindows: built.archiveWindows.filter(window => window.previousContextMessages.length || window.continuationGuidanceMessages.length)
             .map(({ id, label, previousContextMessages, continuationGuidanceMessages }) => ({ id, label, previousContextMessages, continuationGuidanceMessages })) }, generator, repository: identity.personRepository || execution?.repository,
         sourceIsCurrent, contextIsCurrent, initialMemories: valid,

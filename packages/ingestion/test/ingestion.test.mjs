@@ -285,6 +285,42 @@ test('archiving a relationship can create and revoke it without a second model c
   assert.deepEqual(calls, Array(6).fill('long-term-memory-extraction-v4'));
 });
 
+test('first extraction relationship without judgment routes cleanly to downstream state judgment', async t => {
+  const { database, repository } = repositoryFixture();
+  t.after(() => database.close());
+  const options = { repository, agentId: AGENT_ID, identity: IDENTITY };
+  appendCompanionEvents({ ...options, events: event({ eventId: 'rel-downstream', content: { text: 'My dad loves gardening.' } }) });
+  const archived = await processPendingCompanionEvents({ ...options, generator: async () => ({
+    output: {
+      entities: [{ ref: 'E1', kind: 'person', name: "User's dad", aliases: [], evidence: { sourceRef: 'M0001', quote: 'My dad' } }],
+      memories: [{
+        title: "User's father", content: "User's dad is ⟦P2⟧'s father.",
+        classification: { category: 'relationship', target: { counterpart: { ref: 'E1' }, dimension: 'role' } },
+        subject: { ref: 'P2' }, actors: [], entityRefs: ['E1'],
+        reality: 'real', evidenceMode: 'explicit', temporalState: 'current', time: null,
+        confidence: 1, importance: 0.8, evidence: ['M0001'],
+      }],
+    },
+  }) });
+  assert.equal(archived.generationDiagnostics.repairAttempts, 0);
+  const requestId = archived.candidateResults?.[0]?.stateAnalysisRequestId;
+  assert.ok(requestId);
+  assert.equal(repository.getStateAnalysisRequest(AGENT_ID, requestId).metadata.relationshipJudgment, undefined);
+  let stateJudgmentCalls = 0;
+  const judged = await processStateAnalysisRequest({ ...options, requestId, generator: async request => {
+    stateJudgmentCalls++;
+    return stateJudgmentFixture(request, () => ({
+      matchRef: '',
+      row: { relationType: 'role', roleCode: 'father', direction: 'holder_to_counterpart', value: 'My dad', duration: 'ongoing' },
+    }));
+  } });
+  assert.equal(stateJudgmentCalls, 1);
+  assert.equal(judged.proposal?.action, 'create', judged.reason);
+  const stored = repository.getMemory(judged.proposal.resultMemoryId);
+  assert.equal(stored.metadata.reportedStateDraft.relationshipView.roleCode, 'father');
+  assert.equal(stored.metadata.reportedStateDraft.relationshipView.expressedDirection, 'holder_to_counterpart');
+});
+
 for (const dated of [true, false]) test('extracted importance and calendar provenance survive state judgment (' + (dated ? 'anchored month' : 'unknown time') + ')', async t => {
   const { database, repository } = repositoryFixture();
   t.after(() => database.close());

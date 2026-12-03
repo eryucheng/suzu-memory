@@ -253,6 +253,23 @@ export function mapExtractionDraft(draft, model, { toWire = false } = {}) {
   return map(draft);
 }
 
+const englishPossessivePrefix = /^(?:(?:my|your|his|her|its|our|their|the|a|an)|.+?(?:'s|s'))\s+/u;
+const chinesePossessivePrefix = /^(?:我家的?|我们的?|咱们的?|我的?|你的?|您的?|他的?|她的?|他们的?|她们的?|.+?的)/u;
+
+function stripPossessivePrefix(labelKey) {
+  const stripped = labelKey.replace(englishPossessivePrefix, '').replace(chinesePossessivePrefix, '').trim();
+  return stripped || labelKey;
+}
+
+function personAnchorMatchesName(quote, name) {
+  const quoteKey = entityLabelKey(quote);
+  const nameKey = entityLabelKey(name);
+  if ([...entityLabelMatches(quoteKey, nameKey)].length) return true;
+  const quoteCore = stripPossessivePrefix(quoteKey);
+  const nameCore = stripPossessivePrefix(nameKey);
+  return Boolean(quoteCore) && quoteCore === nameCore;
+}
+
 export function anchorExtractionPerson(declaration, { candidate, sources, findMessage, personModel, agentId }) {
   const evidence = declaration.evidence;
   const location = evidence && locateExtractionEvidence(evidence.sourceRef, findMessage);
@@ -266,7 +283,7 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
     [...entityLabelMatches(text, label)].map(({ start, end }) => ({ message, start: start + offset, end: end + offset })));
   const label = evidence?.quote || labels.find(label => mentions(label).length);
   const english = personModel?.language === 'en';
-  if (!label || !labels.some(name => [...entityLabelMatches(entityLabelKey(label), entityLabelKey(name))].length)) {
+  if (!label || !labels.some(name => personAnchorMatchesName(label, name))) {
     throw new RangeError(english ? 'The person’s quoted anchor must match their name or form of address.' : '人物声明的原话锚点应对应姓名或称谓。');
   }
   const occurrences = mentions(label);
@@ -288,12 +305,16 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
 export function extractionPersonText(value, codec, declarations) {
   const { text, personSpans } = codec ? codec.decodeText(value) : normalizePersonText(value);
   const candidates = declarations.filter(entity => entity.entityId && entity.evidence);
+  const candidateLabels = entity => [...new Set([entity.evidence.quote, entity.name].filter(Boolean))];
   for (const entity of candidates) {
-    const label = entity.evidence.quote;
-    if (candidates.some(other => other.entityId !== entity.entityId && entityLabelKey(other.evidence.quote) === entityLabelKey(label))) continue;
-    for (const { start, end } of entityLabelMatches(text, label)) {
-      if (!personSpans.some(span => span.start_utf16 < end && start < span.end_utf16)) {
-        personSpans.push({ start_utf16: start, end_utf16: end, entity_id: entity.entityId });
+    for (const label of candidateLabels(entity)) {
+      const key = entityLabelKey(label);
+      if (candidates.some(other => other.entityId !== entity.entityId
+        && candidateLabels(other).some(otherLabel => entityLabelKey(otherLabel) === key))) continue;
+      for (const { start, end } of entityLabelMatches(text, label)) {
+        if (!personSpans.some(span => span.start_utf16 < end && start < span.end_utf16)) {
+          personSpans.push({ start_utf16: start, end_utf16: end, entity_id: entity.entityId });
+        }
       }
     }
   }
