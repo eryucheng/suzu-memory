@@ -128,7 +128,7 @@ export function buildConsolidationRequest(calls, { sharedNewFirst = false, retro
     combinedOutputs: calls.map(call => call.key),
     ...(calls.some(call => call.request.sourceMaterial)
       ? { sourceMaterial: mergeEventSourceMaterials(calls.map(call => call.request.sourceMaterial)) } : {}),
-  }, { historicalPrefix, sharedNewFirst, selectionInBody: fixed || planned || Boolean(continuity) });
+  }, { historicalPrefix, sharedNewFirst });
 }
 
 function combinedCharacterBudget(calls, taskBudgets) {

@@ -59,7 +59,7 @@ export function prepareStructureMemberships({ repository, agentId, memoryIds, ba
     schema, systemPrompt, promptLanguage,
     buildPersonModel: (records, sourceRows, language) => createMemoryPersonModel(repository, agentId, records, { sourceRows, language }),
     input: buildStructureGenerationInput(snapshot), ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}) }),
-    { selectionInBody: true, historicalPrefix, sharedNewFirst });
+    { historicalPrefix, sharedNewFirst });
   return { snapshot, inputVersion, ...prepareGenerationRequest(request, maximumRequestCharacters, generator) };
 }
 

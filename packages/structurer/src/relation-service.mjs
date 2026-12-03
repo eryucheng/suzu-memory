@@ -68,7 +68,7 @@ export function prepareRelationGeneration({
   repository, agentId, batchId, memoryIds,
   snapshotOptions = {}, systemPromptPath = DEFAULT_PROMPT_PATH, generator, maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
   maximumRequestCharacters, promptLanguage,
-  useSourceExcerpts = true, selectionInBody = false, deferEvidenceChoice = false, sharedNewFirst = false,
+  useSourceExcerpts = true, deferEvidenceChoice = false, sharedNewFirst = false,
 }) {
   const limit = maximumProposals === null ? null : proposalCountLimit(maximumProposals);
   if (limit === 0) return { snapshot: null, request: null, reason: 'proposal-budget-zero' };
@@ -96,13 +96,13 @@ export function prepareRelationGeneration({
     input: buildRelationGenerationInput(snapshot, { excerpted }),
     buildPersonModel: (rows, sourceRows, language) => createMemoryPersonModel(repository, agentId, rows, { sourceRows, language }),
     systemPrompt: [...(sharedNewFirst ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []), systemPrompt,
-      ...(excerpted ? [excerptInstruction] : []), ...(selectionInBody || scope ? [selectionInstruction] : [])].join('\n\n'),
+      ...(excerpted ? [excerptInstruction] : []), selectionInstruction].join('\n\n'),
     promptLanguage, schema: relationOutputSchema(limit, { excerpted }),
     modelSchema: relationOutputSchema(limit, { excerpted, language: promptLanguage }),
     schemaName: "memory-relation-proposals-v2",
     timeZone: repository.timeZone,
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),
-  }, { selectionInBody, historicalPrefix: sharedNewFirst, sharedNewFirst });
+  }, { historicalPrefix: sharedNewFirst, sharedNewFirst });
   const fullRequest = buildRequest(false);
   const inputVersion = readOrganizationInput(repository, agentId, snapshot.memories.map(memory => memory.id));
   if (useSourceExcerpts && snapshot.sourceExcerpts?.size) {

@@ -58,20 +58,21 @@ test('the provider receives the instructions, search tool and labels in the sele
   const extractionCalls = new Map(), memoryCalls = new Map();
   for (const { id: language } of inputs) {
     const result = await runNativeMemoryBenchmark({ dataset: { ...dataset, answerInstruction: '',
-      samples: dataset.samples.filter(sample => sample.id === language) }, language, config, outputDirectory: path.join(root, language),
+      samples: dataset.samples.filter(sample => sample.id === language) }, language, config, maximumSearches: 1,
+    outputDirectory: path.join(root, language),
     fetchImpl: async (_url, { body: raw }) => {
-      const { messages, tools } = JSON.parse(raw);
-      if (!tools?.length) {
+      const { messages, tools, tool_choice: toolChoice } = JSON.parse(raw);
+      const item = inputs.find(input => messages.some(message => message.role === 'user' && message.content.includes(input.question)));
+      if (!item) {
         const source = messages.find(message => message.role === 'user')?.content || '';
         const item = inputs.find(input => source.includes(input.quote));
         if (item) extractionCalls.set(item.id, messages[0].content);
         return fixtureFetch();
       }
-      const item = inputs.find(input => messages.some(message => message.role === 'user' && message.content.includes(input.question)));
       const previous = messages.at(-1);
       const calls = memoryCalls.get(item.id) || [];
       calls.push({ instructions: messages[0].content, question: messages[1].content,
-        tool: tools[0].function, result: previous.role === 'tool' ? previous.content : '' });
+        tool: tools?.[0].function, toolChoice, result: previous.role === 'tool' ? previous.content : '' });
       memoryCalls.set(item.id, calls);
       const args = { query: item.query, date: '2026-10', topic: item.query };
       const message = calls.length === 2 ? answer(item.expected).message : {
@@ -94,6 +95,15 @@ test('the provider receives the instructions, search tool and labels in the sele
   assert.match(enTool.question, /^Current time: /u);
   assert.match(zhTool.instructions, /根据已有的对话证据简洁作答/u);
   assert.match(zhTool.question, /^当前时间：/u);
+  for (const [first, final, instruction] of [[enTool, enResult, /evidence available so far/u],
+    [zhTool, zhResult, /根据已经获得的证据/u]]) {
+    assert.match(first.instructions, /suzu_memory_search/u);
+    assert.equal(first.toolChoice.function.name, 'suzu_memory_search');
+    assert.equal(final.tool, undefined);
+    assert.equal(final.toolChoice, undefined);
+    assert.doesNotMatch(final.instructions, /suzu_memory_search/u);
+    assert.match(final.instructions, instruction);
+  }
   assert.match(enTool.tool.parameters.properties.date.description, /2023-05\.\.2023-07/u);
   assert.doesNotMatch(JSON.stringify(enTool.tool) + enResult.result, /\p{Script=Han}/u);
   assert.match(enResult.result, /Memory reference: m1[\s\S]*We had the cedar picnic at Lake Hill\./u);

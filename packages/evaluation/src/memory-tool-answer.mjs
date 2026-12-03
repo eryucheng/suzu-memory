@@ -3,13 +3,16 @@ const toolCallText = /^<[｜|]{2}DSML[｜|]{2} calls>\s*<[｜|]{2}DSML[｜|]{2} 
 
 /** Drive the reader's normal tool calls; the memory service never calls a planner model. */
 export async function answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch = false,
-  language = 'en', onSearch }) {
+  language = 'en', answerSystemPrompt, onSearch }) {
   const history = structuredClone(messages), steps = [];
   const finalInstruction = language === 'zh' ? '根据已经获得的证据回答用户的问题。'
     : 'Answer the question using the evidence available so far.';
   async function read(options) {
     signal?.throwIfAborted();
-    const response = await complete(history, { signal, ...options });
+    const requestMessages = options.finalInstruction && answerSystemPrompt
+      ? [{ role: 'system', content: answerSystemPrompt }, ...(history[0]?.role === 'system' ? history.slice(1) : history)]
+      : history;
+    const response = await complete(requestMessages, { signal, ...options });
     const message = response.message;
     if (message?.role !== 'assistant') throw new Error('Missing assistant message.');
     steps.push({ ...response, message: structuredClone(message) });

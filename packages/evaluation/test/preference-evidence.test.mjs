@@ -200,7 +200,9 @@ test('preference labeling uses the complete input size above eighty and checks e
     generator: async request => {
       calls += 1;
       assert.equal(request.schema.properties.evidence.maxItems, 81);
-      assert.equal(JSON.parse(request.input).memories.length, 81);
+      const snapshot = JSON.parse(request.input);
+      assert.equal(snapshot.memories.length, 81);
+      assert.equal(request.input, JSON.stringify(snapshot));
       return { output: { evidence: memoryIds.map(id => generatedLabel(repository, id, 'active_choice')) }, model: 'fixture' };
     } };
   await assert.rejects(evaluatePreferenceEvidenceTarget({ ...options, maximumEvidence: 0 }), /maximumEvidence/);

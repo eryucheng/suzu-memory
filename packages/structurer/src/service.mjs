@@ -145,14 +145,22 @@ export async function proposeStructuresForBatch({
     batchId: normalizedBatchId,
     warnings,
   });
-  const parsed = parseStructureGeneration(resolveModelOutput(request, generation), { maximumProposals });
+  const rejected = [];
+  const rejectedIndices = new Set();
+  const parsed = parseStructureGeneration(resolveModelOutput(request, generation), { maximumProposals,
+    onRejected: ({ index, error }) => {
+      rejectedIndices.add(index);
+      rejected.push(organizationRejection(error, { index, inputVersion, generation }));
+    } });
   const model = generation.personModel || request.personModel;
   const inputChanged = !organizationInputIsCurrent(repository, normalizedAgentId, inputVersion);
   const proposed = [];
   const duplicates = [];
-  const rejected = [];
   const operations = [], attachments = new Map();
-  for (const [index, candidate] of parsed.proposals.entries()) {
+  let position = 0;
+  for (const candidate of parsed.proposals) {
+    while (rejectedIndices.has(position)) position++;
+    const index = position++;
     try {
       const target = candidate.operation === 'attach' && repository.getMemory(candidate.targetMemoryId);
       const linkOnly = target?.kind === 'topic' && readStructureSummaryMaterial(repository, target)?.topicScope === true;
@@ -219,7 +227,7 @@ export async function proposeStructuresForBatch({
   }
   return {
     status: rejected.some(item => item.retryable) ? 'partial-failure'
-      : parsed.proposals.length === limit ? 'capacity-reached'
+      : parsed.proposals.length + rejectedIndices.size === limit ? 'capacity-reached'
         : proposed.length ? "proposed" : duplicates.length ? "duplicates-only" : "no-valid-proposals",
     batchId: normalizedBatchId,
     snapshot,

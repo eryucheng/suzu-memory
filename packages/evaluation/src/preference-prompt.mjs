@@ -76,7 +76,7 @@ export function buildPreferenceEvidenceGenerationInput(snapshot) {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
     throw new Error("Preference evidence generation requires a snapshot object.");
   }
-  return JSON.stringify(snapshot, null, 2);
+  return JSON.stringify(snapshot);
 }
 
 function requireEnum(value, field, allowed) {

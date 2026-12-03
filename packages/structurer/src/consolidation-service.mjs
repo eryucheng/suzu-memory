@@ -146,8 +146,7 @@ export async function runMemoryConsolidation({
       .filter(id => repository.getMemory(id)?.status === 'active') : part.relationContext.candidateMemoryIds;
     const memoryIds = [...anchorMemoryIds, ...candidateMemoryIds];
     const localStructure = unified && type === 'structure' && part.nearbyContainerIds !== undefined;
-    return { ...options, ...(type === 'relations' ? { selectionInBody: unified,
-      ...(part.requiresFullRelationEvidence ? { useSourceExcerpts: false } : {}) } : {}),
+    return { ...options, ...(type === 'relations' && part.requiresFullRelationEvidence && { useSourceExcerpts: false }),
       ...(planned ? { sharedNewFirst: true,
         ...(type === 'relations' ? { useSourceExcerpts: false, maximumProposals: null } : {}) } : {}),
       repository, agentId: normalizedAgentId, batchId: `${part.id}:${type}`,

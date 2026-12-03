@@ -115,7 +115,7 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
     const key = JSON.stringify(history);
     if (historyView?.key !== key) {
       const relations = outstanding('relations') ? prepareRelationGeneration({ ...relationOptions, ...shared,
-        batchId: `${part.id}:relations`, maximumProposals: null, useSourceExcerpts: false, selectionInBody: true,
+        batchId: `${part.id}:relations`, maximumProposals: null, useSourceExcerpts: false,
         snapshotOptions: { ...relationOptions.snapshotOptions, retrospective, relationContext, includeEventContinuityEvidence: true },
       }) : null;
       const continuity = continuitySelection.origins.length ? prepareEventContinuity({ repository, agentId,

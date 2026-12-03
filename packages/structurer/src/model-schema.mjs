@@ -1,8 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { OrganizationCandidateError, validateWireShape } from '@suzu-memory/core';
 import { relationPairScope } from './relation-candidate-policy.mjs';
 
-const idSchema = ids => ({ type: 'string', enum: ids });
-const withMembers = (schema, ids) => ({ ...schema, items: idSchema(ids) });
 const combinedSchemas = new Set(['memory-consolidation-combined-v2', 'memory-organization-decisions-v2']);
 export const ORGANIZATION_SCHEMA_NAME = 'memory-organization-decisions-v4';
 const sharedSchemas = new Set(['memory-organization-decisions-v3', ORGANIZATION_SCHEMA_NAME]);
@@ -48,40 +47,24 @@ export function organizationSelectionScope(schemaName, material, outputs) {
   return null;
 }
 
-function structureSchema(schema, scope) {
-  const { creations, attachments } = schema.properties;
-  const creationProperties = creations.items.properties;
-  const attachmentProperties = attachments.items.properties;
+function legacyStructureSchema(schema, scope) {
   return { ...schema, properties: { ...schema.properties,
-    creations: !scope.creations ? { type: 'null' } : { ...creations,
-      items: { ...creations.items, properties: { ...creationProperties,
-        firstMemberId: idSchema(scope.creations.firstMemberId), secondMemberId: idSchema(scope.creations.secondMemberId),
-        additionalMemberIds: withMembers(creationProperties.additionalMemberIds, scope.creations.additionalMemberIds) } } },
-    attachments: !scope.attachments ? { type: 'null' } : { ...attachments, items: { ...attachments.items, properties: {
-      ...attachmentProperties, targetMemoryId: idSchema(scope.attachments.targets.map(target => target.targetMemoryId)),
-    } } },
+    ...(!scope.creations && { creations: { type: 'null' } }),
+    ...(!scope.attachments && { attachments: { type: 'null' } }),
   } };
 }
 
-function relationSchema(schema, { relations }) {
-  const proposals = schema.properties.proposals;
-  const { properties } = proposals.items;
-  const ids = [...relations.currentMemoryIds, ...relations.historicalMemoryIds];
-  return { ...schema, properties: { ...schema.properties, proposals: { ...proposals,
-    items: { ...proposals.items, properties: { ...properties,
-      fromMemoryId: { ...properties.fromMemoryId, enum: ids },
-      toMemoryId: { ...properties.toMemoryId, enum: ids },
-    } },
-  } } };
-}
-
-export function organizationModelSchema(schema, schemaName, scope) {
-  if (!scope) return schema;
-  if (combinedSchemas.has(schemaName)) return { ...schema, properties: {
-    structure: structureSchema(schema.properties.structure, scope),
-    relations: relationSchema(schema.properties.relations, scope),
-  } };
-  return scope.relations ? relationSchema(schema, scope) : structureSchema(schema, scope);
+export function organizationModelContract(schema, schemaName, scope) {
+  const standalone = schemaName === 'memory-structure-proposals-v2';
+  const combinedStructure = schemaName === 'memory-consolidation-combined-v2' ? schema.properties.structure : undefined;
+  if (!standalone && !combinedStructure) return { modelSchema: schema, modelScope: scope };
+  const { creations } = scope;
+  const modelScope = creations && isDeepStrictEqual(creations.firstMemberId, creations.secondMemberId)
+    && isDeepStrictEqual(creations.firstMemberId, creations.additionalMemberIds)
+    ? { ...scope, creations: { memberIds: creations.firstMemberId } } : scope;
+  const modelSchema = standalone ? legacyStructureSchema(schema, scope)
+    : { ...schema, properties: { ...schema.properties, structure: legacyStructureSchema(combinedStructure, scope) } };
+  return { modelSchema, modelScope };
 }
 
 function allowedAdditions(ids, allowed) {

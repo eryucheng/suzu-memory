@@ -282,14 +282,11 @@ test('native consolidation shares full evidence and restores references without 
       subjectRole: 'user', subjectKey: 'r1', actorRoles: [], confidence: 0.9, rationale: 'The closure and cancellation describe the same visit.' }],
       attachments: proposals.map(({ operation, rationale, ...item }) => item) };
     const contract = modelOutputContract(wire);
-    const selected = JSON.stringify(incoming.id), prior = JSON.stringify(old.id);
-    assert.ok(contract.includes(`firstMemberId: ${selected}`), 'Creation must offer only the selected incoming members.');
-    assert.ok(contract.includes(`secondMemberId: ${prior}`));
-    assert.ok(contract.includes(`targetMemoryId: ${JSON.stringify(container.id)}`));
+    for (const id of [incoming.id, old.id, container.id]) assert.ok(!contract.includes(JSON.stringify(id)));
+    assert.deepEqual(input.selectionScope.creations,
+      { firstMemberId: [incoming.id], secondMemberId: [old.id], additionalMemberIds: [old.id, incoming.id] });
     assert.deepEqual(input.selectionScope.attachments.targets, [{ targetMemoryId: container.id, memberIds: [incoming.id] }]);
     assert.doesNotMatch(contract, /\bdecisions\??: |"skip"/u);
-    assert.ok(contract.includes(`fromMemoryId: ${selected} | ${prior}`));
-    assert.ok(contract.includes(`toMemoryId: ${selected} | ${prior}`));
     assert.deepEqual(input.selectionScope.relations,
       { currentMemoryIds: [incoming.id], historicalMemoryIds: [old.id], includeCurrentPairs: false });
     return Response.json({ model: wire.model, choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }],

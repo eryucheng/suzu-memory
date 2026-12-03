@@ -382,26 +382,35 @@ test("runs a complete synthesizer and independent critic as audited shadow revie
   });
   const before = Number(database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count);
   let criticCalled = false;
+  let synthesisSnapshot;
   const result = await reviewPreferenceCanonicalState(reviewArgs(repository, {
-    synthesizer: async () => ({
-      output: {
-        action: "create",
-        proposedLevel: "selection_tendency",
-        scopeChange: "none",
-        scope: { kind: "category", label: "解谜游戏", context: "" },
-        evidenceDecisions: [{
-          observationId: support.observation.id,
-          treatment: "positive_preference_evidence",
-          rationale: "主体在真实替代项中主动选择",
-        }],
-        confidence: 0.95,
-        rationale: "主动选择支持建立推断层待审状态",
-      },
-      model: "synth-test",
-      metadata: { provider: "test" },
-    }),
+    synthesizer: async ({ input }) => {
+      synthesisSnapshot = JSON.parse(input);
+      assert.equal(input, JSON.stringify(synthesisSnapshot));
+      return {
+        output: {
+          action: "create",
+          proposedLevel: "selection_tendency",
+          scopeChange: "none",
+          scope: { kind: "category", label: "解谜游戏", context: "" },
+          evidenceDecisions: [{
+            observationId: support.observation.id,
+            treatment: "positive_preference_evidence",
+            rationale: "主体在真实替代项中主动选择",
+          }],
+          confidence: 0.95,
+          rationale: "主动选择支持建立推断层待审状态",
+        },
+        model: "synth-test",
+        metadata: { provider: "test" },
+      };
+    },
     critic: async ({ input }) => {
       criticCalled = true;
+      const data = JSON.parse(input);
+      assert.equal(input, JSON.stringify(data));
+      assert.deepEqual(data.snapshot, synthesisSnapshot);
+      assert.equal(data.synthesis.action, 'create');
       assert.doesNotMatch(input, /hidden reasoning/iu);
       return {
         output: { verdict: "approve_shadow", issues: [], summary: "没有发现越界" },

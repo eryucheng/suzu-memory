@@ -135,5 +135,5 @@ export function buildPreferenceCounterMatchGenerationInput(snapshot) {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
     throw new Error("Preference counter matcher requires a bounded snapshot.");
   }
-  return JSON.stringify(snapshot, null, 2);
+  return JSON.stringify(snapshot);
 }

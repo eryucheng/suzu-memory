@@ -124,7 +124,7 @@ export function withStructureModelOutput(request) {
   const membership = request.schemaName === 'memory-structure-memberships-v1';
   const selectionInstructions = membership
     ? '按 selectionScope 选 ID。追加成员取自对应目标的 memberIds。选择表为 null 的类别返回空列表。'
-    : '按输出契约选择 ID。每个追加目标的成员取自 selectionScope.attachments.targets 中对应项的 memberIds。值为 null 的类别返回 null。';
+    : '按 selectionScope.creations 中对应字段选新组成员。只有 memberIds 时，三个字段共用该列表。追加目标及成员取自 selectionScope.attachments.targets。值为 null 的类别返回 null。';
   return { ...request,
     systemPrompt: english ? [
       request.systemPrompt,
@@ -133,7 +133,7 @@ export function withStructureModelOutput(request) {
       'Use firstMemberId and secondMemberId for two different members and additionalMemberIds for the rest.',
       'List each attachment target once, with only its new members that fit the topic or episode.',
       membership ? 'Use the IDs in selectionScope and the target’s memberIds. Return an empty list for a null selection.'
-        : 'Choose IDs allowed by the output contract. For each attachment target, use its memberIds in selectionScope.attachments.targets. Return null for a null category.',
+        : 'Choose new members from the corresponding lists in selectionScope.creations. When it contains only memberIds, use that list for all three member fields. Choose each attachment target and its members from selectionScope.attachments.targets. Return null for a null category.',
     ].filter(Boolean).join('\n\n') : `${request.systemPrompt}\n\n新建分组写入 creations，追加已有分组写入 attachments。`
       + (limit === undefined ? '只提交有明确材料支持的归组。' : `两份列表合计最多 ${limit} 条。`)
       + '\ncreations 用 firstMemberId 和 secondMemberId 选择两个不同的成员，其余成员放入 additionalMemberIds。\n'

@@ -96,8 +96,9 @@ test('textual tool calls do not become answers when the reader has used its sear
     requests.push(JSON.parse(request.body));
     return new Response(JSON.stringify({ choices: [{ message: responses.shift() }] }));
   } });
-  const result = await answerWithMemoryTools({ messages: [{ role: 'system', content: 'Search for evidence.' },
-    { role: 'user', content: 'When is the picnic?' }], searchSession: session, requireSearch: true, complete });
+  const answerSystemPrompt = 'Give the date in one sentence.';
+  const result = await answerWithMemoryTools({ messages: [{ role: 'system', content: `Search for evidence.\n\n${answerSystemPrompt}` },
+    { role: 'user', content: 'When is the picnic?' }], searchSession: session, requireSearch: true, answerSystemPrompt, complete });
   assert.equal(result.answer, 'June 12.');
   assert.equal(result.search.searches, 1);
   assert.equal(requests.length, 3);
@@ -105,6 +106,8 @@ test('textual tool calls do not become answers when the reader has used its sear
   assert.match(requests[2].messages[0].content, /Give the final answer directly in plain language/u);
   for (const request of requests.slice(1)) {
     assert.equal(request.tools, undefined);
+    assert.ok(request.messages[0].content.startsWith(answerSystemPrompt));
+    assert.doesNotMatch(request.messages[0].content, /Search for evidence/u);
     assert.ok(request.messages.some(message => message.role === 'tool' && message.content.includes('June 12')));
     assert.ok(request.messages.every(message => message.content !== toolText));
   }

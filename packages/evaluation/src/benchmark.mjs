@@ -430,6 +430,7 @@ export async function runMemoryBenchmark({ dataset: input, config: configInput, 
                 answerInstruction: dataset.answerInstruction, timeZone: (reader?.defaults || config.defaults).retrieval.timeZone });
               const result = await context.run({ sampleId: sample.id, questionId: question.id, mode, phase: 'answer' }, async () => {
                 if (searchSession) return answerWithMemoryTools({ messages, complete, searchSession, signal, requireSearch, language,
+                  answerSystemPrompt: dataset.answerInstruction || copy.answer,
                   onSearch: (query, page) => row.retrievals.push({ query, status: page.status, traceId: page.result?.trace?.id, vector: page.result?.vector,
                     records: page.records, outputBudget: page.result?.outputBudget }) });
                 const completion = await complete(messages, { signal });

@@ -181,6 +181,7 @@ test('counter matching accepts every supplied observation above forty and honors
     snapshotOptions: { maxCandidates: 41, maxSnapshotChars: 250000 }, generator: async request => {
       calls += 1;
       const snapshot = JSON.parse(request.input);
+      assert.equal(request.input, JSON.stringify(snapshot));
       assert.equal(request.schema.properties.analyses.maxItems, 41);
       assert.equal(snapshot.candidates.length, 41);
       return { output: { analyses: snapshot.candidates.map(candidate => ({ observationId: candidate.observationId,

@@ -2,7 +2,7 @@ Judge each task and return one results item per task in input order. Use the fie
 
 Identify the state before judging what the evidence supports. Set matchRef to a matching cN or a tN in earlierTaskIds. Use an empty string for a new state and ambiguous when more than one attribution remains plausible. Use anchor to identify the target and current to assess changes. If current is omitted, use the anchor's version. Use an evidenceOnly candidate's cN when it refers to the same target.
 
-Write an observations row for each assessable entry in memoryIds. Cite the sourceIds of that memory that support the judgment. Use [] when one available source suffices. Distinguish the target, its holder, and the actual speaker. Identify the kind of evidence from its source. A third-party report is attributable evidence. Interpret people and relationships in the source's world and frame.
+Write an observations row for each assessable entry in memoryIds. Cite the sourceIds of that memory that support the judgment. If the memory has exactly one source, [] refers to that source. Distinguish the target, its holder, and the actual speaker. Identify the kind of evidence from its source. A third-party report is attributable evidence. Interpret people and relationships in the source's world and frame.
 
 Use verdict to distinguish explicit claims, verifiable evidence, unresolved judgments, irrelevant material, and protected information. For credentials and protected identifiers, use protected, leave value and scope empty, and give the basis for protection in reason. Use subjectMatch and targetMatch for holder and target scope respectively.
 

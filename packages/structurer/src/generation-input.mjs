@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { withModelReferences, compactModelMemoryDefaults, compactModelSourceRecord, memoryWorldsCompatible,
   modelRequestTokenBudget, prepareModelRequest, timestampInTimeZone, personModelTable, OrganizationCandidateError, OrganizationInputChangedError, storedPersonText } from '@suzu-memory/core';
 import { memoryBudgetError } from './budgeted-parts.mjs';
-import { organizationModelSchema, organizationSelectionScope, decodeOrganizationSelections, ORGANIZATION_SCHEMA_NAME } from './model-schema.mjs';
+import { organizationModelContract, organizationSelectionScope, decodeOrganizationSelections, ORGANIZATION_SCHEMA_NAME } from './model-schema.mjs';
 
 export function structureGenerationMaterial(snapshot) {
   const memories = snapshot.currentMemories;
@@ -96,7 +96,7 @@ function compactRows(material) {
 }
 
 /** Canonical IDs stay in the application contract. Only the model wire uses local references. */
-export function withGenerationReferences(request, { historicalPrefix = false, sharedNewFirst = false, selectionInBody = false } = {}) {
+export function withGenerationReferences(request, { historicalPrefix = false, sharedNewFirst = false } = {}) {
   const rawMaterial = JSON.parse(request.input);
   const { memories, candidateContainers, sourceRecords } = rawMaterial;
   const personModel = request.buildPersonModel?.([...memories, ...(candidateContainers || [])], sourceRecords, request.promptLanguage);
@@ -139,20 +139,12 @@ export function withGenerationReferences(request, { historicalPrefix = false, sh
     .map(({ addableMemberIds, ...container }) => container);
   delete modelMaterial.retrospectiveContext;
   delete modelMaterial.relationContext;
-  if (selectionInBody) {
-    if (selectionScope && Object.keys(selectionScope).length) modelMaterial.selectionScope = selectionScope;
-    return { ...referenced, modelSchemaTemplate, modelSchema: modelSchemaTemplate, modelInput: JSON.stringify(modelMaterial),
-      decodeOutput: (output, responseFormat) => decodeOrganizationSelections(referenced.encodeReferences(output), selectionScope,
-        referenced.decodeOutput, request.schemaName,
-        request.schemaName === ORGANIZATION_SCHEMA_NAME && responseFormat === 'json-object' ? modelSchemaTemplate : undefined) };
-  }
-  const selection = {
-    ...(selectionScope?.attachments && { attachments: selectionScope.attachments }),
-    ...(selectionScope?.relations && (input.relationContext || input.retrospectiveContext) && { relations: selectionScope.relations }),
-  };
-  if (Object.keys(selection).length) modelMaterial.selectionScope = selection;
-  return { ...referenced, modelSchemaTemplate,
-    modelInput: JSON.stringify(modelMaterial), modelSchema: organizationModelSchema(modelSchemaTemplate, request.schemaName, selectionScope) };
+  const { modelSchema, modelScope } = organizationModelContract(modelSchemaTemplate, request.schemaName, selectionScope);
+  if (modelScope && Object.keys(modelScope).length) modelMaterial.selectionScope = modelScope;
+  return { ...referenced, modelSchemaTemplate, modelSchema, modelInput: JSON.stringify(modelMaterial),
+    decodeOutput: (output, responseFormat) => decodeOrganizationSelections(referenced.encodeReferences(output), selectionScope,
+      referenced.decodeOutput, request.schemaName,
+      request.schemaName === ORGANIZATION_SCHEMA_NAME && responseFormat === 'json-object' ? modelSchemaTemplate : undefined) };
 }
 
 export function decodeGenerationText(model, ids, value) {

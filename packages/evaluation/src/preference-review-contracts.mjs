@@ -209,9 +209,9 @@ export function parsePreferenceStateCritic(value) {
 }
 
 export function buildPreferenceStateSynthesisInput(snapshot) {
-  return JSON.stringify(snapshot, null, 2);
+  return JSON.stringify(snapshot);
 }
 
 export function buildPreferenceStateCriticInput(snapshot, synthesis) {
-  return JSON.stringify({ snapshot, synthesis }, null, 2);
+  return JSON.stringify({ snapshot, synthesis });
 }

@@ -284,6 +284,9 @@ test('structure generation groups undated evidence and evidence with only one kn
           assertMemoryTaskRequest(request);
           const material = JSON.parse(request.modelInput);
           assert.equal(request.modelSchema.properties.attachments.type, 'null');
+          const ids = material.memories.map(memory => memory.id);
+          assert.deepEqual(material.selectionScope.creations, { memberIds: ids });
+          for (const id of ids) assert.ok(!JSON.stringify(request.modelSchema).includes(JSON.stringify(id)));
           const output = request.decodeOutput({ creations: [{ kind, title: 'Trip',
             content: language === 'zh' ? '林为徒步旅行准备装备并预订营地。' : 'Lin prepared equipment and booked a campsite for the hiking trip.',
             subjectRole: 'unknown', subjectKey: '',
@@ -666,6 +669,11 @@ test("turns generated causes into pending proposals without writing graph edges"
   let received;
   const generator = async (request) => {
     received = request;
+    const material = JSON.parse(request.modelInput);
+    const ids = material.memories.map(memory => memory.id);
+    assert.deepEqual(material.selectionScope.relations,
+      { currentMemoryIds: ids, historicalMemoryIds: [], includeCurrentPairs: true });
+    for (const id of ids) assert.ok(!JSON.stringify(request.modelSchema).includes(JSON.stringify(id)));
     return {
       output: {
         proposals: [
@@ -714,7 +722,7 @@ test("turns generated causes into pending proposals without writing graph edges"
   assert.equal(result.proposed.length, 1);
   assert.equal(result.rejected.length, 2);
   assert.match(result.rejected[0].error, /cover both endpoints/u);
-  assert.match(result.rejected[1].error, /bounded snapshot/u);
+  assert.match(result.rejected[1].error, /outside selectionScope/u);
   assert.equal(repository.listRelationProposals("agent-test", {
     reviewStates: ["pending"],
   }).length, 1);

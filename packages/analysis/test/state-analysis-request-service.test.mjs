@@ -733,6 +733,35 @@ test('duplicate observations keep the best cited judgment for a memory and redac
   }
 });
 
+test('state judgment binds empty citations only for a memory with exactly one source', async t => {
+  for (const [primary, secondary, rule] of [
+    ['I am working night shifts this week.', 'My schedule confirms the night shifts.', /exactly one source, \[\] refers to that source/u],
+    ['我这几天在值夜班。', '排班表也确认了这几天的夜班。', /记忆只有一个来源时，\[\] 指代该来源/u],
+  ]) {
+    const other = setupRequest({ suffix: '2', stateFamily: 'condition', content: secondary });
+    t.after(() => other.database.close());
+    const f = add(other, { stateFamily: 'condition', content: primary, additionalEvidence: [other] });
+    f.repository.linkSource(f.memory.id, other.source.id, 'verbatim');
+    const result = await analyze(f, async call => {
+      assert.match(call.systemPrompt, rule);
+      const response = stateJudgmentFixture(call);
+      const observations = response.output.results[0].observations;
+      const multiple = observations.find(row => row.sourceIds.length === 2);
+      const material = JSON.parse(call.input);
+      const citation = material.sourceRecords.find(source => source.content === primary).id;
+      observations.push({ ...multiple, sourceIds: [] });
+      multiple.sourceIds = [citation];
+      return response;
+    });
+    const [run] = f.repository.listStateAnalysisRuns(agentId, { analysisRequestId: f.request.id });
+    assert.ok(run, result.request.error_message);
+    assert.equal(run.metadata.judgmentDiagnostics.rejected.invalidCitation, 1);
+    assert.equal(run.output.observations.length, 2);
+    assert.ok(run.output.observations.some(row => row.memoryId === f.memory.id && row.sourceIds[0] === f.source.id));
+    assert.ok(run.output.observations.some(row => row.memoryId === other.memory.id && row.sourceIds[0] === other.source.id));
+  }
+});
+
 test('conflicting current assertions from one memory cannot publish one side', async t => {
   for (const [family, first, second, stance] of [['preference', '喜欢香菜', '讨厌香菜', 'deny'],
     ['identity', '馆员', '编辑', 'affirm']]) {
