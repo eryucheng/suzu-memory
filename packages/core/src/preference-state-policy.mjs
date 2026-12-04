@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { memoryTextLanguage } from './text-language.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { createHash } from "node:crypto";
+import { canonicalHash } from "./canonical-hash.mjs";
 import { readStateAnalysisSemanticMemory, recordStateClosure } from './reported-state-policy.mjs';
 import { updateAssociationGraph } from './association-graph.mjs';
 import { readStateObservationExtractionFields } from './state-extraction-fields.mjs';
@@ -66,18 +67,6 @@ function bounded(value, fallback = 0.5) {
 
 function object(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]),
-  );
-}
-
-function canonicalHash(value) {
-  return createHash("sha256").update(JSON.stringify(canonicalValue(value))).digest("hex");
 }
 
 function cleanStringList(values) {

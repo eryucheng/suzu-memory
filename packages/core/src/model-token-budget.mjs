@@ -149,37 +149,38 @@ export function modelRequestFailureKind(error) {
 }
 
 /** Advance independent requests in order. Each adapter writes its own
- * results before returning unresolved work. Refresh only work still pending. */
+ * results before returning unresolved work. Refresh may defer items that
+ * depend on the current packet until its results have settled. */
 export async function runModelRequestBatches(items, { prepare, budget, send, onFailure, refresh = work => work }) {
-  const pending = [{ depth: 0, items }];
+  const pending = [{ depth: 0, items, reason: 'initial' }];
   let sent = false;
   while (pending.length) {
-    const { depth, items: current } = pending[0];
-    const siblings = await refresh(current, sent);
-    if (!siblings.length) {
-      pending.shift();
-      continue;
-    }
+    const { depth, items: current, reason } = pending.shift();
+    const refreshed = await refresh(current, sent);
+    const siblings = Array.isArray(refreshed) ? refreshed : refreshed.items;
+    if (refreshed.deferred?.length) pending.unshift({ depth, reason, items: refreshed.deferred });
+    if (!siblings.length) continue;
     const packet = fitModelRequestBatch(siblings, prepare, budget);
     const remainder = siblings.slice(packet.items.length);
-    pending.shift();
-    if (remainder.length) pending.unshift({ items: remainder, depth });
+    if (remainder.length) pending.unshift({ items: remainder, depth, reason: 'request-budget' });
     if (packet.budgetFailure) {
       await onFailure(packet.items, packet.budgetFailure);
       continue;
     }
     let outcome;
     sent = true;
-    try { outcome = await send(packet, depth); }
+    try { outcome = await send(packet, depth, { reason, budgetSplit: Boolean(remainder.length) }); }
     catch (error) { outcome = { remaining: packet.items, error }; }
     if (!outcome?.remaining?.length) continue;
     const { remaining, error, retryIndividually } = outcome;
     const kind = modelRequestFailureKind(error);
     const children = kind === 'input' || kind === 'output' || (kind === 'malformed' && depth === 0)
       ? splitModelRequestItems(remaining) : [];
-    if (retryIndividually && depth === 0) pending.unshift(...remaining.map(item => ({ items: [item], depth: depth + 1 })));
-    else if (children.length) pending.unshift(...children.map(items => ({ items, depth: depth + 1 })));
-    else if (kind === 'output' && remaining.length < packet.items.length) pending.unshift({ items: remaining, depth: depth + 1 });
+    const retryGroups = retryIndividually && depth === 0 ? remaining.map(item => [item])
+      : children.length ? children : kind === 'output' && remaining.length < packet.items.length ? [remaining] : [];
+    if (retryGroups.length) pending.unshift(...retryGroups.map(items => ({
+      items, depth: depth + 1, reason: outcome.reason || error?.code || 'invalid-result',
+    })));
     else await onFailure(remaining, error);
   }
 }

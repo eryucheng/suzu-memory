@@ -854,7 +854,12 @@ export function decodeLongTermExtractionOutput(output, { evidenceReferences, mes
 
 /** Parse the model contract. Identity references are resolved at normalization. */
 export function parseGeneratedLongTermExtraction(value, context = {}) {
-  return parseExtractionCandidates(decodeExtractionOutput(value, context.promptLanguage === 'en'), context).parsed;
+  const output = decodeExtractionOutput(value, context.promptLanguage === 'en');
+  return parseDecodedLongTermExtraction(decodeLongTermExtractionOutput(output, context), context);
+}
+
+export function parseDecodedLongTermExtraction(output, context = {}) {
+  return parseExtractionCandidates(output, context).parsed;
 }
 
 function parseExtractionCandidates(parsed, context, { failures, normalize = false, entityBindings } = {}) {
@@ -864,7 +869,6 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
   const fields = (...args) => exactFields(...args, english);
   const enumValue = (...args) => requireEnum(...args, english);
   const personValue = (value, path, options) => validatePerson(value, path, { ...options, english });
-  parsed = decodeLongTermExtractionOutput(parsed, context);
   let validationError;
   try {
     fields(parsed, ['memories'], ['entities', 'causalExcerpts'], say('长期记忆提取模型输出', 'Extraction output'));
@@ -1115,7 +1119,11 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
 }
 
 export function parseExtractionEntities(value) {
-  return [...extractionEntityTable(decodeExtractionEntities(value)).byRef.values()];
+  return parseDecodedExtractionEntities(decodeExtractionEntities(value));
+}
+
+export function parseDecodedExtractionEntities(value) {
+  return [...extractionEntityTable(value).byRef.values()];
 }
 
 export function extractionEntityScope(messages = []) {
@@ -1142,7 +1150,8 @@ export function extractionEntityDeclarationsFor(memories, entities, boundRefs) {
 /** Resolve host references once; keep declared entity references for the local
  * repository transaction that binds persistent entities. */
 export function normalizeGeneratedLongTermExtraction(value, context = {}) {
-  const { parsed } = parseExtractionCandidates(decodeExtractionOutput(value, context.promptLanguage === 'en'), context, { normalize: true });
+  const output = decodeExtractionOutput(value, context.promptLanguage === 'en');
+  const { parsed } = parseExtractionCandidates(decodeLongTermExtractionOutput(output, context), context, { normalize: true });
   return { memories: parsed.memories };
 }
 
@@ -1158,10 +1167,21 @@ export function inspectGeneratedLongTermExtraction(value, context = {}, entityBi
       output = recovery.output;
       syntaxError = error;
     }
+    const inspected = inspectDecodedLongTermExtraction(decodeLongTermExtractionOutput(output, context), context, entityBindings);
+    if (!inspected.output) return inspected;
+    return { ...inspected, entities: output.entities, ...(recovery?.remainder && {
+      rawRemainder: recovery.remainder, validationError: inspected.validationError || syntaxError,
+    }) };
+  } catch (validationError) {
+    return { validationError, causalExcerpts: output?.causalExcerpts };
+  }
+}
+
+export function inspectDecodedLongTermExtraction(output, context = {}, entityBindings) {
+  try {
     const failures = [];
     const { parsed, validationError } = parseExtractionCandidates(output, context, { failures, normalize: true, entityBindings });
-    return { output: { memories: parsed.memories }, failures, validationError: validationError || (recovery?.remainder ? syntaxError : undefined),
-      ...(recovery?.remainder ? { rawRemainder: recovery.remainder } : {}),
+    return { output: { memories: parsed.memories }, failures, validationError,
       originalCount: output.memories.length, entities: output.entities, causalExcerpts: parsed.causalExcerpts };
   } catch (validationError) {
     return { validationError, causalExcerpts: output?.causalExcerpts };

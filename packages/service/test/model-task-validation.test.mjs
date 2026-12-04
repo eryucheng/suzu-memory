@@ -1,12 +1,36 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as analysis from '@suzu-memory/analysis';
-import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_SCHEMA, parseGeneratedLongTermExtraction, normalizeGeneratedLongTermExtraction } from '@suzu-memory/extraction';
+import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_SCHEMA, buildLongTermExtractionRequest,
+  parseGeneratedLongTermExtraction, normalizeGeneratedLongTermExtraction } from '@suzu-memory/extraction';
 import { MEMORY_STRUCTURE_OUTPUT_SCHEMA, MEMORY_RELATION_OUTPUT_SCHEMA } from '@suzu-memory/structurer';
 import { MEMORY_RETRIEVAL_CONTEXT_PROPOSAL_SCHEMA, MEMORY_RETRIEVAL_CONTEXT_CRITIC_SCHEMA } from '@suzu-memory/embedding-indexer';
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '../src/index.mjs';
 import { createOpenAiCompatibleStructuredGenerator } from '../../providers/src/index.mjs';
 import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
+
+test('the external extraction decoder hands off one domain draft for validation', () => {
+  const { request } = buildLongTermExtractionRequest({ messages: [
+    { id: 'walk', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'Lin walked to the pier.' },
+  ] });
+  const decode = request.decodeOutput;
+  let calls = 0;
+  request.decodeOutput = wire => {
+    calls++;
+    const draft = decode(wire);
+    // The handoff supports a read-only domain array iterator. Wire rewriting
+    // would try to map this collection again.
+    Object.defineProperty(draft.memories, 'map', { value: () => assert.fail('Decoded memories were rewritten.') });
+    return Object.freeze(draft);
+  };
+  const wire = { memories: [{ classification: { category: 'event' }, title: 'Walk', content: 'Lin walked to the pier.',
+    subject: { name: 'Lin' }, evidence: ['M0001'], evidenceMode: 'explicit', temporalState: 'completed',
+    time: null, confidence: 1, importance: 0.5 }] };
+  const [memory] = validateMemoryTaskOutput(request, wire).memories;
+  assert.deepEqual(memory.sourceRefs, ['M0001']);
+  assert.equal(calls, 1);
+  assert.throws(() => validateMemoryTaskOutput(request, { memories: [{ ...wire.memories[0], evidence: ['M9999'] }] }));
+});
 
 test('relation contracts accept scoped explanatory relations', () => {
   const legacy = { relation: 'causes', fromMemoryId: 'a', toMemoryId: 'b', evidenceSourceIds: ['s'], confidence: 0.9,

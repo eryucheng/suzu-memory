@@ -1,6 +1,7 @@
 import { memoryWorldScope, memoryWorldsCompatible } from './ontology.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { createHash } from "node:crypto";
+import { canonicalHash } from "./canonical-hash.mjs";
 import { assertEventSourceExecutionCurrent, executionEventSourceView } from "./event-source-execution.mjs";
 import { eventCalendarRange, legacyGoalCalendarDate, modelCalendarFields } from './calendar-time.mjs';
 import { updateAssociationGraph } from './association-graph.mjs';
@@ -47,20 +48,6 @@ export function relationshipComparisonVersion(memory) {
 
 function clean(value) {
   return String(value ?? "").trim();
-}
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]),
-  );
-}
-
-function canonicalHash(value) {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalValue(value)))
-    .digest("hex");
 }
 
 export function reportedStateSourceFingerprint(source) {

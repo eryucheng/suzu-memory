@@ -519,6 +519,38 @@ test('a state lane failure before grouping settles every job in the lane', { tim
   assert.equal(other.value.generation, generation);
 });
 
+test('a checkpoint found when refreshing a truncated batch is replayed after its predecessor settles', async t => {
+  const { database, repository } = setupRequest({ stateFamily: 'goal' });
+  t.after(() => database.close());
+  const calls = [];
+  const ids = ['first', 'second', 'sibling'];
+  const batch = createStateJudgmentBatch({ agentId, requestIds: ids, generator: async call => {
+    const tasks = call.stateAnalysisTasks;
+    calls.push(tasks.map(task => task.stateAnalysisRequestId));
+    const truncated = calls.length === 1;
+    const results = tasks.filter(task => !truncated || task.stateAnalysisRequestId === 'sibling')
+      .map(({ taskId, family }) => ({ taskId, family, matchRef: '', observations: [], links: [] }));
+    return { output: { results }, metadata: { outputTruncated: truncated } };
+  } });
+  const paid = { requestId: 'already-paid', output: { observations: [] } };
+  let predecessorSettled = false;
+  const responses = await Promise.all(ids.map(id => {
+    const finish = Promise.withResolvers();
+    const request = { id, agent_id: agentId, batch_id: 'batch', state_family: id === 'sibling' ? 'habit' : 'goal',
+      subject_role: 'user', subject_key: 'user', created_at: '2026-07-10T12:00:00Z', metadata: {} };
+    return batch.submit({ request, repository, context: { candidates: [] }, language: 'zh',
+      snapshot: { world: { reality: 'real', worldFrame: 'physical' }, target: {}, memories: [], sourceRecords: [] },
+      checkpoint: { generation: null }, execution: { assertCurrent() {}, finishAnalysis() {} },
+      finished: finish.promise, refresh: () => ({ checkpoint: { generation: id === 'second' && predecessorSettled ? paid : null } }),
+    }).then(response => {
+      if (id === 'first') predecessorSettled = true;
+      return response;
+    }).finally(finish.resolve);
+  }));
+  assert.deepEqual(calls, [ids, ['first']]);
+  assert.equal(responses[1].generation.requestId, 'already-paid');
+});
+
 test('state drafts share an embedding request and retry only the invalid vector', async t => {
   const root = setupRequest({ stateFamily: 'condition', batchId: 'drafts' });
   t.after(() => root.database.close());
@@ -613,10 +645,12 @@ test('six saved preferences retain their comparison slots when stronger lexical 
   }
 });
 
-test('one malformed task retries in isolation with exact family validation and one receipt per physical call', async t => {
+test('invalid, duplicate and missing task IDs retry in isolation and are classified in physical receipts', async t => {
   const root=setupRequest({stateFamily:'belief',targetSpec: roleTargets.belief,batchId:'fault'});
   t.after(()=>root.database.close());
   const goal = add(root,{stateFamily:'goal',suffix:'2',batchId:'fault'});
+  const habit = add(root,{stateFamily:'habit',suffix:'3',batchId:'fault'});
+  const condition = add(root,{stateFamily:'condition',suffix:'4',batchId:'fault'});
   const calls=[], charges=[];
   const result=await withUsageRecorder(event=>charges.push(event),()=>
     processPendingStateAnalysisRequests({agentId,repository:root.repository,usageLedgerPath:'test-usage.jsonl',generator:async call=>{
@@ -631,21 +665,33 @@ test('one malformed task retries in isolation with exact family validation and o
         ]) {
           const copy = structuredClone(good.output);
           const target = copy.results.find(result => result.family === family);
-          const unmodified = copy.results.find(result => result !== target);
           corrupt(target);
-          assert.deepEqual(validateMemoryTaskOutput(call, copy).results, [unmodified]);
+          assert.deepEqual(validateMemoryTaskOutput(call, copy).results, copy.results.filter(result => result !== target));
         }
         const bad = good.output.results.find(result => result.family === 'goal');
         delete bad.observations[0].phase;
+        good.output.results = good.output.results.filter(result => result.family !== 'habit');
+        good.output.results.push(good.output.results.find(result => result.family === 'condition'));
         assert.deepEqual(validateMemoryTaskOutput(call, good.output).results.map(result => result.family), ['belief']);
       }
       return {...good,requestId:'call-'+calls.length,usage:{prompt_tokens:32}};
     }}));
-  assert.deepEqual(calls.map(items=>items.length),[2,1]);
-  assert.ok(calls[0].includes(goal.request.id));
-  assert.deepEqual(calls[1], [goal.request.id]);
-  assert.equal(charges.length,2);
-  assert.deepEqual(result.results.map(item=>item.automaticRetries),[0,1]);
+  assert.equal(calls[0].length, 4);
+  assert.ok(calls.slice(1).every(items => items.length === 1));
+  assert.deepEqual(new Set(calls.slice(1).flat()), new Set([goal.request.id, habit.request.id, condition.request.id]));
+  assert.equal(charges.length,4);
+  const batch = charges[0].metadata.stateJudgmentBatch;
+  const taskId = family => batch.tasks.find(task => task.family === family).taskId;
+  assert.equal(batch.lane, 'general');
+  assert.equal(batch.taskCount, 4);
+  assert.ok(batch.estimatedInputTokens > 0);
+  assert.deepEqual(batch.validTaskIds, [taskId('belief')]);
+  assert.deepEqual(batch.invalidTaskIds, [taskId('goal')]);
+  assert.deepEqual(batch.missingTaskIds, [taskId('habit')]);
+  assert.deepEqual(batch.duplicateTaskIds, [taskId('condition')]);
+  assert.deepEqual(charges.slice(1).map(charge => charge.metadata.stateJudgmentBatch.tasks[0].previousFailure).sort(),
+    ['duplicate-task-id', 'invalid-task-result', 'missing-task-id']);
+  assert.deepEqual(result.results.map(item=>item.automaticRetries),[0,1,1,1]);
   assert.ok(result.results.every(item=>item.proposal?.resultMemoryId));
 });
 
@@ -750,18 +796,19 @@ test('a truncated response retries the missing predecessor before its same-subje
   const later = add(root, { stateFamily: 'goal', batchId: root.request.batch_id, suffix: '2', targetLabel: '取消初稿',
     content: '我明确取消了交初稿这项安排。', sourceAt: '2026-07-10T13:00:00Z' });
   const sibling = add(root, { stateFamily: 'habit', batchId: root.request.batch_id, suffix: '3', targetLabel: '周末写日记' });
-  const calls = [];
-  const result = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+  const calls = [], charges = [];
+  const result = await withUsageRecorder(event => charges.push(event), () =>
+    processPendingStateAnalysisRequests({ repository, agentId, usageLedgerPath: 'test-usage.jsonl', generator: async call => {
     const ids = call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId);
     calls.push(ids);
     if (calls.length === 1) return {
       ...stateJudgmentFixture(call, task => task.target.stateLabel === '交初稿' ? null
         : { matchRef: task.earlierTaskIds[0] ?? '' }),
-      metadata: { outputTruncated: true },
+      metadata: { outputTruncated: true }, usage: { prompt_tokens: 32 },
     };
     if (ids[0] === root.request.id) {
       assert.equal(repository.getStateAnalysisRequest(agentId, sibling.request.id).status, 'completed');
-      return stateJudgmentFixture(call, () => ({ row: { intent: 'commitment' } }));
+      return { ...stateJudgmentFixture(call, () => ({ row: { intent: 'commitment' } })), usage: { prompt_tokens: 32 } };
     }
     const predecessor = repository.getStateAnalysisRequest(agentId, root.request.id);
     assert.equal(predecessor.status, 'completed');
@@ -773,9 +820,15 @@ test('a truncated response retries the missing predecessor before its same-subje
       return { matchRef: candidate, row: { stance: 'deny', phase: 'cancelled', change: 'cancel', intent: 'commitment' },
         links: [{ from: task.memoryIds[0], to: candidate, relation: 'replaces', overlap: 'exact' }] };
     });
-  } });
+  } }));
   assert.deepEqual(new Set(calls[0]), new Set([root.request.id, later.request.id, sibling.request.id]));
   assert.deepEqual(calls.slice(1), [[root.request.id], [later.request.id]]);
+  const first = charges[0].metadata.stateJudgmentBatch;
+  const taskId = id => first.tasks.find(task => task.stateAnalysisRequestId === id).taskId;
+  assert.deepEqual(first.retryReasons, {
+    [taskId(root.request.id)]: 'missing-task-id', [taskId(later.request.id)]: 'truncated-predecessor',
+  });
+  assert.equal(charges[1].metadata.stateJudgmentBatch.dispatchReason, 'output-truncated');
   const proposals = new Map(result.results.map(item => [item.request.id, item.proposal]));
   assert.equal(proposals.get(later.request.id).action, 'cancel');
   assert.equal(repository.getMemory(proposals.get(root.request.id).resultMemoryId).state_phase, 'cancelled');
@@ -1655,9 +1708,10 @@ test('budget-split tasks see the version committed by their preceding physical c
   assert.deepEqual(result.results.map(item=>item.review?.action),['create','cancel']);
 });
 
-test('an unchanged completed model checkpoint survives a write failure without purchasing the judgment again', async t=>{
-  const f=setupRequest({stateFamily:'goal'});
+test('a recovered lease reuses the paid sibling checkpoint while invalid output is judged again', async t=>{
+  const f=setupRequest({stateFamily:'goal', batchId: 'checkpoint'});
   t.after(()=>f.database.close());
+  const sibling = add(f, { stateFamily: 'habit', batchId: f.request.batch_id, suffix: '2' });
   const record=f.repository.recordReportedStateProposal.bind(f.repository);
   let fail=true;
   f.repository.recordReportedStateProposal=details=>{
@@ -1668,10 +1722,26 @@ test('an unchanged completed model checkpoint survives a write failure without p
   const generator=async call=>{calls++;return stateJudgmentFixture(call);};
   const first=await analyze(f,generator);
   assert.equal(first.status,'retry-pending');
-  const repaired=await analyze(f,generator);
-  assert.equal(repaired.proposal?.review_state,'pending');
-  assert.equal(calls,1);
-  assert.equal(f.repository.listReportedStateProposals(agentId).length,1);
+  assert.equal(first.failure.details.retryReason, 'apply-state-judgment');
+  assert.ok(f.repository.claimStateAnalysisRequests({ agentId, requestIds: [f.request.id, sibling.request.id],
+    workerId: 'expired-worker', now: '2026-01-01T00:00:00Z', leaseSeconds: 1 }));
+  const charges = [], sent = [];
+  let invalid = true;
+  const repaired = await withUsageRecorder(event => charges.push(event), () => processPendingStateAnalysisRequests({
+    repository: f.repository, agentId, usageLedgerPath: 'test-usage.jsonl', generator: async call => {
+      sent.push(...call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId));
+      const result = stateJudgmentFixture(call);
+      if (invalid) result.output.results.length = 0;
+      invalid = false;
+      return { ...result, usage: { prompt_tokens: 32 } };
+    },
+  }));
+  assert.deepEqual(sent, [sibling.request.id, sibling.request.id]);
+  assert.equal(charges.length, 2);
+  assert.equal(calls, 1);
+  const replay = repaired.results.find(row => row.request.id === f.request.id);
+  assert.equal(replay.evaluation.runs.judgment.metadata.firstStageReplayed, true);
+  assert.ok(repaired.results.every(row => row.proposal?.review_state === 'pending'));
 });
 
 test('an explicitly dated goal survives archival time uncertainty', async t=>{

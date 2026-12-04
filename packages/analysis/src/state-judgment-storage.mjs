@@ -40,7 +40,8 @@ export function recordStateJudgment(repository, request, judgment, match, snapsh
     output: { observations: judgment.observations, formation: judgment.formation,
       links: judgment.links.map(link => ({ ...link, to: reference(link.to) })),
       match: { resolution: judgment.match.resolution, ...reference(judgment.match) } },
-    metadata: { stateAnalysisRequestId: requestId, ...(request.metadata.relationshipJudgment && { judgmentSource: 'archive' }), judgmentDiagnostics: {
+    metadata: { stateAnalysisRequestId: requestId, ...(request.metadata.relationshipJudgment && { judgmentSource: 'archive' }),
+      ...(receipt.metadata?.firstStageReplayed && { firstStageReplayed: true }), judgmentDiagnostics: {
       ...judgment.diagnostics, resolution: match.resolution, reason: match.reason, ...(match.rationale && { rationale: match.rationale }),
     } }, sourceMaterial,
   });

@@ -5,11 +5,13 @@ import { withUsageRecorder } from '@suzu-memory/usage-ledger';
 import {
   MemoryRepository,
   openMemoryDatabase,
+  preferenceEvidenceSnapshot,
   proposePreferenceEstablishedPromotion,
   resolvePreferenceStateProposal,
   resolveStatePromotionProposal,
   revokeStatePromotionProposal,
 } from "@suzu-memory/core";
+import { reportedStateSourceFingerprint } from '../../core/src/reported-state-policy.mjs';
 
 import {
   buildPreferenceCanonicalReviewSnapshot,
@@ -880,8 +882,11 @@ test('an effective inferred preference is eligible for the separate promotion po
   assert.equal(repository.getPreferenceStateProposal('agent-test', pending.proposal.id).review_state, 'pending');
 });
 
-test("promotes a fully reviewed inferred preference only through a separate pending established review", async () => {
+test("promotes a fully reviewed inferred preference only through a separate pending established review", async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-08-02T08:00:00Z') });
   const { database, repository } = setup();
+  const recordRun = repository.recordStateAnalysisRun.bind(repository);
+  t.mock.method(repository, 'recordStateAnalysisRun', run => recordRun({ id: run.analyzerRole, ...run }));
   const { supports, accepted } = await acceptedStablePreference(repository, "promotion");
 
   assert.throws(() => proposePreferenceEstablishedPromotion(repository, {
@@ -901,7 +906,12 @@ test("promotes a fully reviewed inferred preference only through a separate pend
   assert.equal(proposal.review_state, "pending");
   assert.equal(proposal.source_representation_layer, "inferred");
   assert.equal(proposal.target_representation_layer, "established");
-  assert.match(proposal.source_snapshot_hash, /^[0-9a-f]{64}$/u);
+  const { source, memory } = supports[0];
+  assert.equal(reportedStateSourceFingerprint(source), 'ce834c0fc05fd83aa0aa49052a36972c73a6d01682f3d0ed85bfc8c6f8e32d18');
+  assert.equal(preferenceEvidenceSnapshot(repository.getMemoryDetail('agent-test', memory.id),
+    { memoryId: memory.id, sourceIds: [source.id] }), '614fb24627c3522d0fc2f47664e5e99d5b4236d029115554aac0c9b8b238cc3f');
+  assert.equal(proposal.source_snapshot_hash, 'cea334063b8a98b482d1a48202b58a5412a2668f4b936a3c8d657d75a3d15e41');
+  assert.equal(proposal.proposal_hash, '65b4060938be898f526a7a3298361a4a873ba913c5c1fc283d7cb6bb881e6bed');
   assert.equal(repository.getCurrentCanonicalMemory({
     agentId: "agent-test",
     subjectRole: "user",

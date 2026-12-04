@@ -1,5 +1,5 @@
 import { LONG_TERM_EXTRACTION_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
-  parseGeneratedLongTermExtraction, parseExtractionEntities, extractionRepairDraftProperties } from './prompt.mjs';
+  parseDecodedLongTermExtraction, parseDecodedExtractionEntities, extractionRepairDraftProperties } from './prompt.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 
 const objectSchema = properties => ({ type: 'object', additionalProperties: false,
@@ -92,13 +92,17 @@ export function parseExtractionRepairResultEnvelope(result) {
 }
 
 export function parseGeneratedExtractionRepair(output, context) {
+  const parsed = typeof output === 'string' ? JSON.parse(extractionJsonText(output)) : output;
+  return parseDecodedExtractionRepair(decodeExtractionRepairOutput(parsed, context), context);
+}
+
+export function parseDecodedExtractionRepair(output, context) {
   const parsed = readExtractionRepairResponse(output, { recoverMalformed: false });
-  const entities = parseExtractionEntities(parsed.entities);
+  const entities = parseDecodedExtractionEntities(parsed.entities);
   return { ...(Object.hasOwn(parsed, 'entities') ? { entities } : {}), results: parsed.results.map(result => {
     const envelope = parseExtractionRepairResultEnvelope(result);
     if (envelope.status !== 'repaired' || envelope.sourceRefs) return envelope;
-    const { memories } = parseGeneratedLongTermExtraction({ entities, memories: envelope.memories },
-      { ...context, discardLegacyTimeEvidence: true });
+    const { memories } = parseDecodedLongTermExtraction({ entities, memories: envelope.memories }, context);
     return { ...envelope, memories };
   }) };
 }

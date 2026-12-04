@@ -1,7 +1,7 @@
 import { resolveModelOutput, validateWireShape } from '@suzu-memory/core';
 import { isDeepStrictEqual } from 'node:util';
 import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_SCHEMA, decodeLongTermExtractionOutput,
-  decodeExtractionRepairOutput, parseGeneratedExtractionRepair, parseGeneratedLongTermExtraction } from '@suzu-memory/extraction';
+  decodeExtractionRepairOutput, parseDecodedExtractionRepair, parseDecodedLongTermExtraction } from '@suzu-memory/extraction';
 import * as analysis from '@suzu-memory/analysis';
 import { MEMORY_STRUCTURE_OUTPUT_SCHEMA, MEMORY_RELATION_OUTPUT_SCHEMA,
   MEMORY_STRUCTURE_SUMMARY_SCHEMA, MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, parseStructureSummary,
@@ -13,8 +13,8 @@ import { MEMORY_RETRIEVAL_CONTEXT_PROPOSAL_SCHEMA, MEMORY_RETRIEVAL_CONTEXT_CRIT
 
 const tasks = new Map([
   ['memory-event-continuity-v2', [analysis.EVENT_CONTINUITY_SCHEMA, analysis.parseEventContinuity]],
-  ['long-term-memory-extraction-v4', [LONG_TERM_EXTRACTION_SCHEMA, parseGeneratedLongTermExtraction]],
-  ['long-term-memory-extraction-repair-v5', [LONG_TERM_EXTRACTION_REPAIR_SCHEMA, parseGeneratedExtractionRepair]],
+  ['long-term-memory-extraction-v4', [LONG_TERM_EXTRACTION_SCHEMA, parseDecodedLongTermExtraction]],
+  ['long-term-memory-extraction-repair-v5', [LONG_TERM_EXTRACTION_REPAIR_SCHEMA, parseDecodedExtractionRepair]],
   ['memory-structure-proposals-v2', [MEMORY_STRUCTURE_OUTPUT_SCHEMA, parseStructureGeneration]],
   ['memory-structure-memberships-v1', [MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, parseStructureGeneration]],
   ['memory-structure-summary-v1', [MEMORY_STRUCTURE_SUMMARY_SCHEMA, parseStructureSummary]],
@@ -137,13 +137,14 @@ export function isMemoryStateAnalysisRequest(request) {
 
 export function validateMemoryTaskOutput(request, output) {
   const parse = resolveTaskParser(request);
-  const decode = parse === parseGeneratedLongTermExtraction ? decodeLongTermExtractionOutput
-    : parse === parseGeneratedExtractionRepair ? decodeExtractionRepairOutput : null;
+  const decode = parse === parseDecodedLongTermExtraction ? decodeLongTermExtractionOutput
+    : parse === parseDecodedExtractionRepair ? decodeExtractionRepairOutput : null;
+  const context = request.extractionContext || { timeZone: request.timeZone };
   const value = request.decodeOutput ? resolveModelOutput(request, { output })
-    : decode ? decode(output) : output;
+    : decode ? decode(output, context) : output;
   if ([analysis.STATE_JUDGMENT_SCHEMA_NAME, ORGANIZATION_SCHEMA_NAME, STRUCTURE_SUMMARY_BATCH_NAME].includes(request.schemaName)) {
     return parse(value);
   }
   validateWireShape(request.schema, value);
-  return decode ? parse(value, request.extractionContext || { timeZone: request.timeZone }) : parse(value);
+  return decode ? parse(value, context) : parse(value);
 }

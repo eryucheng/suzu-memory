@@ -5,7 +5,7 @@ import {
   archiveValidatedLongTermEvidence,
   buildLongTermExtractionRequest,
   DIRECT_USER_AGENT_DM_TOPOLOGY,
-  inspectGeneratedLongTermExtraction, mapExtractionDraft,
+  inspectDecodedLongTermExtraction, inspectGeneratedLongTermExtraction, mapExtractionDraft,
   normalizeGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor,
 } from "@suzu-memory/extraction";
 import { ensureCompanionRelationshipStructure, locateCausalExcerpt, prepareModelRequest } from "@suzu-memory/core";
@@ -337,7 +337,9 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
   assertEventSourceExecutionCurrent();
   if (!built.personModel.isCurrent()) throw Object.assign(new Error('Person evidence changed during extraction.'),
     { code: 'EVENT_SOURCE_MATERIAL_INELIGIBLE' });
-  const inspected = inspectGeneratedLongTermExtraction(generation.output, timeContext);
+  const inspect = decodeError || typeof generation.output === 'string'
+    ? inspectGeneratedLongTermExtraction : inspectDecodedLongTermExtraction;
+  const inspected = inspect(generation.output, timeContext);
   const messages = annotateCausalSources(built.messages, inspected.causalExcerpts);
   const { failures = [] } = inspected;
   let parsedOutput = inspected.output;

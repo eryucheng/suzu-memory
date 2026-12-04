@@ -131,21 +131,28 @@ function conforms(value, schema) {
 }
 
 export function readStateJudgmentResults(stateFamily, output, tasks) {
+  return inspectStateJudgmentResults(stateFamily, output, tasks).results;
+}
+
+export function inspectStateJudgmentResults(stateFamily, output, tasks) {
   const general = stateFamily === GENERAL_STATE_JUDGMENT_LANE;
   const schema = stateJudgmentSchema(stateFamily)?.properties.results.items;
   if (!schema) throw new Error('Unknown state judgment family.');
   const allowed = new Map(general ? tasks.map(({ taskId, family }) => [taskId, generalResultSchemas[family]])
     : tasks.map(taskId => [taskId, schema]));
   const results = new Map();
-  const invalid = new Set();
+  const seen = new Set(), invalid = new Set(), duplicates = new Set();
   if (output && Array.isArray(output.results)) for (const result of output.results) {
     const taskId = result?.taskId;
     const expected = allowed.get(taskId);
     if (!expected) continue;
-    if (results.has(taskId) || invalid.has(taskId) || !conforms(result, expected)) {
-      invalid.add(taskId);
+    if (seen.has(taskId)) {
+      duplicates.add(taskId);
       results.delete(taskId);
-    } else results.set(taskId, result);
+    } else if (conforms(result, expected)) results.set(taskId, result);
+    else invalid.add(taskId);
+    seen.add(taskId);
   }
-  return results;
+  return { results, validTaskIds: [...results.keys()], missingTaskIds: [...allowed.keys()].filter(id => !seen.has(id)),
+    invalidTaskIds: [...invalid], duplicateTaskIds: [...duplicates] };
 }

@@ -77,12 +77,14 @@ function fallbackRequest(repository, request, reason, eventGoalStatus = 'failed'
   };
 }
 
-function retryOrFallbackRequest(repository, request, error) {
+function retryOrFallbackRequest(repository, request, error, retryStage) {
   const reason = clean(error.message) || 'state-judgment-failed';
   if (isStateAnalysisBudgetError(error)) return fallbackRequest(repository, request, reason);
   const recorded = repository.recordStateAnalysisRequestFailure({
     agentId: request.agent_id, requestId: request.id, errorMessage: reason,
     errorDetails: { stage: 'state-judgment', stateFamily: request.state_family, errorCode: error.code || '',
+      retryReason: error.retryReason || error.metadata?.stateJudgmentBatch?.failureReason || error.code || retryStage,
+      ...(error.requestId && { modelRequestId: error.requestId }),
       providerDiagnostics: error.diagnostics || error.metadata?.providerDiagnostics || {} },
     maxAttempts: error.code === 'MAX_TOKENS' ? 1 : 3,
   });
@@ -358,10 +360,12 @@ async function processClaimed(options, batch) {
 
   let finish;
   const finished = new Promise(resolve => { finish = resolve; });
+  let retryStage = 'prepare-state-judgment';
   try {
     let job = await prepareJob(options, request);
     if (job.problem) return fallbackRequest(repository, request, job.problem, 'cancelled');
     if (job.extractedJudgment) {
+      retryStage = 'apply-state-judgment';
       return applyJudgment(options, job, job.extractedJudgment, request.metadata.extractionReceipt || {});
     }
     const runInScope = AsyncLocalStorage.snapshot();
@@ -369,19 +373,23 @@ async function processClaimed(options, batch) {
       analysisExecution.refreshComparisons();
       return prepareJob(options, request);
     });
+    retryStage = 'state-judgment-dispatch';
     const response = await batch.submit({ ...job, finished, refresh });
     job = response.job;
     const generation = response.generation;
     let judgment = generation.output;
     if (response.result) {
+      retryStage = 'bind-state-judgment';
       judgment = bindStateJudgment(response.result, response.scope, job.snapshot, job.inputHash, job.request.state_family);
+      retryStage = 'save-state-judgment-checkpoint';
       job.checkpoint.save({ ...generation, output: judgment });
     }
+    retryStage = 'apply-state-judgment';
     return applyJudgment(options, job, judgment, generation);
   } catch (error) {
     assertEventSourceExecutionCurrent();
     if (isStateAnalysisExecutionObsolete(error)) throw error;
-    return retryOrFallbackRequest(repository, request, error);
+    return retryOrFallbackRequest(repository, request, error, retryStage);
   } finally {
     finish();
   }

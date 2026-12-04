@@ -9,6 +9,7 @@ import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './mainten
 import { updateAssociationGraph } from './association-graph.mjs';
 import { sourceCalendarTimeKnown } from './calendar-time.mjs';
 import { createHash } from "node:crypto";
+import { canonicalHash } from "./canonical-hash.mjs";
 
 import { ROOT_STATE_SCOPE_KEY } from "./state-scope.mjs";
 
@@ -25,20 +26,6 @@ export const DEFAULT_PREFERENCE_ESTABLISHED_POLICY = Object.freeze({
 
 function clean(value) {
   return String(value ?? "").trim();
-}
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]),
-  );
-}
-
-function canonicalHash(value) {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalValue(value)))
-    .digest("hex");
 }
 
 const accumulationHash = (level, refs) => createHash('sha256').update(JSON.stringify([level, refs])).digest('hex');

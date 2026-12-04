@@ -26,8 +26,10 @@ export {
   extractionContextLanguage,
   extractionOutputLanguage,
   inspectGeneratedLongTermExtraction,
+  inspectDecodedLongTermExtraction,
   normalizeGeneratedLongTermExtraction,
   parseGeneratedLongTermExtraction,
+  parseDecodedLongTermExtraction,
 } from "./prompt.mjs";
 
 export {
@@ -39,7 +41,7 @@ export { collectExtractionActors, resolveExtractionParticipant, resolveExtractio
 
 export { LONG_TERM_EXTRACTION_REPAIR_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA, decodeExtractionRepairOutput,
   extractionRepairModelSchema, readExtractionRepairResponse,
-  parseGeneratedExtractionRepair, parseExtractionRepairResultEnvelope } from './repair.mjs';
+  parseGeneratedExtractionRepair, parseDecodedExtractionRepair, parseExtractionRepairResultEnvelope } from './repair.mjs';
 
 export { createExtractionEntityBinder } from './entity-bindings.mjs';
 

@@ -7,7 +7,7 @@ import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMateri
 import { detectExtractionLanguage, extractionContextLanguage, extractionOutputLanguage } from '@suzu-memory/extraction';
 import { appendUsageEvent } from '@suzu-memory/usage-ledger';
 import { GENERAL_STATE_JUDGMENT_LANE, STATE_JUDGMENT_SCHEMA_NAME, isGeneralStateJudgmentFamily,
-  stateJudgmentSchema, readStateJudgmentResults } from './state-judgment-contract.mjs';
+  stateJudgmentSchema, inspectStateJudgmentResults } from './state-judgment-contract.mjs';
 import { previousIdentityValues } from './state-judgment-storage.mjs';
 import { analysisEvidenceOutputLanguage, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 import { stateTargetsCompatible } from './state-memory-candidates.mjs';
@@ -289,19 +289,38 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
     return runModelRequestBatches(jobs, { budget,
       prepare: items => ({ ...buildStateJudgmentBatch(items), estimatedOutputTokens: budget.maximumReservedOutputTokens }),
       async refresh(items, dispatched) {
-        const valid = [];
+        const valid = [], deferred = [];
+        const laneStates = new Map();
         for (const job of items) {
+          const lane = stateJudgmentIsolationKey(job);
+          const state = laneStates.get(lane);
+          if (state === 'paused') {
+            deferred.push(job);
+            continue;
+          }
           try {
-            if (dispatched || preceded.has(job)) {
+            if (dispatched || preceded.has(job) || state === 'replayed') {
               const fresh = await job.refresh();
               if (fresh.problem) throw Object.assign(new Error(fresh.problem), { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
               Object.assign(job, fresh);
             }
-            job.execution.assertCurrent();
-            valid.push(job);
+            if (!job.checkpoint.generation) {
+              job.execution.assertCurrent();
+              laneStates.set(lane, 'pending');
+              valid.push(job);
+            } else if (state === 'pending') {
+              // Recheck this checkpoint after the unsent predecessor settles.
+              laneStates.set(lane, 'paused');
+              deferred.push(job);
+            } else {
+              job.execution.finishAnalysis();
+              job.resolve({ generation: job.checkpoint.generation, job });
+              await job.finished;
+              laneStates.set(lane, 'replayed');
+            }
           } catch (error) { job.reject(error); }
         }
-        return valid;
+        return { items: valid, deferred };
       },
       send: dispatch,
       async onFailure(items, failure) {
@@ -313,33 +332,59 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
     });
   }
 
-  async function dispatch({ items, request, scopes }) {
+  async function dispatch({ items, request, scopes, inputTokens }, depth, { reason, budgetSplit }) {
+    const batchMetadata = {
+      lane: request.stateFamily, taskCount: items.length, estimatedInputTokens: inputTokens,
+      dispatchReason: reason, retryDepth: depth, ...(budgetSplit && { splitReason: 'request-budget' }),
+      tasks: items.map((job, index) => {
+        const lastFailure = job.request.metadata.lastFailure;
+        return { ...request.stateAnalysisTasks[index], family: job.request.state_family,
+          sourceCount: job.snapshot.sourceRecords.length, comparisonCount: scopes[index].candidates.size,
+          ...(lastFailure?.details && { attemptsBeforeDispatch: lastFailure.attempt,
+            previousFailure: lastFailure.details.retryReason || lastFailure.details.errorCode || lastFailure.details.stage }) };
+      }),
+    };
+    const metadata = (receipt, details) => ({ ...receipt.metadata, stateJudgmentBatch: { ...batchMetadata, ...details } });
     let receipt;
     try {
       generator.assertRequestBudget?.(request);
       receipt = await generator(request);
     } catch (error) {
+      error.metadata = metadata(error, { failureReason: error.code || 'provider-error' });
       await account(error, items);
       throw error;
     }
 
-    const warning = await account(receipt, items);
     const declarations = request.stateFamily === GENERAL_STATE_JUDGMENT_LANE
       ? request.stateAnalysisTasks : scopes.map(scope => scope.taskId);
-    const results = readStateJudgmentResults(request.stateFamily, receipt.output, declarations);
+    const { results, ...taskIds } = inspectStateJudgmentResults(request.stateFamily, receipt.output, declarations);
     const lanes = [...Map.groupBy(items.keys(), index => stateJudgmentIsolationKey(items[index])).values()];
-    const remaining = new Set();
-    const live = new Set();
+    const remaining = new Map();
+    const retryReasons = {};
+    for (const [key, reason] of [['missingTaskIds', 'missing-task-id'], ['invalidTaskIds', 'invalid-task-result'],
+      ['duplicateTaskIds', 'duplicate-task-id']]) {
+      for (const taskId of taskIds[key]) retryReasons[taskId] = reason;
+    }
     for (const lane of lanes) {
       let deferred = false;
       for (const index of lane) {
-        const job = items[index];
+        const taskId = scopes[index].taskId;
         // On truncation, retry the missing task before applying its successors.
-        deferred ||= receipt.metadata?.outputTruncated && !results.has(scopes[index].taskId);
+        deferred ||= receipt.metadata?.outputTruncated && !results.has(taskId);
         if (deferred) {
-          remaining.add(job);
-          continue;
+          remaining.set(items[index], taskId);
+          retryReasons[taskId] ??= 'truncated-predecessor';
         }
+      }
+    }
+    const physicalMetadata = metadata(receipt, { ...taskIds, retryReasons,
+      deferredTaskIds: [...remaining.values()],
+      ...(receipt.metadata?.outputTruncated && { outputTruncated: true }),
+    });
+    const warning = await account({ ...receipt, metadata: physicalMetadata }, items);
+    const live = new Set();
+    for (const [index, job] of items.entries()) {
+      if (!remaining.has(job)) {
         try {
           if (!scopes[index].codec.isCurrent()) throw Object.assign(new Error('Person evidence changed during state judgment.'),
             { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
@@ -360,32 +405,22 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
           info.metadata = { ...info.metadata, ...(warning ? { usageWarnings: [warning] } : {}) };
           if (result) job.resolve({ result, scope, generation: info, job });
           else job.reject(Object.assign(new Error('State judgment requires one valid result for '+scope.taskId+'.'),
-            { code: 'STATE_JUDGMENT_RESULT_INVALID', ...info }));
+            { code: 'STATE_JUDGMENT_RESULT_INVALID', retryReason: retryReasons[scope.taskId], ...info }));
         }
         // A later task in this lane may refer to a version committed by this one.
         await job.finished;
       }
     }));
     return { remaining: items.filter(job => remaining.has(job)),
-      error: Object.assign(new Error('State judgment output was truncated.'), { code: 'MAX_TOKENS' }) };
+      reason: 'output-truncated',
+      error: Object.assign(new Error('State judgment output was truncated.'), {
+        code: 'MAX_TOKENS', retryReason: 'output-truncated', requestId: receipt.requestId,
+      }) };
   }
 
-  async function consumeGroup(group, preceded, replay) {
-    try {
-      if (replay) {
-        const [job] = group;
-        if (preceded.has(job)) {
-          const fresh = await job.refresh();
-          if (fresh.problem) throw Object.assign(new Error(fresh.problem), { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
-          Object.assign(job, fresh);
-          preceded.delete(job);
-        }
-        if (job.checkpoint.generation) {
-          job.execution.finishAnalysis();
-          job.resolve({ generation: job.checkpoint.generation, job });
-        } else await send(group, preceded);
-      } else await send(group, preceded);
-    } catch (error) {
+  async function consumeGroup(group, preceded) {
+    try { await send(group, preceded); }
+    catch (error) {
       group.forEach(job => job.reject(error));
     }
     await Promise.all(group.map(job => job.finished));
@@ -418,7 +453,7 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
         available = available.filter(group => !selected.has(group));
         const groups = [...selected];
         const preceded = new Set(groups.filter(group => group.start > 0).flatMap(group => group.jobs));
-        const run = consumeGroup(groups.flatMap(group => group.jobs), preceded, first.replay).finally(() => {
+        const run = consumeGroup(groups.flatMap(group => group.jobs), preceded).finally(() => {
           for (const { lane, end } of groups) queueGroup(lane, end);
           active.delete(run);
         });
