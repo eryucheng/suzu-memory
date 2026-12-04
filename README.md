@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="#记忆评测"><img src="https://img.shields.io/badge/LoCoMo-89.87%25-9365cb?style=for-the-badge" alt="LoCoMo 准确率 89.87%"></a>
+  <a href="#记忆评测"><img src="https://img.shields.io/badge/LoCoMo-90.39%25-9365cb?style=for-the-badge" alt="LoCoMo 准确率 90.39%"></a>
   <a href="https://github.com/eryucheng/suzu-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eryucheng/suzu-memory/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=github" alt="CI 构建状态"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5-5FA04E?style=for-the-badge&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js ≥22.5"></a>
   <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/SQLite-local--first-8074C5?style=for-the-badge&amp;logo=sqlite&amp;logoColor=white" alt="SQLite · 本地优先"></a>
@@ -71,6 +71,16 @@
 
 ## 记忆评测
 
+| 基准 | 评测范围 | 答对 / 总题数 | 准确率 | 评测日期 |
+| --- | --- | ---: | ---: | --- |
+| [LoCoMo（勘误版 v1）](benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,392 / 1,540 | **90.39%** | 2026-12-01 |
+| 大肥鱼 v1 | 6 组中文长对话 | 687 / 714 | **96.22%** | 2026-11-30 |
+
+两轮均通过 Suzu Memory 检索，使用 `deepseek-v4-flash` 作答。LoCoMo 由作答模型拟查询词，每题检索至少一次、最多六次，执行失败按错计。大肥鱼按题目对应的历史时点建库，跑分器直接用题目原文检索一次，再把检索结果和最近六轮对话交给模型作答，按题库判据评分。
+
+<details>
+<summary>LoCoMo 原题三组对照（2026-11-01）</summary>
+
 在 [LoCoMo](https://github.com/snap-research/locomo/tree/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376) 的全部 10 组英文长对话、1540 道问答题（类别 1–4）上，用同一个作答模型比较三种做法：不提供历史、提供完整对话，以及让模型通过 Suzu Memory 按需检索。
 
 <p align="center">
@@ -103,7 +113,9 @@
 - **评分**：采用 [Mem0 评测实现](https://github.com/mem0ai/mem0/tree/393a4fd5a6cfeb754857a2229726f567a9fadf36)的二元 LLM 裁判，按题微平均，执行失败按错计。类别 5（对抗题）不纳入计分。
 - **用量口径**：记忆组统计的是每题全部作答请求的累计输入，平均每题检索 2.28 次，包含工具定义和重发的历史，单题的输入取决于检索了几次；建库、向量化和裁判调用不计在内。完整对话组 97.8% 的输入命中了服务商的前缀缓存，在这个长度下实际费用差距小于 token 差距；但完整对话的输入受模型上下文窗口限制，历史更长时无法整段放入。
 
-**[完整评测报告 →](benchmarks/locomo/2026-11-01/README.md)** 包含三组的逐题回答与裁判标签、分类和逐样本成绩、提示词、完整参数，以及不调用模型的离线复核脚本。
+**[2026-11-01 完整评测报告 →](benchmarks/locomo/2026-11-01/README.md)** 包含三组的逐题回答与裁判标签、分类和逐样本成绩、提示词、完整参数，以及不调用模型的离线复核脚本。
+
+</details>
 
 ## 工作方式
 
