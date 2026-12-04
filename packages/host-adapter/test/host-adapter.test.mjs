@@ -54,10 +54,8 @@ function temporaryDirectory() {
 
 function fakeMemory() {
   const calls = [];
-  const inputEvents = [];
   return {
     calls,
-    inputEvents,
     async bindRewardObservation(options) {
       calls.push(["follow-up", options]);
       return { id: "reward-observation-1" };
@@ -81,26 +79,11 @@ function fakeMemory() {
     },
     async listInputEvents(options = {}) {
       calls.push(["list-events", options]);
-      const statuses = Array.isArray(options.statuses) ? options.statuses : [];
-      const rows = inputEvents.filter((event) => (
-        (!statuses.length || statuses.includes(event.status))
-        && (!options.hostId || event.metadata?.host?.id === options.hostId)
-        && (!options.sessionId || event.metadata?.host?.sessionId === options.sessionId)
-      ));
-      const offset = Number(options.offset || 0);
-      const limit = Number(options.limit || 100);
-      return { items: rows.slice(offset, offset + limit), total: rows.length, offset, limit };
+      return { items: [], total: 0 };
     },
     async recoverProcessingEvents(options = {}) {
       calls.push(["recover-events", options]);
       return { recovered: 0, batches: [] };
-    },
-    async processPendingEvents(options = {}) {
-      calls.push(["process-events", options]);
-      const selected = new Set(options.candidateEventIds || []);
-      const selectedRows = inputEvents.filter((event) => selected.has(event.id) && event.status === "pending");
-      selectedRows.forEach((event) => { event.status = "archived"; });
-      return { status: selectedRows.length ? "processed" : "skipped", eventsProcessed: selectedRows.length };
     },
     async bindRetrievalUsageResponse(options) {
       calls.push(["response", options]);
@@ -136,6 +119,17 @@ test("read-only recall leaves feedback and session bindings untouched, including
   assert.deepEqual(memory.calls, []);
 });
 
+test('session end flushes through maintenance without a direct event processor', async () => {
+  const memory = fakeMemory();
+  const adapter = createChatHostMemoryAdapter({ memory, hostId: 'test', identity: IDENTITY });
+  const flushed = await adapter.onSessionEnd({ sessionId: 'one', lane: 'semantic' });
+  assert.equal(flushed.status, 'completed');
+  const [, { lane, processInputEvents, chunkPolicy: { hostId, sessionId, flush } }] =
+    memory.calls.find(([name]) => name === 'maintenance');
+  assert.deepEqual({ lane, processInputEvents, hostId, sessionId, flush },
+    { lane: 'semantic', processInputEvents: true, hostId: 'test', sessionId: 'one', flush: true });
+});
+
 test('length maintenance releases drained sessions instead of repeating a pass for each old session', async () => {
   const memory = fakeMemory();
   memory.maintenanceStatus = async () => ({ work: { pending: { tasks: 0, stateRequests: 0, consolidation: 0 }, total: 0, completed: {}, failures: 0, deferred: { tasks: 0 } } });
@@ -146,6 +140,12 @@ test('length maintenance releases drained sessions instead of repeating a pass f
   memory.calls.length = 0;
   await adapter.onSessionEnd();
   assert.equal(memory.calls.filter(call => call[0] === 'maintenance').length, 1);
+});
+
+test('the host adapter rejects a client without runMaintenance', () => {
+  const memory = fakeMemory();
+  delete memory.runMaintenance;
+  assert.throws(() => createChatHostMemoryAdapter({ memory, hostId: 'test', identity: IDENTITY }), /runMaintenance/);
 });
 
 test('length maintenance retains failures from an earlier session when the last session succeeds', async () => {
