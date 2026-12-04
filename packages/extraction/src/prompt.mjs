@@ -1168,10 +1168,8 @@ export function inspectGeneratedLongTermExtraction(value, context = {}, entityBi
       syntaxError = error;
     }
     const inspected = inspectDecodedLongTermExtraction(decodeLongTermExtractionOutput(output, context), context, entityBindings);
-    if (!inspected.output) return inspected;
-    return { ...inspected, entities: output.entities, ...(recovery?.remainder && {
-      rawRemainder: recovery.remainder, validationError: inspected.validationError || syntaxError,
-    }) };
+    if (!inspected.output || !recovery?.remainder) return inspected;
+    return { ...inspected, rawRemainder: recovery.remainder, validationError: inspected.validationError || syntaxError };
   } catch (validationError) {
     return { validationError, causalExcerpts: output?.causalExcerpts };
   }
@@ -1181,6 +1179,7 @@ export function inspectDecodedLongTermExtraction(output, context = {}, entityBin
   try {
     const failures = [];
     const { parsed, validationError } = parseExtractionCandidates(output, context, { failures, normalize: true, entityBindings });
+    // Keep decoded declarations for repair, including those rejected by validation.
     return { output: { memories: parsed.memories }, failures, validationError,
       originalCount: output.memories.length, entities: output.entities, causalExcerpts: parsed.causalExcerpts };
   } catch (validationError) {

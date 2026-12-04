@@ -2,7 +2,7 @@ import { createExtractionEntityHintReader } from './extraction-entity-hints.mjs'
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
-  inspectGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor, resolveExtractionSpeaker,
+  inspectDecodedLongTermExtraction, decodeLongTermExtractionOutput, extractionEntityScope, extractionEntityDeclarationsFor, resolveExtractionSpeaker,
   extractionRepairModelSchema, readExtractionRepairResponse, decodeExtractionRepairOutput,
   parseExtractionRepairResultEnvelope, parseExtractionEntities, extractionOutputLanguage,
   extractionContextLanguage, createExtractionPersonModel, collectExtractionActors, mapExtractionDraft,
@@ -16,7 +16,9 @@ const clean = value => String(value ?? '').trim();
 export async function requestExtractionOutput(generator, request) {
   try {
     const receipt = await generator(request);
-    return { generation: { ...receipt, output: resolveModelOutput(request, receipt) } };
+    // The task reader parses or recovers text before decoding its fields.
+    const output = typeof receipt?.output === 'string' ? receipt.output : resolveModelOutput(request, receipt);
+    return { generation: { ...receipt, output } };
   } catch (error) {
     if (!['MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT', 'MEMORY_OUTPUT_INVALID'].includes(error?.code)
       || !Object.hasOwn(error, 'rawOutput')) throw error;
@@ -227,15 +229,12 @@ export async function repairExtractionCandidates({ state, generator, repository,
   };
   let returnedCount = 0, recoveredCount = 0;
   let sourceInvalidated = false;
-  const resolveDraft = (item, previousDraft, packet) => {
-    if (!item.draft.memories?.length) return new Error(item.reason);
-    const selected = selectMaterial([item]);
-    const { actors, personModel } = packet || preparePeople(selected.messages, selected.contextWindows);
-    const draft = packet ? item.draft : mapExtractionDraft(item.draft, personModel, { toWire: true });
-    const { output, entities, failures, validationError, rawRemainder } = inspectGeneratedLongTermExtraction(draft,
-      { messages: selected.messages, timeZone, participants: actors, personModel, agentId, entityScope, promptLanguage: personModel.language,
-        discardLegacyTimeEvidence: true, requireRelationshipJudgment: state.requireRelationshipJudgment }, declarations);
-    item.draft = mapExtractionDraft(draft, personModel);
+  // Older saved drafts can still contain legacy time or evidence fields.
+  const decodeSavedDraft = (draft, messages) => decodeLongTermExtractionOutput(draft, { messages, timeZone, discardLegacyTimeEvidence: true });
+  const resolveDraft = (item, draft, previousDraft, { messages, actors, personModel }) => {
+    const { output, entities, failures, validationError } = inspectDecodedLongTermExtraction(draft,
+      { messages, timeZone, participants: actors, personModel, agentId, entityScope, promptLanguage: personModel.language,
+        requireRelationshipJudgment: state.requireRelationshipJudgment }, declarations);
     if (!output) return validationError;
     const { memories } = output;
     const confirmedEntities = memories.flatMap(memory => memory.entityMentions || []);
@@ -255,22 +254,18 @@ export async function repairExtractionCandidates({ state, generator, repository,
       }
       item.acceptedMemories = [...accepted.values()];
     }
-    const remainingRaw = Boolean(rawRemainder);
-    if (previousDraft && memories.length && repaired.length === before && !failures.length && !remainingRaw) {
+    if (previousDraft && memories.length && repaired.length === before && !failures.length) {
       item.draft = previousDraft;
       return Object.assign(new Error('Repair returned only memories already retained from this candidate.'),
         { code: 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' });
     }
-    if (failures.length || remainingRaw) {
-      const unresolved = failures.map(({ candidate }) => candidate);
-      const confirmedRefs = new Set(confirmedEntities.map(entity => entity.ref));
-      if (memories.length || remainingRaw) {
-        item.draft = {
-          ...(unresolved.length ? mapExtractionDraft(memoryDraft(unresolved, extractionEntityDeclarationsFor(unresolved, entities, confirmedRefs)), personModel) : {}),
-          ...(remainingRaw ? { rebuildFromEvidence: true } : {}),
-        };
+    if (failures.length) {
+      if (memories.length) {
+        const unresolved = failures.map(({ candidate }) => candidate);
+        const confirmedRefs = new Set(confirmedEntities.map(entity => entity.ref));
+        item.draft = mapExtractionDraft(memoryDraft(unresolved, extractionEntityDeclarationsFor(unresolved, entities, confirmedRefs)), personModel);
       }
-      if (remainingRaw || failures.length !== 1 || failures[0].error.repairField !== item.repairField) delete item.repairField;
+      if (failures.length !== 1 || failures[0].error.repairField !== item.repairField) delete item.repairField;
       return validationError || new Error(item.reason);
     }
     recoveredCount++;
@@ -278,10 +273,12 @@ export async function repairExtractionCandidates({ state, generator, repository,
   };
   if (resumeSavedDrafts) {
     for (const item of candidates) {
-      if (item.repairStatus === 'pending') continue;
-      const previous = item.draft;
-      const error = resolveDraft(item);
-      if (error && (previous.memories?.length || item.draft !== previous)) item.reason = clean(error.message);
+      if (item.repairStatus === 'pending' || !item.draft.memories?.length) continue;
+      const { messages, contextWindows } = selectMaterial([item]);
+      const packet = preparePeople(messages, contextWindows);
+      const saved = mapExtractionDraft(item.draft, packet.personModel, { toWire: true });
+      const error = resolveDraft(item, decodeSavedDraft(saved, messages), undefined, { messages, ...packet });
+      if (error) item.reason = clean(error.message);
     }
   }
   const prepareBatch = (current, checkedMaterial, inputEntities) => {
@@ -456,6 +453,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
     let output;
     try {
       output = readExtractionRepairResponse(response.output);
+      if (decodeError || typeof response.output === 'string') output = resolveModelOutput(request, { ...response, output });
     } catch (error) {
       const reason = clean((decodeError || error).message);
       for (const item of current) item.responseFeedback = reason;
@@ -494,7 +492,8 @@ export async function repairExtractionCandidates({ state, generator, repository,
         continue;
       }
       const previousDraft = item.draft;
-      if (repairsEvidenceOnly(item)) {
+      const evidenceOnly = repairsEvidenceOnly(item);
+      if (evidenceOnly) {
         const sourceRefs = envelope.sourceRefs ?? (envelope.memories?.length === 1 ? envelope.memories[0].sourceRefs : null);
         if (!sourceRefs) {
           recordCandidateFailure(item, 'Extraction evidence repair requires sourceRefs for the existing draft.');
@@ -511,7 +510,12 @@ export async function repairExtractionCandidates({ state, generator, repository,
       }
       delete item.responseFeedback;
       delete item.repairStatus;
-      const error = resolveDraft(item, previousDraft, { actors, personModel });
+      const selected = selectMaterial([item]);
+      const draft = item.draft;
+      item.draft = mapExtractionDraft(draft, personModel);
+      // A new citation can also supply the calendar anchor for an older saved draft.
+      const decoded = evidenceOnly && resumeSavedDrafts ? decodeSavedDraft(draft, selected.messages) : draft;
+      const error = resolveDraft(item, decoded, previousDraft, { messages: selected.messages, actors, personModel });
       if (error) recordCandidateFailure(item, clean(error.message),
         error.code === 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' ? 'responseFeedback' : 'reason');
     }

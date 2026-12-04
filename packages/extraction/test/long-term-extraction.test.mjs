@@ -26,6 +26,8 @@ import {
   loadLongTermExtractionSystemPrompt,
   collectExtractionActors, createExtractionPersonModel, mapExtractionDraft,
   detectExtractionLanguage,
+  decodeLongTermExtractionOutput,
+  inspectDecodedLongTermExtraction,
   inspectGeneratedLongTermExtraction,
   parseGeneratedLongTermExtraction,
   normalizeGeneratedLongTermExtraction,
@@ -986,6 +988,32 @@ test('first extraction normalizes person references before the wire and identity
   assert.throws(() => normalizeGeneratedLongTermExtraction({ entities: named, memories: [base] }, built), /quoted anchor must match/u);
   named[0].aliases = ['Mina'];
   assert.equal(normalizeGeneratedLongTermExtraction({ entities: named, memories: [base] }, built).memories.length, 1);
+});
+
+test('inspection shares decoded declarations and preserves partial recovery diagnostics', () => {
+  const context = { promptLanguage: 'en' };
+  const entity = { ref: 'E1', kind: 'place', name: 'Paris', aliases: [] };
+  const invalidEntity = { ...entity, ref: 'E2', aliases: 'not an array' };
+  const entities = [entity, invalidEntity];
+  const memories = [{ classification: { category: 'event' }, title: 'Visit', content: 'I visited Paris.',
+    subject: { name: 'Lin' }, entityRefs: ['E1'], evidenceMode: 'explicit', temporalState: 'completed',
+    confidence: 1, importance: 0.5, sourceRefs: ['M0001'] }];
+  memories.push({ ...memories[0], entityRefs: ['E2'] });
+  const wire = { entities: entities.map(item => ({ ...item, evidence: null, extra: true })), memories };
+  const decoded = inspectDecodedLongTermExtraction(decodeLongTermExtractionOutput(wire, context), context);
+  const generated = inspectGeneratedLongTermExtraction(wire, context);
+  const partial = inspectGeneratedLongTermExtraction(JSON.stringify(wire).slice(0, -2) + ',{"title":', context);
+  for (const inspected of [decoded, generated, partial]) {
+    assert.deepEqual(inspected.entities, entities);
+    assert.equal(inspected.originalCount, 2);
+    assert.equal(inspected.output.memories.length, 1);
+    assert.deepEqual(inspected.failures.map(({ index }) => index), [1]);
+    assert.match(inspected.validationError.message, /entities\[1\]/u);
+  }
+  assert.equal(partial.rawRemainder, '{"title":');
+  const rawPassedAsDecoded = inspectDecodedLongTermExtraction(wire, context);
+  assert.equal(rawPassedAsDecoded.output.memories.length, 0);
+  assert.deepEqual(rawPassedAsDecoded.failures.map(({ index }) => index), [0, 1]);
 });
 
 test('extraction preserves the explicitly named kinship counterpart', () => {
