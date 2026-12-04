@@ -94,6 +94,8 @@ test("archive planner keeps fragmented long messages as one logical core event",
     maximumContentCharacters: 10_000,
   });
   assert.equal(windows.length, 1);
+  assert.deepEqual(windows[0].coreEvents.map(({ external_id }) => external_id),
+    ["long-message:fragment:1", "long-message:fragment:2", "reply"]);
   assert.deepEqual(
     toProcessingArchiveWindows(windows)[0].coreEventIds,
     ["long-message", "reply"],
