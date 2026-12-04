@@ -1,24 +1,49 @@
 import { eventSourceError, normalizeEventSourceScope, sourceHash, sourceSnapshot } from './event-source-contract.mjs';
 
-export function guardSourceEpoch(database, assertExecution = () => {}) {
+export function guardSourceEpoch(database, assertExecution, onWriteError, beforeEpochChange) {
   const epoch = database.prepare("SELECT value FROM memory_meta WHERE key='event-source-epoch'");
   const current = () => Number(epoch.get()?.value || 0);
   let observed = current();
   const assert = () => { assertExecution(); if (current() !== observed) throw eventSourceError('EVENT_SOURCE_EPOCH_CHANGED', 'Source cleanup invalidated this repository execution.'); };
   const write = sql => /\b(?:INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP)\s/iu.test(sql);
+  const executeWrite = operation => {
+    assert();
+    try {
+      return operation();
+    } catch (error) {
+      onWriteError(error);
+      throw error;
+    }
+  };
+  const guardIterator = iterator => new Proxy(iterator, { get(target, key, receiver) {
+    if (key === Symbol.iterator) return () => receiver;
+    if (key === 'next') return (...args) => executeWrite(() => target.next(...args));
+    // Generic Iterator helpers must call the guarded next on their receiver.
+    const value = Reflect.get(target, key, receiver);
+    return key === 'return' && typeof value === 'function' ? value.bind(target) : value;
+  } });
   const guarded = new Proxy(database, { get(target, key) {
     if (key === 'prepare') return sql => {
       const statement = target.prepare(sql);
       if (!write(sql)) return statement;
       return new Proxy(statement, { get(item, method) {
-        if (['run', 'get', 'all', 'iterate'].includes(method)) return (...args) => { assert(); return item[method](...args); };
+        if (['run', 'get', 'all'].includes(method)) return (...args) => executeWrite(() => item[method](...args));
+        if (method === 'iterate' && typeof item.iterate === 'function') {
+          return (...args) => guardIterator(executeWrite(() => item.iterate(...args)));
+        }
         const value = item[method]; return typeof value === 'function' ? value.bind(item) : value;
       } });
     };
-    if (key === 'exec') return sql => { if (write(sql)) assert(); return target.exec(sql); };
+    if (key === 'exec') return sql => write(sql) ? executeWrite(() => target.exec(sql)) : target.exec(sql);
     const value = target[key]; return typeof value === 'function' ? value.bind(target) : value;
   } });
-  return { database: guarded, assert, refresh: () => { observed = current(); }, current,
+  const refresh = () => {
+    const next = current();
+    if (next === observed) return;
+    beforeEpochChange();
+    observed = next;
+  };
+  return { database: guarded, assert, refresh, current,
     checkpoint: () => observed, restore: value => { observed = value; } };
 }
 

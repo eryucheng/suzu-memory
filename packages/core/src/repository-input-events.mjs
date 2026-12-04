@@ -256,7 +256,7 @@ export const inputEventMethods = {
           UPDATE memory_nodes SET event_date = NULL, event_start = NULL, event_end = NULL,
             metadata_json = json_remove(metadata_json, '$.eventTimeSourceId', '$.eventTimeRange'), updated_at = ?
           WHERE id = ? AND agent_id = ?
-        `).run(nowIso(), id, agentId), { utteranceNeighbors: memory.kind === 'utterance' });
+        `).run(nowIso(), id, agentId), { utteranceNeighbors: true });
         this.syncSearch(id);
       }
       if (memory?.kind === 'event') {
