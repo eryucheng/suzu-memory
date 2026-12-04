@@ -449,6 +449,7 @@ export const stateMethods = {
     evidenceMode = "",
     batchId = "",
     limit = 100,
+    after,
   } = {}) {
     const normalizedAgentId = clean(agentId);
     if (!normalizedAgentId) throw new Error("listStateAnalysisRequests requires agentId.");
@@ -499,6 +500,10 @@ export const stateMethods = {
       clauses.push(`status IN (${normalizedStatuses.map(() => "?").join(", ")})`);
       parameters.push(...normalizedStatuses);
     }
+    if (after) {
+      clauses.push("(created_at, candidate_index, id) > (?, ?, ?)");
+      parameters.push(after.created_at, after.candidate_index, after.id);
+    }
     assertEventSourceExecutionCurrent(normalizedAgentId);
     if (!this.database.prepare(`SELECT 1 FROM memory_state_analysis_requests
       WHERE ${clauses.join(" AND ")} LIMIT 1`).get(...parameters)) return [];
@@ -529,7 +534,7 @@ export const stateMethods = {
     const rows = this.database.prepare(`
       SELECT id FROM memory_state_analysis_requests
       WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at ASC, candidate_index ASC LIMIT ?
+      ORDER BY created_at ASC, candidate_index ASC, id ASC LIMIT ?
     `).all(...parameters, maximum);
     return rows.map((row) => this.getStateAnalysisRequest(normalizedAgentId, row.id));
   },
