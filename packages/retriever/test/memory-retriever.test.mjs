@@ -1321,6 +1321,7 @@ test('goal search and rendering use a known deadline when the recording time is 
   try {
     const goal = repository.upsertMemory({ id: 'deadline', agentId: 'agent-test', kind: 'plan', layer: 'semantic',
       stateFamily: 'goal', content: '整理初稿。', subjectRole: 'user', subjectKey: 'user',
+      recordedAt: '2026-12-02T00:00:00.000Z',
       metadata: { sourceTimeKnown: false, reportedStateDraft: {
         goalClaim: { text: '整理初稿。', deadlineDate: '2026-12-05', timeReference: '最晚 2026-12-05' },
       } },

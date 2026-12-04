@@ -48,7 +48,6 @@ function assertMemoryClient(memory) {
     "appendEvents",
     "listInputEvents",
     "recoverProcessingEvents",
-    "processPendingEvents",
     "search",
     "setRetrievalSessionHead",
     "bindRetrievalUsageResponse",
