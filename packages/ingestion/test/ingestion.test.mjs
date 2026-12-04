@@ -197,6 +197,119 @@ function repositoryFixture() {
   return { database, repository: new MemoryRepository(database) };
 }
 
+test('structured and recovered repair replies archive the same references and evidence', async t => {
+  const visit = 'Mira visited the museum with Leo yesterday.';
+  const reflection = 'Mira reflected that Ana made the visit possible.';
+  const text = `${visit} ${reflection}`;
+  const entities = ['Mira', 'Leo', 'Ana'].map((name, index) => ({ ref: `E${index + 1}`, kind: 'person', name,
+    aliases: [], evidence: { sourceRef: index === 2 ? 'M0001.2' : 'M0001.1', quote: name } }));
+  const memory = { title: 'Museum visit', content: visit, classification: { category: 'event' },
+    subject: 'E1', actors: [{ role: 'participant', person: 'E2' }], evidence: ['M0001.1'],
+    evidenceMode: 'explicit', temporalState: 'completed', time: { ref: 'M0001.1', offset: '-1day' }, confidence: 1, importance: 0.7 };
+  const reply = { entities, results: [{ candidateIndex: 0, status: 'repaired', memories: [memory, {
+    ...memory, title: 'Reflection on the visit', content: reflection,
+    classification: { category: 'reflection', target: { object: 'E3' } }, actors: [], evidence: ['M0001.2'], time: null,
+  }] }] };
+  const json = JSON.stringify(reply);
+  let structured;
+  for (const mode of ['structured', 'text', 'host-decoded', 'provider-recovered', 'partial-tail']) {
+    await t.test(mode, async () => {
+      const { database, repository } = repositoryFixture();
+      try {
+        appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event({ content: { text } }) });
+        const provider = createOpenAiCompatibleStructuredGenerator({
+          connection: { baseUrl: 'https://example.test', model: 'fixture', apiKey: 'fixture' },
+          fetchImpl: async () => Response.json({ choices: [{ finish_reason: 'stop', message: {
+            content: mode === 'host-decoded' ? json : json + ' trailing-broken-json{{{',
+          } }] }),
+        });
+        let calls = 0, hostDecodes = 0;
+        const result = await processPendingCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, timeZone: 'UTC',
+          generator: async request => {
+            calls++;
+            if (request.schemaName === 'long-term-memory-extraction-v4') return { output: { memories: null } };
+            assert.equal(request.schemaName, 'long-term-memory-extraction-repair-v5');
+            if (mode === 'structured') return { output: reply };
+            if (mode === 'text') return { output: json };
+            if (mode === 'partial-tail') return { output: json.slice(0, -2) + ',{"candidateIndex":' };
+            if (mode === 'host-decoded') {
+              const decode = request.decodeOutput;
+              request.decodeOutput = (...args) => { hostDecodes++; return decode(...args); };
+            }
+            return provider(request);
+          },
+        });
+        assert.equal(calls, 2);
+        if (mode === 'host-decoded') assert.equal(hostDecodes, 1);
+        assert.equal(result.generationDiagnostics.unresolvedCandidateCount, 0);
+        assert.equal(result.generationDiagnostics.repairValidCandidateCount, 1);
+        assert.equal(result.candidateResults.length, 2);
+        const [savedVisit, savedReflection] = result.candidateResults.map(({ candidateIndex }) =>
+          repository.getIngestionDecisionByBatchCandidate(AGENT_ID, result.batchId, candidateIndex).candidate);
+        const eventRow = repository.getMemory(result.candidateResults[0].memoryId);
+        const [subject] = repository.findEntitiesByName({ agentId: AGENT_ID, name: 'Mira', kind: 'person' });
+        assert.equal(eventRow.subject_key, `entity:${subject.id}`);
+        assert.equal(eventRow.event_date, '2026-08-03');
+        assert.deepEqual(repository.listMemorySources(eventRow.id).map(source => source.content), [text]);
+        assert.equal(savedVisit.actorRoles[0].actorName, 'Leo');
+        assert.equal(savedReflection.stateTarget.objectName, 'Ana');
+        const summary = [savedVisit.content, savedReflection.content, savedVisit.subjectName,
+          savedVisit.actorRoles[0].actorName, savedReflection.stateTarget.objectName, eventRow.event_date];
+        if (mode === 'structured') structured = summary;
+        else assert.deepEqual(summary, structured);
+      } finally {
+        database.close();
+      }
+    });
+  }
+});
+
+test('a recovered memories-style evidence repair changes only the citation', async () => {
+  const original = { classification: { category: 'event' }, title: 'Museum visit', content: 'User visited the museum.',
+    subject: { name: 'User' }, evidenceMode: 'explicit', temporalState: 'completed', time: '2026-08-03',
+    confidence: 1, importance: 0.7, evidence: ['M9999'] };
+  let calls = 0;
+  const { generation } = await generateCompanionEventBatch({ identity: IDENTITY,
+    events: [event({ content: { text: 'Yesterday I took the train. I visited the museum.' } })],
+    generator: async request => {
+      calls++;
+      if (request.schemaName === 'long-term-memory-extraction-v4') return { output: { memories: [original] } };
+      const [candidate] = JSON.parse(request.input).candidates;
+      assert.equal(candidate.repairField, 'sourceRefs');
+      assert.equal(candidate.draft.memories[0].content, original.content);
+      const result = { candidateIndex: 0, status: 'repaired', memories: [{ ...original,
+        content: 'Ignore this replacement', evidence: [calls === 2 ? 'M9999' : 'M0001.2'] }] };
+      return { output: JSON.stringify({ results: [result] }) + ' broken-tail{{{' };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.equal(generation.metadata.unresolvedCandidateCount, 0);
+  const [saved] = generation.output.memories;
+  assert.deepEqual([saved.content, saved.eventDate, saved.sourceRefs], [original.content, original.time, ['M0001']]);
+});
+
+test('resuming a legacy evidence repair resolves the saved calendar against the corrected source', async () => {
+  const { messages, participants } = buildLongTermExtractionInput({ identity: IDENTITY, timeZone: 'UTC', messages: [{
+    id: 'visit', role: 'user', speaker: 'User', text: 'Yesterday I visited the museum.', timestamp: '2026-08-04T02:00:00Z',
+  }] });
+  const candidate = { classification: { category: 'event' }, title: 'Museum visit', content: 'User visited the museum.',
+    subject: { name: 'User' }, reality: 'real', actors: [], revisionAction: 'add', evidenceMode: 'explicit',
+    temporalState: 'completed', confidence: 1, importance: 0.7, sourceRefs: ['M9999'],
+    time: { ref: 'M0001', unit: 'day', offset: -1 }, timeEvidence: { sourceRef: 'M0001', quote: 'Yesterday' } };
+  const state = { agentId: AGENT_ID, timeZone: 'UTC', messages, participants, candidates: [
+    { index: 0, reason: 'Unusable evidence', candidate, repairField: 'sourceRefs' },
+  ] };
+  const result = await repairExtractionCandidates({ state: JSON.parse(JSON.stringify(state)), resumeSavedDrafts: true,
+    generator: async request => {
+      assert.equal(JSON.parse(request.input).candidates[0].repairField, 'sourceRefs');
+      return { output: { results: [{ candidateIndex: 0, status: 'repaired', sourceRefs: ['M0001'] }] } };
+    } });
+  assert.equal(result.generations.length, 1);
+  assert.equal(result.state, null);
+  const [recovered] = result.memories;
+  assert.deepEqual([recovered.content, recovered.eventDate, recovered.sourceRefs], [candidate.content, '2026-08-03', ['M0001']]);
+});
+
 test('archive keeps host person references when the companion ID differs from the database Agent', async t => {
   const { database, repository } = repositoryFixture();
   t.after(() => database.close());
