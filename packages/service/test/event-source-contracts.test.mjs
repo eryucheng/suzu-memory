@@ -8,9 +8,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createMemoryService, validateMemoryExtractionOutput, inspectDatabaseBackup } from '../src/index.mjs';
-import { getEventSourceCleanup, openMemoryDatabase, MemoryRepository, readOrganizationInput, SCHEMA_VERSION } from '@suzu-memory/core';
-import { DatabaseSync } from 'node:sqlite';
-import { MIGRATIONS } from '../../core/src/schema.mjs';
+import { getEventSourceCleanup, openMemoryDatabase, MemoryRepository, readOrganizationInput } from '@suzu-memory/core';
 import { prepareEventContinuity, selectEventContinuityCandidates, applyEventContinuity } from '@suzu-memory/analysis';
 import { readUsageEvents } from '@suzu-memory/usage-ledger';
 
@@ -132,32 +130,6 @@ test('public Event ingestion preserves actual other-Agent/Space identity, topolo
   assert.throws(() => memory.appendEventSources({ scope: scope(), events: [{ ...source, source: { ...source.source, recipientAgentId: 'agent-b' } }] }), { code: 'EVENT_SOURCE_AGENT_CONFLICT' });
 });
 
-test('schema v41 upgrade preserves legacy rows and erases the shipped Lives receipt without invented provenance', async t => {
-  const { memory } = fixture(t);
-  fs.mkdirSync(path.dirname(memory.paths.databasePath), { recursive: true });
-  const previous = new DatabaseSync(memory.paths.databasePath);
-  try {
-    previous.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL) STRICT;');
-    for (const migration of MIGRATIONS.filter(item => item.version <= 41)) {
-      previous.exec(migration.sql);
-      previous.prepare('INSERT INTO schema_migrations VALUES(?,?,?)').run(migration.version, migration.name, timestamp);
-    }
-    new MemoryRepository(previous).appendInputEvent({ agentId: 'agent-a', externalId: 'event:legacy', protocolVersion: 1,
-      eventType: 'conversation.turn', actorRole: 'user', actorKey: 'user-a', occurredAt: timestamp,
-      content: { text: 'LEGACY_ERASE_旧接入口令' }, metadata: { host: { id: 'suzu-lives-events', sessionId: 'agent-a' },
-        suzuLives: { agentId: 'agent-a', eventId: 'legacy', spaceId: 'direct-a', commitSequence: 1 } } });
-  } finally { previous.close(); }
-  memory.initialize();
-  assert.equal(memory.listInputEvents().items[0].content.text, 'LEGACY_ERASE_旧接入口令');
-  await archive(memory);
-  const sourceScope = { ...scope(), owner: 'suzu-lives-events' };
-  const hidden = await memory.search('旧接入口令', { sourceScope, persistTrace: false });
-  assert.equal(hidden.fragments.length, 0, 'An old incomplete envelope does not become valid v2 evidence through migration.');
-  memory.eraseEventSources({ id: 'legacy-clear', scope: { ...sourceScope, clears: [{ spaceId: 'direct-a', throughSequence: 1 }] } });
-  assert.ok(!dump(memory).includes('LEGACY_ERASE'));
-  assert.equal(memory.info().database.schemaVersion, SCHEMA_VERSION);
-});
-
 test('direct provenance with another local user retains the actual counterpart instead of the default identity', async t => {
   const { memory } = fixture(t);
   const input = event('other-local', 1, '另一位用户发来的实际记录。', 'direct-a', { kind: 'local-user', id: 'user-b' });
@@ -207,6 +179,23 @@ test('range erasure removes fragments, revisions, mixed derived snapshots and ow
   assert.equal(replay.cleared.length, 1);
   memory.appendEventSources({ scope: cleared, events: [event('new', 4, 'NEW_ME_刚搬到琥珀小屋')] });
   await archive(memory);
+  assert.ok(dump(memory).includes('NEW_ME'));
+
+  const legacyOwner = 'suzu-lives-events', legacyId = 'event:legacy-receipt';
+  const legacyBody = 'LEGACY_RECEIPT A visit to the old observatory';
+  memory.withRepository(repository => repository.appendInputEvent({
+    agentId: 'agent-a', externalId: legacyId, protocolVersion: 1, eventType: 'conversation.turn',
+    actorRole: 'user', actorKey: 'user-a', occurredAt: timestamp, content: { text: legacyBody },
+    metadata: { host: { id: legacyOwner, sessionId: 'agent-a' },
+      suzuLives: { agentId: 'agent-a', eventId: 'legacy-receipt', spaceId: 'direct-a', commitSequence: 1 } },
+  }));
+  assert.ok(memory.listInputEvents().items.some(input => input.content.text === legacyBody));
+  await archive(memory);
+  const legacyScope = { ...scope(), owner: legacyOwner };
+  const hidden = await memory.search('old observatory', { sourceScope: legacyScope, persistTrace: false });
+  assert.equal(hidden.fragments.length, 0, 'An incomplete receipt does not become scoped evidence.');
+  memory.eraseEventSources({ id: 'legacy-clear', scope: { ...legacyScope, clears: [{ spaceId: 'direct-a', throughSequence: 1 }] } });
+  assert.ok(!dump(memory).includes(legacyBody));
   assert.ok(dump(memory).includes('NEW_ME'));
 });
 

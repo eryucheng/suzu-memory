@@ -1,14 +1,17 @@
-export const MIGRATIONS_V01_29 = [
-  {
-    version: 1,
-    name: "initial-memory-graph",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_meta (
+-- Memory schema v51. Runtime search projections are initialized by openMemoryDatabase.
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    ) STRICT;
+
+CREATE TABLE memory_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       ) STRICT;
 
-      CREATE TABLE IF NOT EXISTS source_records (
+CREATE TABLE source_records (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         source_kind TEXT NOT NULL,
@@ -20,14 +23,16 @@ export const MIGRATIONS_V01_29 = [
         content TEXT NOT NULL,
         content_hash TEXT NOT NULL,
         metadata_json TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, known_at TEXT, world_id TEXT NOT NULL DEFAULT 'primary'
+        CHECK (length(trim(world_id)) > 0), world_frame TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (world_frame IN (
+          'physical', 'relational', 'fictional', 'dream', 'hypothetical', 'unknown'
+        )), lifecycle TEXT NOT NULL DEFAULT 'active'
+          CHECK (lifecycle IN ('active', 'superseded', 'retracted')), invalidated_at TEXT, revision_id TEXT NOT NULL DEFAULT '',
         UNIQUE (agent_id, source_kind, external_id)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS source_records_agent_time
-        ON source_records (agent_id, occurred_at, recorded_at);
-
-      CREATE TABLE IF NOT EXISTS memory_nodes (
+CREATE TABLE memory_nodes (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -48,25 +53,58 @@ export const MIGRATIONS_V01_29 = [
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
-      ) STRICT;
+      , subject_role TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (subject_role IN ('user', 'agent', 'shared', 'other', 'world', 'unknown')), subject_key TEXT NOT NULL DEFAULT '', canonical_key TEXT NOT NULL DEFAULT '', reality TEXT NOT NULL DEFAULT 'real'
+        CHECK (reality IN ('real', 'hypothetical', 'fictional', 'roleplay', 'unknown')), evidence_mode TEXT NOT NULL DEFAULT 'imported'
+        CHECK (evidence_mode IN ('explicit', 'observed', 'inferred', 'manual', 'imported')), temporal_state TEXT NOT NULL DEFAULT 'historical'
+        CHECK (temporal_state IN (
+          'current', 'historical', 'planned', 'in_progress',
+          'completed', 'cancelled', 'timeless', 'unknown'
+        )), revision_action TEXT NOT NULL DEFAULT 'add'
+        CHECK (revision_action IN (
+          'add', 'reinforce', 'update', 'correct',
+          'contradict', 'complete', 'cancel'
+        )), valid_from TEXT, valid_to TEXT, known_at TEXT, representation_layer TEXT NOT NULL DEFAULT 'unspecified'
+          CHECK (representation_layer IN ('unspecified', 'reported', 'inferred', 'established')), state_family TEXT NOT NULL DEFAULT 'unspecified'
+          CHECK (state_family IN (
+            'not_applicable', 'unspecified',
+            'identity', 'belief', 'preference', 'habit', 'disposition', 'value',
+            'goal', 'capability', 'relationship', 'affective_association',
+            'self_concept', 'condition'
+          )), state_phase TEXT NOT NULL DEFAULT 'unspecified'
+          CHECK (state_phase IN (
+            'not_applicable', 'unspecified', 'active', 'paused', 'interrupted',
+            'completed', 'cancelled', 'ended', 'retired'
+          )), state_scope_key TEXT NOT NULL DEFAULT 'root'
+          CHECK (
+            state_scope_key IN ('not_applicable', 'root')
+            OR (
+              length(state_scope_key) = 70
+              AND substr(state_scope_key, 1, 6) = 'scope:'
+              AND substr(state_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
+            )
+          ), world_id TEXT NOT NULL DEFAULT 'primary'
+        CHECK (length(trim(world_id)) > 0), world_frame TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (world_frame IN (
+          'physical', 'relational', 'fictional', 'dream', 'hypothetical', 'unknown'
+        ))) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_nodes_agent_kind
-        ON memory_nodes (agent_id, kind, status);
-      CREATE INDEX IF NOT EXISTS memory_nodes_agent_event
-        ON memory_nodes (agent_id, event_date, event_start, event_end);
-
-      CREATE TABLE IF NOT EXISTS memory_sources (
+CREATE TABLE memory_sources (
         memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE CASCADE,
         source_id TEXT NOT NULL REFERENCES source_records(id) ON DELETE RESTRICT,
         relation TEXT NOT NULL DEFAULT 'evidence',
-        created_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, authority TEXT NOT NULL DEFAULT 'legacy_unknown'
+        CHECK (authority IN (
+          'verbatim_record', 'subject_firsthand', 'participant_firsthand',
+          'direct_observation', 'external_record', 'hearsay',
+          'model_inference', 'manual', 'legacy_unknown', 'unknown'
+        )), source_trust REAL NOT NULL DEFAULT 0.5
+        CHECK (source_trust >= 0 AND source_trust <= 1), evidence_strength REAL NOT NULL DEFAULT 1
+        CHECK (evidence_strength >= 0 AND evidence_strength <= 1), provenance TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (memory_id, source_id, relation)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_sources_source
-        ON memory_sources (source_id, memory_id);
-
-      CREATE TABLE IF NOT EXISTS memory_edges (
+CREATE TABLE memory_edges (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         from_memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE CASCADE,
@@ -85,24 +123,7 @@ export const MIGRATIONS_V01_29 = [
         UNIQUE (agent_id, from_memory_id, to_memory_id, relation)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_edges_from
-        ON memory_edges (agent_id, from_memory_id, relation, weight DESC);
-      CREATE INDEX IF NOT EXISTS memory_edges_to
-        ON memory_edges (agent_id, to_memory_id, relation, weight DESC);
-
-      CREATE TABLE IF NOT EXISTS entities (
-        id TEXT PRIMARY KEY,
-        agent_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        canonical_name TEXT NOT NULL,
-        aliases_json TEXT NOT NULL DEFAULT '[]',
-        metadata_json TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE (agent_id, kind, canonical_name)
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS memory_entities (
+CREATE TABLE memory_entities (
         memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE CASCADE,
         entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
         role TEXT NOT NULL DEFAULT 'about',
@@ -110,20 +131,17 @@ export const MIGRATIONS_V01_29 = [
         PRIMARY KEY (memory_id, entity_id, role)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_entities_entity
-        ON memory_entities (entity_id, memory_id);
-
-      CREATE TABLE IF NOT EXISTS memory_embeddings (
+CREATE TABLE memory_embeddings (
         memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE CASCADE,
         model TEXT NOT NULL,
         dimensions INTEGER NOT NULL CHECK (dimensions > 0),
         content_hash TEXT NOT NULL,
         vector BLOB NOT NULL,
-        created_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, source_memory_ids_json TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (memory_id, model)
       ) STRICT;
 
-      CREATE TABLE IF NOT EXISTS import_runs (
+CREATE TABLE import_runs (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         importer TEXT NOT NULL,
@@ -139,46 +157,7 @@ export const MIGRATIONS_V01_29 = [
         metadata_json TEXT NOT NULL DEFAULT '{}'
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS import_runs_source
-        ON import_runs (agent_id, importer, source_path, started_at DESC);
-    `,
-  },
-  {
-    version: 2,
-    name: "memory-meaning-and-lifecycle",
-    sql: `
-      ALTER TABLE memory_nodes ADD COLUMN subject_role TEXT NOT NULL DEFAULT 'unknown'
-        CHECK (subject_role IN ('user', 'agent', 'shared', 'other', 'world', 'unknown'));
-      ALTER TABLE memory_nodes ADD COLUMN subject_key TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_nodes ADD COLUMN canonical_key TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_nodes ADD COLUMN reality TEXT NOT NULL DEFAULT 'real'
-        CHECK (reality IN ('real', 'hypothetical', 'fictional', 'roleplay', 'unknown'));
-      ALTER TABLE memory_nodes ADD COLUMN evidence_mode TEXT NOT NULL DEFAULT 'imported'
-        CHECK (evidence_mode IN ('explicit', 'observed', 'inferred', 'manual', 'imported'));
-      ALTER TABLE memory_nodes ADD COLUMN temporal_state TEXT NOT NULL DEFAULT 'historical'
-        CHECK (temporal_state IN (
-          'current', 'historical', 'planned', 'in_progress',
-          'completed', 'cancelled', 'timeless', 'unknown'
-        ));
-      ALTER TABLE memory_nodes ADD COLUMN revision_action TEXT NOT NULL DEFAULT 'add'
-        CHECK (revision_action IN (
-          'add', 'reinforce', 'update', 'correct',
-          'contradict', 'complete', 'cancel'
-        ));
-      ALTER TABLE memory_nodes ADD COLUMN valid_from TEXT;
-      ALTER TABLE memory_nodes ADD COLUMN valid_to TEXT;
-
-      CREATE INDEX IF NOT EXISTS memory_nodes_canonical
-        ON memory_nodes (
-          agent_id, subject_role, subject_key, canonical_key, status, updated_at DESC
-        );
-    `,
-  },
-  {
-    version: 3,
-    name: "manual-memory-mutations",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_mutations (
+CREATE TABLE memory_mutations (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE RESTRICT,
@@ -191,46 +170,7 @@ export const MIGRATIONS_V01_29 = [
         created_at TEXT NOT NULL
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_mutations_memory
-        ON memory_mutations (agent_id, memory_id, created_at DESC);
-    `,
-  },
-  {
-    version: 4,
-    name: "memory-identity-time-and-evidence",
-    sql: `
-      ALTER TABLE source_records ADD COLUMN known_at TEXT;
-      UPDATE source_records
-      SET known_at = COALESCE(occurred_at, recorded_at)
-      WHERE known_at IS NULL;
-
-      ALTER TABLE memory_nodes ADD COLUMN known_at TEXT;
-      UPDATE memory_nodes
-      SET known_at = COALESCE(event_end, event_start, recorded_at)
-      WHERE known_at IS NULL;
-
-      CREATE INDEX IF NOT EXISTS memory_nodes_agent_known
-        ON memory_nodes (agent_id, known_at, recorded_at);
-
-      ALTER TABLE memory_sources ADD COLUMN authority TEXT NOT NULL DEFAULT 'legacy_unknown'
-        CHECK (authority IN (
-          'verbatim_record', 'subject_firsthand', 'participant_firsthand',
-          'direct_observation', 'external_record', 'hearsay',
-          'model_inference', 'manual', 'legacy_unknown', 'unknown'
-        ));
-      ALTER TABLE memory_sources ADD COLUMN source_trust REAL NOT NULL DEFAULT 0.5
-        CHECK (source_trust >= 0 AND source_trust <= 1);
-      ALTER TABLE memory_sources ADD COLUMN evidence_strength REAL NOT NULL DEFAULT 1
-        CHECK (evidence_strength >= 0 AND evidence_strength <= 1);
-      ALTER TABLE memory_sources ADD COLUMN provenance TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_sources ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';
-      ALTER TABLE memory_sources ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
-      UPDATE memory_sources SET updated_at = created_at WHERE updated_at = '';
-      UPDATE memory_sources
-      SET authority = 'verbatim_record', source_trust = 1
-      WHERE relation = 'verbatim';
-
-      CREATE TABLE IF NOT EXISTS memory_actor_roles (
+CREATE TABLE memory_actor_roles (
         memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE CASCADE,
         agent_id TEXT NOT NULL,
         role TEXT NOT NULL
@@ -251,40 +191,7 @@ export const MIGRATIONS_V01_29 = [
         PRIMARY KEY (memory_id, role, actor_role, actor_key)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_actor_roles_actor
-        ON memory_actor_roles (agent_id, actor_role, actor_key, role, memory_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_actor_roles_primary_subject
-        ON memory_actor_roles (memory_id)
-        WHERE role = 'subject' AND is_primary = 1;
-
-      INSERT OR IGNORE INTO memory_actor_roles (
-        memory_id, agent_id, role, actor_role, actor_key,
-        is_primary, confidence, provenance, metadata_json,
-        created_at, updated_at
-      )
-      SELECT
-        id, agent_id, 'subject', subject_role, subject_key,
-        1, 1, 'schema-v4-backfill', '{}', created_at, updated_at
-      FROM memory_nodes
-      WHERE subject_role <> 'unknown';
-
-      INSERT OR IGNORE INTO memory_actor_roles (
-        memory_id, agent_id, role, actor_role, actor_key,
-        is_primary, confidence, provenance, metadata_json,
-        created_at, updated_at
-      )
-      SELECT
-        id, agent_id, 'speaker', subject_role, subject_key,
-        1, 1, 'schema-v4-utterance-backfill', '{}', created_at, updated_at
-      FROM memory_nodes
-      WHERE kind = 'utterance' AND subject_role <> 'unknown';
-    `,
-  },
-  {
-    version: 5,
-    name: "memory-ingestion-decisions",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_ingestion_decisions (
+CREATE TABLE memory_ingestion_decisions (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         batch_id TEXT NOT NULL,
@@ -299,39 +206,12 @@ export const MIGRATIONS_V01_29 = [
         source_refs_json TEXT NOT NULL DEFAULT '[]',
         memory_id TEXT REFERENCES memory_nodes(id) ON DELETE SET NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, source_ids_json TEXT NOT NULL DEFAULT '[]', known_at TEXT, resolved_candidate_json TEXT NOT NULL DEFAULT '{}', resolution_note TEXT NOT NULL DEFAULT '', resolved_by TEXT NOT NULL DEFAULT '', resolved_at TEXT, provisional_memory_id TEXT
+          REFERENCES memory_nodes(id) ON DELETE SET NULL,
         UNIQUE (agent_id, batch_id, candidate_index)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_ingestion_decisions_review
-        ON memory_ingestion_decisions (agent_id, review_state, created_at DESC);
-      CREATE INDEX IF NOT EXISTS memory_ingestion_decisions_batch
-        ON memory_ingestion_decisions (agent_id, batch_id, candidate_index);
-    `,
-  },
-  {
-    version: 6,
-    name: "memory-ingestion-review-resolution",
-    sql: `
-      ALTER TABLE memory_ingestion_decisions
-        ADD COLUMN source_ids_json TEXT NOT NULL DEFAULT '[]';
-      ALTER TABLE memory_ingestion_decisions
-        ADD COLUMN known_at TEXT;
-      ALTER TABLE memory_ingestion_decisions
-        ADD COLUMN resolved_candidate_json TEXT NOT NULL DEFAULT '{}';
-      ALTER TABLE memory_ingestion_decisions
-        ADD COLUMN resolution_note TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_ingestion_decisions
-        ADD COLUMN resolved_by TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_ingestion_decisions
-        ADD COLUMN resolved_at TEXT;
-    `,
-  },
-  {
-    version: 7,
-    name: "memory-retrieval-traces",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_retrieval_traces (
+CREATE TABLE memory_retrieval_traces (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         query_text TEXT NOT NULL DEFAULT '',
@@ -351,12 +231,7 @@ export const MIGRATIONS_V01_29 = [
         created_at TEXT NOT NULL
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_retrieval_traces_agent_time
-        ON memory_retrieval_traces (agent_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS memory_retrieval_traces_result
-        ON memory_retrieval_traces (agent_id, result_status, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_retrieval_feedback (
+CREATE TABLE memory_retrieval_feedback (
         id TEXT PRIMARY KEY,
         trace_id TEXT NOT NULL REFERENCES memory_retrieval_traces(id) ON DELETE CASCADE,
         agent_id TEXT NOT NULL,
@@ -367,17 +242,7 @@ export const MIGRATIONS_V01_29 = [
         created_at TEXT NOT NULL
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_retrieval_feedback_trace
-        ON memory_retrieval_feedback (agent_id, trace_id, created_at ASC);
-      CREATE INDEX IF NOT EXISTS memory_retrieval_feedback_signal
-        ON memory_retrieval_feedback (agent_id, signal, created_at DESC);
-    `,
-  },
-  {
-    version: 8,
-    name: "memory-structure-proposals",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_structure_proposals (
+CREATE TABLE memory_structure_proposals (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         batch_id TEXT NOT NULL DEFAULT '',
@@ -405,40 +270,12 @@ export const MIGRATIONS_V01_29 = [
         resolved_at TEXT,
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, operation TEXT NOT NULL DEFAULT 'create'
+          CHECK (operation IN ('create', 'attach')), target_memory_id TEXT REFERENCES memory_nodes(id) ON DELETE SET NULL,
         UNIQUE (agent_id, proposal_hash)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_structure_proposals_review
-        ON memory_structure_proposals (agent_id, review_state, created_at DESC);
-      CREATE INDEX IF NOT EXISTS memory_structure_proposals_batch
-        ON memory_structure_proposals (agent_id, batch_id, created_at ASC);
-    `,
-  },
-  {
-    version: 9,
-    name: "memory-structure-proposal-operations",
-    sql: `
-      ALTER TABLE memory_structure_proposals
-        ADD COLUMN operation TEXT NOT NULL DEFAULT 'create'
-          CHECK (operation IN ('create', 'attach'));
-      ALTER TABLE memory_structure_proposals
-        ADD COLUMN target_memory_id TEXT REFERENCES memory_nodes(id) ON DELETE SET NULL;
-
-      CREATE INDEX IF NOT EXISTS memory_structure_proposals_target
-        ON memory_structure_proposals (agent_id, target_memory_id, review_state, created_at DESC);
-    `,
-  },
-  {
-    version: 10,
-    name: "memory-plasticity-shadow-state",
-    sql: `
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_nodes_id_agent
-        ON memory_nodes (id, agent_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_edges_id_agent
-        ON memory_edges (id, agent_id);
-
-      CREATE TABLE IF NOT EXISTS memory_accessibility_state (
+CREATE TABLE memory_accessibility_state (
         memory_id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         value REAL NOT NULL CHECK (value >= 0 AND value <= 1),
@@ -451,10 +288,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_accessibility_state_agent
-        ON memory_accessibility_state (agent_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_edge_relation_utility_state (
+CREATE TABLE memory_edge_relation_utility_state (
         edge_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         intent_view TEXT NOT NULL CHECK (length(trim(intent_view)) > 0),
@@ -469,10 +303,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_edges (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_edge_relation_utility_agent
-        ON memory_edge_relation_utility_state (agent_id, intent_view, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_plasticity_shadow_runs (
+CREATE TABLE memory_plasticity_shadow_runs (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         policy_version TEXT NOT NULL,
@@ -487,10 +318,7 @@ export const MIGRATIONS_V01_29 = [
         CHECK (window_start < window_end)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_plasticity_shadow_runs_agent
-        ON memory_plasticity_shadow_runs (agent_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_plasticity_shadow_changes (
+CREATE TABLE memory_plasticity_shadow_changes (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL REFERENCES memory_plasticity_shadow_runs(id) ON DELETE CASCADE,
         agent_id TEXT NOT NULL,
@@ -510,7 +338,9 @@ export const MIGRATIONS_V01_29 = [
         blocked INTEGER NOT NULL DEFAULT 0 CHECK (blocked IN (0, 1)),
         block_reason TEXT NOT NULL DEFAULT '',
         evidence_json TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, target_policy_version TEXT NOT NULL DEFAULT '', base_state_exists INTEGER NOT NULL DEFAULT 0
+          CHECK (base_state_exists IN (0, 1)), base_state_value REAL
+          CHECK (base_state_value IS NULL OR (base_state_value >= 0 AND base_state_value <= 1)), base_state_policy_version TEXT NOT NULL DEFAULT '', base_state_observation_window_id TEXT NOT NULL DEFAULT '', base_state_applied_at TEXT,
         UNIQUE (run_id, target_type, target_id, learning_target, intent_view),
         CHECK (
           (target_type = 'memory' AND intent_view = '')
@@ -518,33 +348,7 @@ export const MIGRATIONS_V01_29 = [
         )
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_plasticity_shadow_changes_run
-        ON memory_plasticity_shadow_changes (agent_id, run_id, target_type, target_id);
-    `,
-  },
-  {
-    version: 11,
-    name: "memory-plasticity-manual-application",
-    sql: `
-      ALTER TABLE memory_plasticity_shadow_changes
-        ADD COLUMN target_policy_version TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_plasticity_shadow_changes
-        ADD COLUMN base_state_exists INTEGER NOT NULL DEFAULT 0
-          CHECK (base_state_exists IN (0, 1));
-      ALTER TABLE memory_plasticity_shadow_changes
-        ADD COLUMN base_state_value REAL
-          CHECK (base_state_value IS NULL OR (base_state_value >= 0 AND base_state_value <= 1));
-      ALTER TABLE memory_plasticity_shadow_changes
-        ADD COLUMN base_state_policy_version TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_plasticity_shadow_changes
-        ADD COLUMN base_state_observation_window_id TEXT NOT NULL DEFAULT '';
-      ALTER TABLE memory_plasticity_shadow_changes
-        ADD COLUMN base_state_applied_at TEXT;
-
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_plasticity_shadow_runs_id_agent
-        ON memory_plasticity_shadow_runs (id, agent_id);
-
-      CREATE TABLE IF NOT EXISTS memory_plasticity_applications (
+CREATE TABLE memory_plasticity_applications (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
@@ -563,12 +367,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_plasticity_shadow_runs (id, agent_id)
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_plasticity_applications_id_agent
-        ON memory_plasticity_applications (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_plasticity_applications_agent
-        ON memory_plasticity_applications (agent_id, applied_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_plasticity_application_changes (
+CREATE TABLE memory_plasticity_application_changes (
         id TEXT PRIMARY KEY,
         application_id TEXT NOT NULL,
         shadow_change_id TEXT NOT NULL REFERENCES memory_plasticity_shadow_changes(id),
@@ -597,18 +396,7 @@ export const MIGRATIONS_V01_29 = [
         )
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_plasticity_application_changes_application
-        ON memory_plasticity_application_changes (agent_id, application_id, target_type, target_id);
-    `,
-  },
-  {
-    version: 12,
-    name: "memory-relation-proposals",
-    sql: `
-      CREATE UNIQUE INDEX IF NOT EXISTS source_records_id_agent
-        ON source_records (id, agent_id);
-
-      CREATE TABLE IF NOT EXISTS memory_relation_proposals (
+CREATE TABLE memory_relation_proposals (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         batch_id TEXT NOT NULL DEFAULT '',
@@ -642,18 +430,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_relation_proposals_id_agent
-        ON memory_relation_proposals (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_relation_proposals_review
-        ON memory_relation_proposals (agent_id, review_state, created_at DESC);
-      CREATE INDEX IF NOT EXISTS memory_relation_proposals_batch
-        ON memory_relation_proposals (agent_id, batch_id, created_at ASC);
-      CREATE INDEX IF NOT EXISTS memory_relation_proposals_endpoints
-        ON memory_relation_proposals (
-          agent_id, from_memory_id, to_memory_id, relation, review_state
-        );
-
-      CREATE TABLE IF NOT EXISTS memory_relation_proposal_evidence (
+CREATE TABLE memory_relation_proposal_evidence (
         proposal_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -667,15 +444,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES source_records (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_relation_proposal_evidence_source
-        ON memory_relation_proposal_evidence (agent_id, source_id, proposal_id);
-    `,
-  },
-  {
-    version: 13,
-    name: "memory-consolidation-plans",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_consolidation_runs (
+CREATE TABLE memory_consolidation_runs (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         policy_version TEXT NOT NULL,
@@ -692,21 +461,15 @@ export const MIGRATIONS_V01_29 = [
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        completed_at TEXT,
+        completed_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0
+          CHECK (attempt_count >= 0), max_attempts INTEGER NOT NULL DEFAULT 3
+          CHECK (max_attempts >= 1 AND max_attempts <= 20), available_at TEXT NOT NULL DEFAULT '', lease_owner TEXT NOT NULL DEFAULT '', lease_expires_at TEXT, failure_history_json TEXT NOT NULL DEFAULT '[]'
+          CHECK (json_valid(failure_history_json) AND json_type(failure_history_json) = 'array'), review_state TEXT NOT NULL DEFAULT 'not-required'
+          CHECK (review_state IN ('not-required', 'pending', 'accepted', 'dismissed')), reviewed_by TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_at TEXT,
         UNIQUE (agent_id, policy_version, input_hash)
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_consolidation_runs_agent
-        ON memory_consolidation_runs (agent_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS memory_consolidation_runs_status
-        ON memory_consolidation_runs (agent_id, status, created_at ASC);
-    `,
-  },
-  {
-    version: 14,
-    name: "memory-preference-state-proposals",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_preference_state_proposals (
+CREATE TABLE memory_preference_state_proposals (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         batch_id TEXT NOT NULL DEFAULT '',
@@ -749,7 +512,16 @@ export const MIGRATIONS_V01_29 = [
         resolved_at TEXT,
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, representation_layer TEXT NOT NULL DEFAULT 'inferred'
+          CHECK (representation_layer IN ('reported', 'inferred', 'established')), state_scope_key TEXT NOT NULL DEFAULT 'root'
+          CHECK (
+            state_scope_key = 'root'
+            OR (
+              length(state_scope_key) = 70
+              AND substr(state_scope_key, 1, 6) = 'scope:'
+              AND substr(state_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
+            )
+          ),
         UNIQUE (agent_id, proposal_hash),
         FOREIGN KEY (previous_memory_id, agent_id)
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT,
@@ -757,16 +529,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_preference_state_proposals_id_agent
-        ON memory_preference_state_proposals (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_preference_state_proposals_review
-        ON memory_preference_state_proposals (agent_id, review_state, created_at DESC);
-      CREATE INDEX IF NOT EXISTS memory_preference_state_proposals_canonical
-        ON memory_preference_state_proposals (
-          agent_id, subject_role, subject_key, canonical_key, review_state, created_at DESC
-        );
-
-      CREATE TABLE IF NOT EXISTS memory_preference_proposal_evidence (
+CREATE TABLE memory_preference_proposal_evidence (
         proposal_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         memory_id TEXT NOT NULL,
@@ -777,7 +540,7 @@ export const MIGRATIONS_V01_29 = [
         confidence REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
         source_ids_json TEXT NOT NULL DEFAULT '[]',
         label_json TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, evidence_snapshot_hash TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (proposal_id, memory_id),
         FOREIGN KEY (proposal_id, agent_id)
           REFERENCES memory_preference_state_proposals (id, agent_id) ON DELETE CASCADE,
@@ -785,15 +548,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_preference_proposal_evidence_memory
-        ON memory_preference_proposal_evidence (agent_id, memory_id, proposal_id);
-    `,
-  },
-  {
-    version: 15,
-    name: "generic-state-evidence-ledger",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_state_analysis_runs (
+CREATE TABLE memory_state_analysis_runs (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         batch_id TEXT NOT NULL DEFAULT '',
@@ -823,16 +578,7 @@ export const MIGRATIONS_V01_29 = [
         created_at TEXT NOT NULL
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_state_analysis_runs_id_agent
-        ON memory_state_analysis_runs (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_runs_target
-        ON memory_state_analysis_runs (
-          agent_id, state_family, subject_role, subject_key, canonical_key, created_at DESC
-        );
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_runs_batch
-        ON memory_state_analysis_runs (agent_id, batch_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS memory_state_analysis_run_memories (
+CREATE TABLE memory_state_analysis_run_memories (
         analysis_run_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         memory_id TEXT NOT NULL,
@@ -845,10 +591,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_run_memories_memory
-        ON memory_state_analysis_run_memories (agent_id, memory_id, analysis_run_id);
-
-      CREATE TABLE IF NOT EXISTS memory_state_analysis_run_sources (
+CREATE TABLE memory_state_analysis_run_sources (
         analysis_run_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -861,10 +604,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES source_records (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_run_sources_source
-        ON memory_state_analysis_run_sources (agent_id, source_id, analysis_run_id);
-
-      CREATE TABLE IF NOT EXISTS memory_state_evidence_observations (
+CREATE TABLE memory_state_evidence_observations (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         batch_id TEXT NOT NULL DEFAULT '',
@@ -904,21 +644,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_state_evidence_observations (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_state_evidence_observations_id_agent
-        ON memory_state_evidence_observations (id, agent_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_state_evidence_observations_current_target
-        ON memory_state_evidence_observations (
-          agent_id, state_family, subject_role, subject_key, canonical_key, memory_id
-        ) WHERE lifecycle = 'current';
-      CREATE INDEX IF NOT EXISTS memory_state_evidence_observations_target
-        ON memory_state_evidence_observations (
-          agent_id, state_family, subject_role, subject_key, canonical_key,
-          lifecycle, observed_at DESC
-        );
-      CREATE INDEX IF NOT EXISTS memory_state_evidence_observations_memory
-        ON memory_state_evidence_observations (agent_id, memory_id, lifecycle);
-
-      CREATE TABLE IF NOT EXISTS memory_state_observation_sources (
+CREATE TABLE memory_state_observation_sources (
         observation_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -930,10 +656,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES source_records (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_state_observation_sources_source
-        ON memory_state_observation_sources (agent_id, source_id, observation_id);
-
-      CREATE TABLE IF NOT EXISTS memory_state_observation_runs (
+CREATE TABLE memory_state_observation_runs (
         observation_id TEXT NOT NULL,
         analysis_run_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
@@ -945,62 +668,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_state_analysis_runs (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_state_observation_runs_analysis
-        ON memory_state_observation_runs (agent_id, analysis_run_id, observation_id);
-    `,
-  },
-  {
-    version: 16,
-    name: "memory-representation-layer",
-    sql: `
-      ALTER TABLE memory_nodes
-        ADD COLUMN representation_layer TEXT NOT NULL DEFAULT 'unspecified'
-          CHECK (representation_layer IN ('unspecified', 'reported', 'inferred', 'established'));
-
-      CREATE INDEX IF NOT EXISTS memory_nodes_canonical_representation
-        ON memory_nodes (
-          agent_id, subject_role, subject_key, canonical_key,
-          representation_layer, status, valid_from DESC, known_at DESC
-        );
-    `,
-  },
-  {
-    version: 17,
-    name: "memory-state-family-and-phase",
-    sql: `
-      ALTER TABLE memory_nodes
-        ADD COLUMN state_family TEXT NOT NULL DEFAULT 'unspecified'
-          CHECK (state_family IN (
-            'not_applicable', 'unspecified',
-            'identity', 'belief', 'preference', 'habit', 'disposition', 'value',
-            'goal', 'capability', 'relationship', 'affective_association',
-            'self_concept', 'condition'
-          ));
-
-      ALTER TABLE memory_nodes
-        ADD COLUMN state_phase TEXT NOT NULL DEFAULT 'unspecified'
-          CHECK (state_phase IN (
-            'not_applicable', 'unspecified', 'active', 'paused', 'interrupted',
-            'completed', 'cancelled', 'ended', 'retired'
-          ));
-
-      UPDATE memory_nodes
-      SET state_family = 'not_applicable', state_phase = 'not_applicable'
-      WHERE kind IN ('utterance', 'event', 'episode', 'topic', 'topic_or_episode', 'reflection');
-
-      CREATE INDEX IF NOT EXISTS memory_nodes_canonical_state_family
-        ON memory_nodes (
-          agent_id, subject_role, subject_key, canonical_key,
-          state_family, representation_layer, status,
-          valid_from DESC, known_at DESC
-        );
-    `,
-  },
-  {
-    version: 18,
-    name: "reported-state-review-proposals",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_reported_state_proposals (
+CREATE TABLE memory_reported_state_proposals (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         batch_id TEXT NOT NULL DEFAULT '',
@@ -1045,7 +713,23 @@ export const MIGRATIONS_V01_29 = [
         resolved_at TEXT,
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, target_scope_key TEXT NOT NULL DEFAULT 'root'
+          CHECK (
+            target_scope_key = 'root'
+            OR (
+              length(target_scope_key) = 70
+              AND substr(target_scope_key, 1, 6) = 'scope:'
+              AND substr(target_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
+            )
+          ), proposed_scope_key TEXT NOT NULL DEFAULT 'root'
+          CHECK (
+            proposed_scope_key = 'root'
+            OR (
+              length(proposed_scope_key) = 70
+              AND substr(proposed_scope_key, 1, 6) = 'scope:'
+              AND substr(proposed_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
+            )
+          ),
         UNIQUE (agent_id, proposal_hash),
         FOREIGN KEY (previous_memory_id, agent_id)
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT,
@@ -1053,19 +737,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_reported_state_proposals_id_agent
-        ON memory_reported_state_proposals (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_reported_state_proposals_review
-        ON memory_reported_state_proposals (
-          agent_id, review_state, created_at DESC
-        );
-      CREATE INDEX IF NOT EXISTS memory_reported_state_proposals_target
-        ON memory_reported_state_proposals (
-          agent_id, state_family, subject_role, subject_key, canonical_key,
-          review_state, created_at DESC
-        );
-
-      CREATE TABLE IF NOT EXISTS memory_reported_state_proposal_observations (
+CREATE TABLE memory_reported_state_proposal_observations (
         proposal_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         observation_id TEXT NOT NULL,
@@ -1081,105 +753,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_state_evidence_observations (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_reported_state_proposal_observations_observation
-        ON memory_reported_state_proposal_observations (
-          agent_id, observation_id, proposal_id
-        );
-    `,
-  },
-  {
-    version: 19,
-    name: "scoped-current-state-identity",
-    sql: `
-      ALTER TABLE memory_nodes
-        ADD COLUMN state_scope_key TEXT NOT NULL DEFAULT 'root'
-          CHECK (
-            state_scope_key IN ('not_applicable', 'root')
-            OR (
-              length(state_scope_key) = 70
-              AND substr(state_scope_key, 1, 6) = 'scope:'
-              AND substr(state_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
-            )
-          );
-
-      UPDATE memory_nodes
-      SET state_scope_key = 'not_applicable'
-      WHERE state_family = 'not_applicable';
-
-      ALTER TABLE memory_reported_state_proposals
-        ADD COLUMN target_scope_key TEXT NOT NULL DEFAULT 'root'
-          CHECK (
-            target_scope_key = 'root'
-            OR (
-              length(target_scope_key) = 70
-              AND substr(target_scope_key, 1, 6) = 'scope:'
-              AND substr(target_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
-            )
-          );
-
-      ALTER TABLE memory_reported_state_proposals
-        ADD COLUMN proposed_scope_key TEXT NOT NULL DEFAULT 'root'
-          CHECK (
-            proposed_scope_key = 'root'
-            OR (
-              length(proposed_scope_key) = 70
-              AND substr(proposed_scope_key, 1, 6) = 'scope:'
-              AND substr(proposed_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
-            )
-          );
-
-      CREATE INDEX IF NOT EXISTS memory_nodes_canonical_state_scope
-        ON memory_nodes (
-          agent_id, subject_role, subject_key, canonical_key,
-          state_family, representation_layer, state_scope_key, status,
-          valid_from DESC, known_at DESC
-        );
-
-      CREATE INDEX IF NOT EXISTS memory_reported_state_proposals_scope
-        ON memory_reported_state_proposals (
-          agent_id, state_family, subject_role, subject_key, canonical_key,
-          target_scope_key, proposed_scope_key, review_state, created_at DESC
-        );
-    `,
-  },
-  {
-    version: 20,
-    name: "preference-proposal-state-identity",
-    sql: `
-      ALTER TABLE memory_preference_state_proposals
-        ADD COLUMN representation_layer TEXT NOT NULL DEFAULT 'inferred'
-          CHECK (representation_layer IN ('reported', 'inferred', 'established'));
-
-      UPDATE memory_preference_state_proposals
-      SET representation_layer = 'reported'
-      WHERE proposed_level IN ('direct_preference', 'explicit_rejection');
-
-      ALTER TABLE memory_preference_state_proposals
-        ADD COLUMN state_scope_key TEXT NOT NULL DEFAULT 'root'
-          CHECK (
-            state_scope_key = 'root'
-            OR (
-              length(state_scope_key) = 70
-              AND substr(state_scope_key, 1, 6) = 'scope:'
-              AND substr(state_scope_key, 7) NOT GLOB '*[^0-9a-f]*'
-            )
-          );
-
-      ALTER TABLE memory_preference_proposal_evidence
-        ADD COLUMN evidence_snapshot_hash TEXT NOT NULL DEFAULT '';
-
-      CREATE INDEX IF NOT EXISTS memory_preference_state_proposals_identity
-        ON memory_preference_state_proposals (
-          agent_id, subject_role, subject_key, canonical_key,
-          representation_layer, state_scope_key, review_state, created_at DESC
-        );
-    `,
-  },
-  {
-    version: 21,
-    name: "state-promotion-proposals",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_state_promotion_proposals (
+CREATE TABLE memory_state_promotion_proposals (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         state_family TEXT NOT NULL CHECK (state_family IN (
@@ -1233,24 +807,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_state_promotion_proposals_id_agent
-        ON memory_state_promotion_proposals (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_state_promotion_proposals_review
-        ON memory_state_promotion_proposals (
-          agent_id, review_state, created_at DESC
-        );
-      CREATE INDEX IF NOT EXISTS memory_state_promotion_proposals_identity
-        ON memory_state_promotion_proposals (
-          agent_id, state_family, subject_role, subject_key, canonical_key,
-          state_scope_key, review_state, created_at DESC
-        );
-    `,
-  },
-  {
-    version: 22,
-    name: "state-analysis-requests",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_state_analysis_requests (
+CREATE TABLE memory_state_analysis_requests (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         batch_id TEXT NOT NULL CHECK (length(trim(batch_id)) > 0),
@@ -1276,24 +833,13 @@ export const MIGRATIONS_V01_29 = [
         error_message TEXT NOT NULL DEFAULT '',
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, target_spec_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(target_spec_json) AND json_type(target_spec_json) = 'object'),
         UNIQUE (agent_id, batch_id, candidate_index),
         UNIQUE (agent_id, input_hash)
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_state_analysis_requests_id_agent
-        ON memory_state_analysis_requests (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_requests_pending
-        ON memory_state_analysis_requests (
-          agent_id, status, state_family, created_at ASC
-        );
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_requests_target
-        ON memory_state_analysis_requests (
-          agent_id, state_family, subject_role, subject_key, canonical_key,
-          representation_layer, created_at DESC
-        );
-
-      CREATE TABLE IF NOT EXISTS memory_state_analysis_request_memories (
+CREATE TABLE memory_state_analysis_request_memories (
         request_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         memory_id TEXT NOT NULL,
@@ -1306,10 +852,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_request_memories_memory
-        ON memory_state_analysis_request_memories (agent_id, memory_id, request_id);
-
-      CREATE TABLE IF NOT EXISTS memory_state_analysis_request_sources (
+CREATE TABLE memory_state_analysis_request_sources (
         request_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -1322,27 +865,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES source_records (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_state_analysis_request_sources_source
-        ON memory_state_analysis_request_sources (agent_id, source_id, request_id);
-    `,
-  },
-  {
-    version: 23,
-    name: "state-analysis-target-spec",
-    sql: `
-      ALTER TABLE memory_state_analysis_requests
-        ADD COLUMN target_spec_json TEXT NOT NULL DEFAULT '{}'
-          CHECK (json_valid(target_spec_json) AND json_type(target_spec_json) = 'object');
-    `,
-  },
-  {
-    version: 24,
-    name: "retrieval-usage-analysis-requests",
-    sql: `
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_retrieval_traces_id_agent
-        ON memory_retrieval_traces (id, agent_id);
-
-      CREATE TABLE IF NOT EXISTS memory_retrieval_session_heads (
+CREATE TABLE memory_retrieval_session_heads (
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         session_id TEXT NOT NULL CHECK (length(trim(session_id)) > 0),
         trace_id TEXT NOT NULL,
@@ -1352,7 +875,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_retrieval_traces (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE TABLE IF NOT EXISTS memory_retrieval_usage_requests (
+CREATE TABLE memory_retrieval_usage_requests (
         id TEXT PRIMARY KEY,
         trace_id TEXT NOT NULL,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
@@ -1374,14 +897,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_retrieval_traces (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_retrieval_usage_requests_id_agent
-        ON memory_retrieval_usage_requests (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_retrieval_usage_requests_pending
-        ON memory_retrieval_usage_requests (agent_id, status, created_at ASC);
-      CREATE INDEX IF NOT EXISTS memory_retrieval_usage_requests_session
-        ON memory_retrieval_usage_requests (agent_id, session_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_retrieval_usage_analysis_runs (
+CREATE TABLE memory_retrieval_usage_analysis_runs (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL,
         trace_id TEXT NOT NULL,
@@ -1408,15 +924,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_retrieval_traces (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_retrieval_usage_analysis_runs_request
-        ON memory_retrieval_usage_analysis_runs (agent_id, request_id, created_at ASC);
-    `,
-  },
-  {
-    version: 25,
-    name: "affective-activation-decisions",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_affective_activation_decisions (
+CREATE TABLE memory_affective_activation_decisions (
         id TEXT PRIMARY KEY,
         memory_id TEXT NOT NULL,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
@@ -1429,19 +937,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_affective_activation_decisions_memory
-        ON memory_affective_activation_decisions
-          (agent_id, memory_id, created_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS memory_affective_activation_decisions_agent
-        ON memory_affective_activation_decisions
-          (agent_id, enabled, policy_version, created_at DESC);
-    `,
-  },
-  {
-    version: 26,
-    name: "legacy-subject-attribution-proposals",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_subject_attribution_proposals (
+CREATE TABLE memory_subject_attribution_proposals (
         id TEXT PRIMARY KEY,
         memory_id TEXT NOT NULL,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
@@ -1469,16 +965,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_subject_attribution_proposals_id_agent
-        ON memory_subject_attribution_proposals (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_subject_attribution_proposals_review
-        ON memory_subject_attribution_proposals
-          (agent_id, review_state, created_at ASC);
-      CREATE INDEX IF NOT EXISTS memory_subject_attribution_proposals_memory
-        ON memory_subject_attribution_proposals
-          (agent_id, memory_id, review_state, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_subject_attribution_proposal_evidence (
+CREATE TABLE memory_subject_attribution_proposal_evidence (
         proposal_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -1491,16 +978,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES source_records (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_subject_attribution_proposal_evidence_source
-        ON memory_subject_attribution_proposal_evidence
-          (agent_id, source_id, proposal_id);
-    `,
-  },
-  {
-    version: 27,
-    name: "versioned-memory-retrieval-contexts",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_retrieval_contexts (
+CREATE TABLE memory_retrieval_contexts (
         id TEXT PRIMARY KEY,
         memory_id TEXT NOT NULL,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
@@ -1526,18 +1004,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_retrieval_contexts_id_agent
-        ON memory_retrieval_contexts (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_retrieval_contexts_memory
-        ON memory_retrieval_contexts
-          (agent_id, memory_id, created_at DESC, id DESC);
-    `,
-  },
-  {
-    version: 28,
-    name: "retrieval-reward-credit-shadow",
-    sql: `
-      CREATE TABLE IF NOT EXISTS memory_reward_session_heads (
+CREATE TABLE memory_reward_session_heads (
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         session_id TEXT NOT NULL CHECK (length(trim(session_id)) > 0),
         usage_request_id TEXT NOT NULL,
@@ -1547,7 +1014,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_retrieval_usage_requests (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE TABLE IF NOT EXISTS memory_reward_observations (
+CREATE TABLE memory_reward_observations (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
         usage_request_id TEXT NOT NULL,
@@ -1573,14 +1040,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_retrieval_traces (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_reward_observations_id_agent
-        ON memory_reward_observations (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_reward_observations_pending
-        ON memory_reward_observations (agent_id, status, observed_at ASC, id ASC);
-      CREATE INDEX IF NOT EXISTS memory_reward_observations_usage
-        ON memory_reward_observations (agent_id, usage_request_id, observed_at ASC);
-
-      CREATE TABLE IF NOT EXISTS memory_reward_analysis_runs (
+CREATE TABLE memory_reward_analysis_runs (
         id TEXT PRIMARY KEY,
         observation_id TEXT NOT NULL,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
@@ -1606,10 +1066,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_reward_observations (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_reward_analysis_runs_observation
-        ON memory_reward_analysis_runs (agent_id, observation_id, analyzer_role, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS memory_reward_credit_proposals (
+CREATE TABLE memory_reward_credit_proposals (
         id TEXT PRIMARY KEY,
         observation_id TEXT NOT NULL,
         agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
@@ -1640,20 +1097,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_reward_credit_proposals_review
-        ON memory_reward_credit_proposals (agent_id, status, created_at ASC, id ASC);
-      CREATE INDEX IF NOT EXISTS memory_reward_credit_proposals_memory
-        ON memory_reward_credit_proposals (agent_id, memory_id, context_key, created_at DESC);
-    `,
-  },
-  {
-    version: 29,
-    name: "reward-consolidation-path-credit-and-reversible-application",
-    sql: `
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_reward_credit_proposals_id_agent
-        ON memory_reward_credit_proposals (id, agent_id);
-
-      CREATE TABLE IF NOT EXISTS memory_consolidation_state (
+CREATE TABLE memory_consolidation_state (
         memory_id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         value REAL NOT NULL CHECK (value >= 0 AND value <= 1),
@@ -1666,10 +1110,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_consolidation_state_agent
-        ON memory_consolidation_state (agent_id, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_context_utility_state (
+CREATE TABLE memory_context_utility_state (
         memory_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         context_key TEXT NOT NULL CHECK (length(trim(context_key)) > 0),
@@ -1684,10 +1125,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_context_utility_state_agent
-        ON memory_context_utility_state (agent_id, context_key, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_reward_path_credit_proposals (
+CREATE TABLE memory_reward_path_credit_proposals (
         id TEXT PRIMARY KEY,
         observation_id TEXT NOT NULL,
         memory_credit_proposal_id TEXT NOT NULL,
@@ -1718,12 +1156,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_edges (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_reward_path_credit_review
-        ON memory_reward_path_credit_proposals (agent_id, status, created_at ASC, id ASC);
-      CREATE INDEX IF NOT EXISTS memory_reward_path_credit_edge
-        ON memory_reward_path_credit_proposals (agent_id, edge_id, context_key, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_reward_applications (
+CREATE TABLE memory_reward_applications (
         id TEXT PRIMARY KEY,
         observation_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
@@ -1743,12 +1176,7 @@ export const MIGRATIONS_V01_29 = [
           REFERENCES memory_reward_observations (id, agent_id) ON DELETE RESTRICT
       ) STRICT;
 
-      CREATE UNIQUE INDEX IF NOT EXISTS memory_reward_applications_id_agent
-        ON memory_reward_applications (id, agent_id);
-      CREATE INDEX IF NOT EXISTS memory_reward_applications_agent
-        ON memory_reward_applications (agent_id, applied_at DESC);
-
-      CREATE TABLE IF NOT EXISTS memory_reward_application_changes (
+CREATE TABLE memory_reward_application_changes (
         id TEXT PRIMARY KEY,
         application_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
@@ -1781,8 +1209,811 @@ export const MIGRATIONS_V01_29 = [
         )
       ) STRICT;
 
-      CREATE INDEX IF NOT EXISTS memory_reward_application_changes_application
+CREATE TABLE memory_input_batches (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+        input_hash TEXT NOT NULL CHECK (length(input_hash) = 64),
+        event_count INTEGER NOT NULL CHECK (event_count > 0),
+        event_ids_json TEXT NOT NULL
+          CHECK (json_valid(event_ids_json) AND json_type(event_ids_json) = 'array'),
+        output_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(output_json) AND json_type(output_json) = 'object'),
+        error_message TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        completed_at TEXT, lease_owner TEXT NOT NULL DEFAULT '', lease_expires_at TEXT, updated_at TEXT NOT NULL DEFAULT '', input_character_count INTEGER NOT NULL DEFAULT 0
+          CHECK (input_character_count >= 0),
+        UNIQUE (id, agent_id)
+      ) STRICT;
+
+CREATE TABLE memory_recall_reactivation_state (
+        memory_id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        value REAL NOT NULL DEFAULT 0 CHECK (value >= 0 AND value <= 1),
+        activation_count INTEGER NOT NULL DEFAULT 0 CHECK (activation_count >= 0),
+        policy_version TEXT NOT NULL CHECK (length(trim(policy_version)) > 0),
+        last_trace_id TEXT,
+        last_activated_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (memory_id, agent_id)
+          REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE,
+        FOREIGN KEY (last_trace_id, agent_id)
+          REFERENCES memory_retrieval_traces (id, agent_id) ON DELETE SET NULL
+      ) STRICT;
+
+CREATE TABLE actor_entity_bindings (
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        actor_role TEXT NOT NULL CHECK (actor_role IN ('user', 'agent', 'other')),
+        actor_key TEXT NOT NULL CHECK (length(trim(actor_key)) > 0),
+        entity_id TEXT NOT NULL,
+        display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+        provenance TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (agent_id, actor_role, actor_key),
+        FOREIGN KEY (entity_id, agent_id)
+          REFERENCES entities (id, agent_id) ON DELETE RESTRICT
+      ) STRICT;
+
+CREATE TABLE relationships (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        relationship_key TEXT NOT NULL CHECK (length(trim(relationship_key)) > 0),
+        kind TEXT NOT NULL DEFAULT 'dyad' CHECK (kind IN ('dyad', 'group')),
+        label TEXT NOT NULL DEFAULT '关系' CHECK (length(trim(label)) > 0),
+        world_id TEXT NOT NULL DEFAULT 'relationship' CHECK (length(trim(world_id)) > 0),
+        world_frame TEXT NOT NULL DEFAULT 'relational'
+          CHECK (world_frame IN (
+            'physical', 'relational', 'fictional', 'dream', 'hypothetical', 'unknown'
+          )),
+        status TEXT NOT NULL DEFAULT 'active'
+          CHECK (status IN ('active', 'archived', 'deleted')),
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (agent_id, relationship_key),
+        UNIQUE (id, agent_id)
+      ) STRICT;
+
+CREATE TABLE relationship_members (
+        relationship_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        member_role TEXT NOT NULL DEFAULT 'member' CHECK (length(trim(member_role)) > 0),
+        provenance TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (relationship_id, entity_id),
+        FOREIGN KEY (relationship_id, agent_id)
+          REFERENCES relationships (id, agent_id) ON DELETE CASCADE,
+        FOREIGN KEY (entity_id, agent_id)
+          REFERENCES entities (id, agent_id) ON DELETE RESTRICT
+      ) STRICT;
+
+CREATE TABLE memory_relationship_memberships (
+        memory_id TEXT NOT NULL,
+        relationship_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        membership_type TEXT NOT NULL
+          CHECK (membership_type IN (
+            'about', 'shared_experience', 'relationship_state',
+            'affective_association', 'commitment', 'milestone'
+          )),
+        confidence REAL NOT NULL DEFAULT 1 CHECK (confidence >= 0 AND confidence <= 1),
+        provenance TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (memory_id, relationship_id, membership_type),
+        FOREIGN KEY (memory_id, agent_id)
+          REFERENCES memory_nodes (id, agent_id) ON DELETE CASCADE,
+        FOREIGN KEY (relationship_id, agent_id)
+          REFERENCES relationships (id, agent_id) ON DELETE CASCADE
+      ) STRICT;
+
+CREATE TABLE memory_maintenance_tasks (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        lane TEXT NOT NULL CHECK (lane IN ('embedding', 'semantic')),
+        task_type TEXT NOT NULL CHECK (length(trim(task_type)) > 0),
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+        priority INTEGER NOT NULL DEFAULT 0,
+        input_hash TEXT NOT NULL CHECK (length(input_hash) = 64),
+        payload_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
+        result_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(result_json) AND json_type(result_json) = 'object'),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1 AND max_attempts <= 20),
+        available_at TEXT NOT NULL,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        lease_expires_at TEXT,
+        error_message TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT, review_state TEXT NOT NULL DEFAULT 'not-required'
+          CHECK (review_state IN ('not-required', 'pending', 'accepted', 'dismissed')), failure_history_json TEXT NOT NULL DEFAULT '[]'
+          CHECK (json_valid(failure_history_json) AND json_type(failure_history_json) = 'array'), reviewed_by TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_at TEXT,
+        UNIQUE (agent_id, lane, task_type, input_hash),
+        UNIQUE (id, agent_id)
+      ) STRICT;
+
+CREATE TABLE memory_input_event_revisions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        action TEXT NOT NULL CHECK (action IN ('amend', 'supersede', 'retract')),
+        target_event_id TEXT NOT NULL,
+        replacement_event_id TEXT,
+        reason TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+        created_at TEXT NOT NULL,
+        UNIQUE (id, agent_id),
+        FOREIGN KEY (target_event_id, agent_id)
+          REFERENCES memory_input_events (id, agent_id) ON DELETE RESTRICT,
+        FOREIGN KEY (replacement_event_id, agent_id)
+          REFERENCES memory_input_events (id, agent_id) ON DELETE RESTRICT
+      ) STRICT;
+
+CREATE TABLE memory_input_event_revision_effects (
+        revision_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        memory_id TEXT NOT NULL,
+        previous_memory_status TEXT NOT NULL,
+        resulting_memory_status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (revision_id, source_id, memory_id),
+        FOREIGN KEY (revision_id, agent_id)
+          REFERENCES memory_input_event_revisions (id, agent_id) ON DELETE CASCADE,
+        FOREIGN KEY (source_id, agent_id)
+          REFERENCES source_records (id, agent_id) ON DELETE RESTRICT,
+        FOREIGN KEY (memory_id, agent_id)
+          REFERENCES memory_nodes (id, agent_id) ON DELETE RESTRICT
+      ) STRICT;
+
+CREATE TABLE "memory_input_events" (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+        external_id TEXT NOT NULL CHECK (length(trim(external_id)) > 0),
+        protocol_version INTEGER NOT NULL CHECK (protocol_version IN (1, 2)),
+        event_type TEXT NOT NULL
+          CHECK (protocol_version = 2 OR event_type IN (
+            'conversation.turn', 'activity.observation', 'agent.action',
+            'tool.observation', 'user.feedback', 'relationship.milestone'
+          )),
+        actor_role TEXT NOT NULL CHECK (actor_role IN ('user', 'companion', 'other', 'system', 'world', 'unknown')),
+        actor_key TEXT NOT NULL CHECK (length(trim(actor_key)) > 0),
+        participants_json TEXT NOT NULL DEFAULT '[]'
+          CHECK (json_valid(participants_json) AND json_type(participants_json) = 'array'),
+        world_id TEXT NOT NULL CHECK (length(trim(world_id)) > 0),
+        world_frame TEXT NOT NULL
+          CHECK (world_frame IN (
+            'physical', 'relational', 'fictional', 'dream', 'hypothetical', 'unknown'
+          )),
+        occurred_at TEXT NOT NULL CHECK (length(trim(occurred_at)) > 0),
+        known_at TEXT NOT NULL CHECK (length(trim(known_at)) > 0),
+        recorded_at TEXT NOT NULL CHECK (length(trim(recorded_at)) > 0),
+        content_json TEXT NOT NULL
+          CHECK (json_valid(content_json) AND json_type(content_json) = 'object'),
+        source_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(source_json) AND json_type(source_json) = 'object'),
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+          CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+        input_hash TEXT NOT NULL CHECK (length(input_hash) = 64),
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'processing', 'archived')),
+        batch_id TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active'
+          CHECK (lifecycle IN ('active', 'superseded', 'retracted')), superseded_by_event_id TEXT, revision_id TEXT NOT NULL DEFAULT '', invalidated_at TEXT, processing_disposition TEXT NOT NULL DEFAULT 'pending'
+          CHECK (processing_disposition IN ('pending', 'processed', 'quarantined')),
+        UNIQUE (agent_id, external_id),
+        UNIQUE (id, agent_id)
+      ) STRICT;
+
+CREATE TABLE memory_event_source_scopes (
+        agent_id TEXT NOT NULL, owner TEXT NOT NULL, clears_json TEXT NOT NULL DEFAULT '[]',
+        consumed_through_sequence INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, experience_scope_json TEXT CHECK(experience_scope_json IS NULL OR json_valid(experience_scope_json)), consumed_through_experience_sequence INTEGER NOT NULL DEFAULT 0 CHECK(consumed_through_experience_sequence>=0),
+        PRIMARY KEY (agent_id, owner)
+      ) STRICT;
+
+CREATE TABLE memory_event_source_cleanups (
+        id TEXT NOT NULL, agent_id TEXT NOT NULL, owner TEXT NOT NULL, request_hash TEXT NOT NULL,
+        scope_json TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('fenced', 'database-cleaned', 'complete')),
+        result_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (id, agent_id)
+      ) STRICT;
+
+CREATE TABLE memory_recall_reactivation_receipts (
+        activation_id TEXT NOT NULL CHECK (length(trim(activation_id)) > 0),
+        agent_id TEXT NOT NULL,
+        memory_ids_json TEXT NOT NULL CHECK (json_valid(memory_ids_json)),
+        policy_version TEXT NOT NULL,
+        trace_id TEXT REFERENCES memory_retrieval_traces(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (activation_id, agent_id)
+      ) STRICT;
+
+CREATE TABLE memory_fts_rows (
+          fts_rowid INTEGER PRIMARY KEY,
+          memory_id TEXT NOT NULL REFERENCES memory_nodes(id) ON DELETE CASCADE,
+          agent_id TEXT NOT NULL,
+          lexical_text TEXT
+        ) STRICT;
+
+CREATE TABLE "entities" (
+          id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, kind TEXT NOT NULL,
+          canonical_name TEXT NOT NULL, aliases_json TEXT NOT NULL DEFAULT '[]',
+          metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+
+CREATE TABLE entity_names (
+          entity_id TEXT NOT NULL, agent_id TEXT NOT NULL, kind TEXT NOT NULL, name_key TEXT NOT NULL,
+          PRIMARY KEY(entity_id, name_key),
+          FOREIGN KEY(entity_id, agent_id) REFERENCES entities(id, agent_id) ON DELETE CASCADE
+        ) STRICT;
+
+CREATE INDEX source_records_agent_time
+        ON source_records (agent_id, occurred_at, recorded_at);
+
+CREATE INDEX memory_nodes_agent_kind
+        ON memory_nodes (agent_id, kind, status);
+
+CREATE INDEX memory_nodes_agent_event
+        ON memory_nodes (agent_id, event_date, event_start, event_end);
+
+CREATE INDEX memory_sources_source
+        ON memory_sources (source_id, memory_id);
+
+CREATE INDEX memory_edges_from
+        ON memory_edges (agent_id, from_memory_id, relation, weight DESC);
+
+CREATE INDEX memory_edges_to
+        ON memory_edges (agent_id, to_memory_id, relation, weight DESC);
+
+CREATE INDEX memory_entities_entity
+        ON memory_entities (entity_id, memory_id);
+
+CREATE INDEX import_runs_source
+        ON import_runs (agent_id, importer, source_path, started_at DESC);
+
+CREATE INDEX memory_nodes_canonical
+        ON memory_nodes (
+          agent_id, subject_role, subject_key, canonical_key, status, updated_at DESC
+        );
+
+CREATE INDEX memory_mutations_memory
+        ON memory_mutations (agent_id, memory_id, created_at DESC);
+
+CREATE INDEX memory_nodes_agent_known
+        ON memory_nodes (agent_id, known_at, recorded_at);
+
+CREATE INDEX memory_actor_roles_actor
+        ON memory_actor_roles (agent_id, actor_role, actor_key, role, memory_id);
+
+CREATE UNIQUE INDEX memory_actor_roles_primary_subject
+        ON memory_actor_roles (memory_id)
+        WHERE role = 'subject' AND is_primary = 1;
+
+CREATE INDEX memory_ingestion_decisions_review
+        ON memory_ingestion_decisions (agent_id, review_state, created_at DESC);
+
+CREATE INDEX memory_ingestion_decisions_batch
+        ON memory_ingestion_decisions (agent_id, batch_id, candidate_index);
+
+CREATE INDEX memory_retrieval_traces_agent_time
+        ON memory_retrieval_traces (agent_id, created_at DESC);
+
+CREATE INDEX memory_retrieval_traces_result
+        ON memory_retrieval_traces (agent_id, result_status, created_at DESC);
+
+CREATE INDEX memory_retrieval_feedback_trace
+        ON memory_retrieval_feedback (agent_id, trace_id, created_at ASC);
+
+CREATE INDEX memory_retrieval_feedback_signal
+        ON memory_retrieval_feedback (agent_id, signal, created_at DESC);
+
+CREATE INDEX memory_structure_proposals_review
+        ON memory_structure_proposals (agent_id, review_state, created_at DESC);
+
+CREATE INDEX memory_structure_proposals_batch
+        ON memory_structure_proposals (agent_id, batch_id, created_at ASC);
+
+CREATE INDEX memory_structure_proposals_target
+        ON memory_structure_proposals (agent_id, target_memory_id, review_state, created_at DESC);
+
+CREATE UNIQUE INDEX memory_nodes_id_agent
+        ON memory_nodes (id, agent_id);
+
+CREATE UNIQUE INDEX memory_edges_id_agent
+        ON memory_edges (id, agent_id);
+
+CREATE INDEX memory_accessibility_state_agent
+        ON memory_accessibility_state (agent_id, updated_at DESC);
+
+CREATE INDEX memory_edge_relation_utility_agent
+        ON memory_edge_relation_utility_state (agent_id, intent_view, updated_at DESC);
+
+CREATE INDEX memory_plasticity_shadow_runs_agent
+        ON memory_plasticity_shadow_runs (agent_id, created_at DESC);
+
+CREATE INDEX memory_plasticity_shadow_changes_run
+        ON memory_plasticity_shadow_changes (agent_id, run_id, target_type, target_id);
+
+CREATE UNIQUE INDEX memory_plasticity_shadow_runs_id_agent
+        ON memory_plasticity_shadow_runs (id, agent_id);
+
+CREATE UNIQUE INDEX memory_plasticity_applications_id_agent
+        ON memory_plasticity_applications (id, agent_id);
+
+CREATE INDEX memory_plasticity_applications_agent
+        ON memory_plasticity_applications (agent_id, applied_at DESC);
+
+CREATE INDEX memory_plasticity_application_changes_application
+        ON memory_plasticity_application_changes (agent_id, application_id, target_type, target_id);
+
+CREATE UNIQUE INDEX source_records_id_agent
+        ON source_records (id, agent_id);
+
+CREATE UNIQUE INDEX memory_relation_proposals_id_agent
+        ON memory_relation_proposals (id, agent_id);
+
+CREATE INDEX memory_relation_proposals_review
+        ON memory_relation_proposals (agent_id, review_state, created_at DESC);
+
+CREATE INDEX memory_relation_proposals_batch
+        ON memory_relation_proposals (agent_id, batch_id, created_at ASC);
+
+CREATE INDEX memory_relation_proposals_endpoints
+        ON memory_relation_proposals (
+          agent_id, from_memory_id, to_memory_id, relation, review_state
+        );
+
+CREATE INDEX memory_relation_proposal_evidence_source
+        ON memory_relation_proposal_evidence (agent_id, source_id, proposal_id);
+
+CREATE INDEX memory_consolidation_runs_agent
+        ON memory_consolidation_runs (agent_id, created_at DESC);
+
+CREATE INDEX memory_consolidation_runs_status
+        ON memory_consolidation_runs (agent_id, status, created_at ASC);
+
+CREATE UNIQUE INDEX memory_preference_state_proposals_id_agent
+        ON memory_preference_state_proposals (id, agent_id);
+
+CREATE INDEX memory_preference_state_proposals_review
+        ON memory_preference_state_proposals (agent_id, review_state, created_at DESC);
+
+CREATE INDEX memory_preference_state_proposals_canonical
+        ON memory_preference_state_proposals (
+          agent_id, subject_role, subject_key, canonical_key, review_state, created_at DESC
+        );
+
+CREATE INDEX memory_preference_proposal_evidence_memory
+        ON memory_preference_proposal_evidence (agent_id, memory_id, proposal_id);
+
+CREATE UNIQUE INDEX memory_state_analysis_runs_id_agent
+        ON memory_state_analysis_runs (id, agent_id);
+
+CREATE INDEX memory_state_analysis_runs_target
+        ON memory_state_analysis_runs (
+          agent_id, state_family, subject_role, subject_key, canonical_key, created_at DESC
+        );
+
+CREATE INDEX memory_state_analysis_runs_batch
+        ON memory_state_analysis_runs (agent_id, batch_id, created_at ASC);
+
+CREATE INDEX memory_state_analysis_run_memories_memory
+        ON memory_state_analysis_run_memories (agent_id, memory_id, analysis_run_id);
+
+CREATE INDEX memory_state_analysis_run_sources_source
+        ON memory_state_analysis_run_sources (agent_id, source_id, analysis_run_id);
+
+CREATE UNIQUE INDEX memory_state_evidence_observations_id_agent
+        ON memory_state_evidence_observations (id, agent_id);
+
+CREATE UNIQUE INDEX memory_state_evidence_observations_current_target
+        ON memory_state_evidence_observations (
+          agent_id, state_family, subject_role, subject_key, canonical_key, memory_id
+        ) WHERE lifecycle = 'current';
+
+CREATE INDEX memory_state_evidence_observations_target
+        ON memory_state_evidence_observations (
+          agent_id, state_family, subject_role, subject_key, canonical_key,
+          lifecycle, observed_at DESC
+        );
+
+CREATE INDEX memory_state_evidence_observations_memory
+        ON memory_state_evidence_observations (agent_id, memory_id, lifecycle);
+
+CREATE INDEX memory_state_observation_sources_source
+        ON memory_state_observation_sources (agent_id, source_id, observation_id);
+
+CREATE INDEX memory_state_observation_runs_analysis
+        ON memory_state_observation_runs (agent_id, analysis_run_id, observation_id);
+
+CREATE INDEX memory_nodes_canonical_representation
+        ON memory_nodes (
+          agent_id, subject_role, subject_key, canonical_key,
+          representation_layer, status, valid_from DESC, known_at DESC
+        );
+
+CREATE INDEX memory_nodes_canonical_state_family
+        ON memory_nodes (
+          agent_id, subject_role, subject_key, canonical_key,
+          state_family, representation_layer, status,
+          valid_from DESC, known_at DESC
+        );
+
+CREATE UNIQUE INDEX memory_reported_state_proposals_id_agent
+        ON memory_reported_state_proposals (id, agent_id);
+
+CREATE INDEX memory_reported_state_proposals_review
+        ON memory_reported_state_proposals (
+          agent_id, review_state, created_at DESC
+        );
+
+CREATE INDEX memory_reported_state_proposals_target
+        ON memory_reported_state_proposals (
+          agent_id, state_family, subject_role, subject_key, canonical_key,
+          review_state, created_at DESC
+        );
+
+CREATE INDEX memory_reported_state_proposal_observations_observation
+        ON memory_reported_state_proposal_observations (
+          agent_id, observation_id, proposal_id
+        );
+
+CREATE INDEX memory_nodes_canonical_state_scope
+        ON memory_nodes (
+          agent_id, subject_role, subject_key, canonical_key,
+          state_family, representation_layer, state_scope_key, status,
+          valid_from DESC, known_at DESC
+        );
+
+CREATE INDEX memory_reported_state_proposals_scope
+        ON memory_reported_state_proposals (
+          agent_id, state_family, subject_role, subject_key, canonical_key,
+          target_scope_key, proposed_scope_key, review_state, created_at DESC
+        );
+
+CREATE INDEX memory_preference_state_proposals_identity
+        ON memory_preference_state_proposals (
+          agent_id, subject_role, subject_key, canonical_key,
+          representation_layer, state_scope_key, review_state, created_at DESC
+        );
+
+CREATE UNIQUE INDEX memory_state_promotion_proposals_id_agent
+        ON memory_state_promotion_proposals (id, agent_id);
+
+CREATE INDEX memory_state_promotion_proposals_review
+        ON memory_state_promotion_proposals (
+          agent_id, review_state, created_at DESC
+        );
+
+CREATE INDEX memory_state_promotion_proposals_identity
+        ON memory_state_promotion_proposals (
+          agent_id, state_family, subject_role, subject_key, canonical_key,
+          state_scope_key, review_state, created_at DESC
+        );
+
+CREATE UNIQUE INDEX memory_state_analysis_requests_id_agent
+        ON memory_state_analysis_requests (id, agent_id);
+
+CREATE INDEX memory_state_analysis_requests_pending
+        ON memory_state_analysis_requests (
+          agent_id, status, state_family, created_at ASC
+        );
+
+CREATE INDEX memory_state_analysis_requests_target
+        ON memory_state_analysis_requests (
+          agent_id, state_family, subject_role, subject_key, canonical_key,
+          representation_layer, created_at DESC
+        );
+
+CREATE INDEX memory_state_analysis_request_memories_memory
+        ON memory_state_analysis_request_memories (agent_id, memory_id, request_id);
+
+CREATE INDEX memory_state_analysis_request_sources_source
+        ON memory_state_analysis_request_sources (agent_id, source_id, request_id);
+
+CREATE UNIQUE INDEX memory_retrieval_traces_id_agent
+        ON memory_retrieval_traces (id, agent_id);
+
+CREATE UNIQUE INDEX memory_retrieval_usage_requests_id_agent
+        ON memory_retrieval_usage_requests (id, agent_id);
+
+CREATE INDEX memory_retrieval_usage_requests_pending
+        ON memory_retrieval_usage_requests (agent_id, status, created_at ASC);
+
+CREATE INDEX memory_retrieval_usage_requests_session
+        ON memory_retrieval_usage_requests (agent_id, session_id, created_at DESC);
+
+CREATE INDEX memory_retrieval_usage_analysis_runs_request
+        ON memory_retrieval_usage_analysis_runs (agent_id, request_id, created_at ASC);
+
+CREATE INDEX memory_affective_activation_decisions_memory
+        ON memory_affective_activation_decisions
+          (agent_id, memory_id, created_at DESC, id DESC);
+
+CREATE INDEX memory_affective_activation_decisions_agent
+        ON memory_affective_activation_decisions
+          (agent_id, enabled, policy_version, created_at DESC);
+
+CREATE UNIQUE INDEX memory_subject_attribution_proposals_id_agent
+        ON memory_subject_attribution_proposals (id, agent_id);
+
+CREATE INDEX memory_subject_attribution_proposals_review
+        ON memory_subject_attribution_proposals
+          (agent_id, review_state, created_at ASC);
+
+CREATE INDEX memory_subject_attribution_proposals_memory
+        ON memory_subject_attribution_proposals
+          (agent_id, memory_id, review_state, created_at DESC);
+
+CREATE INDEX memory_subject_attribution_proposal_evidence_source
+        ON memory_subject_attribution_proposal_evidence
+          (agent_id, source_id, proposal_id);
+
+CREATE UNIQUE INDEX memory_retrieval_contexts_id_agent
+        ON memory_retrieval_contexts (id, agent_id);
+
+CREATE INDEX memory_retrieval_contexts_memory
+        ON memory_retrieval_contexts
+          (agent_id, memory_id, created_at DESC, id DESC);
+
+CREATE UNIQUE INDEX memory_reward_observations_id_agent
+        ON memory_reward_observations (id, agent_id);
+
+CREATE INDEX memory_reward_observations_pending
+        ON memory_reward_observations (agent_id, status, observed_at ASC, id ASC);
+
+CREATE INDEX memory_reward_observations_usage
+        ON memory_reward_observations (agent_id, usage_request_id, observed_at ASC);
+
+CREATE INDEX memory_reward_analysis_runs_observation
+        ON memory_reward_analysis_runs (agent_id, observation_id, analyzer_role, created_at ASC);
+
+CREATE INDEX memory_reward_credit_proposals_review
+        ON memory_reward_credit_proposals (agent_id, status, created_at ASC, id ASC);
+
+CREATE INDEX memory_reward_credit_proposals_memory
+        ON memory_reward_credit_proposals (agent_id, memory_id, context_key, created_at DESC);
+
+CREATE UNIQUE INDEX memory_reward_credit_proposals_id_agent
+        ON memory_reward_credit_proposals (id, agent_id);
+
+CREATE INDEX memory_consolidation_state_agent
+        ON memory_consolidation_state (agent_id, updated_at DESC);
+
+CREATE INDEX memory_context_utility_state_agent
+        ON memory_context_utility_state (agent_id, context_key, updated_at DESC);
+
+CREATE INDEX memory_reward_path_credit_review
+        ON memory_reward_path_credit_proposals (agent_id, status, created_at ASC, id ASC);
+
+CREATE INDEX memory_reward_path_credit_edge
+        ON memory_reward_path_credit_proposals (agent_id, edge_id, context_key, created_at DESC);
+
+CREATE UNIQUE INDEX memory_reward_applications_id_agent
+        ON memory_reward_applications (id, agent_id);
+
+CREATE INDEX memory_reward_applications_agent
+        ON memory_reward_applications (agent_id, applied_at DESC);
+
+CREATE INDEX memory_reward_application_changes_application
         ON memory_reward_application_changes (agent_id, application_id, target_type, target_id);
-    `,
-  },
-];
+
+CREATE INDEX source_records_agent_world
+        ON source_records (agent_id, world_id, world_frame, occurred_at, recorded_at);
+
+CREATE INDEX memory_nodes_agent_world
+        ON memory_nodes (agent_id, world_id, world_frame, status, updated_at DESC);
+
+CREATE INDEX memory_input_batches_agent
+        ON memory_input_batches (agent_id, created_at DESC, id DESC);
+
+CREATE INDEX memory_recall_reactivation_state_agent
+        ON memory_recall_reactivation_state
+          (agent_id, policy_version, updated_at DESC);
+
+CREATE INDEX actor_entity_bindings_entity
+        ON actor_entity_bindings (agent_id, entity_id, actor_role, actor_key);
+
+CREATE INDEX relationships_agent_status
+        ON relationships (agent_id, status, updated_at DESC);
+
+CREATE INDEX relationships_agent_world
+        ON relationships (agent_id, world_id, world_frame, status);
+
+CREATE INDEX relationship_members_entity
+        ON relationship_members (agent_id, entity_id, relationship_id);
+
+CREATE INDEX memory_relationship_memberships_relationship
+        ON memory_relationship_memberships
+          (agent_id, relationship_id, membership_type, memory_id);
+
+CREATE INDEX memory_maintenance_tasks_pending
+        ON memory_maintenance_tasks
+          (agent_id, lane, status, available_at, priority DESC, created_at ASC);
+
+CREATE INDEX memory_maintenance_tasks_type
+        ON memory_maintenance_tasks
+          (agent_id, lane, task_type, status, created_at ASC);
+
+CREATE INDEX memory_input_batches_lease
+        ON memory_input_batches (agent_id, status, lease_expires_at, created_at);
+
+CREATE INDEX memory_consolidation_runs_claimable
+        ON memory_consolidation_runs
+          (agent_id, status, available_at, lease_expires_at, created_at ASC);
+
+CREATE INDEX memory_input_event_revisions_target
+        ON memory_input_event_revisions (agent_id, target_event_id, created_at DESC);
+
+CREATE INDEX source_records_lifecycle
+        ON source_records (agent_id, lifecycle, occurred_at, recorded_at);
+
+CREATE INDEX memory_ingestion_decisions_provisional
+        ON memory_ingestion_decisions
+          (agent_id, review_state, provisional_memory_id, created_at DESC);
+
+CREATE INDEX memory_maintenance_tasks_review
+        ON memory_maintenance_tasks
+          (agent_id, review_state, updated_at DESC, id DESC);
+
+CREATE INDEX memory_consolidation_runs_review
+        ON memory_consolidation_runs
+          (agent_id, review_state, updated_at DESC, id DESC);
+
+CREATE INDEX memory_input_events_pending
+        ON memory_input_events (agent_id, status, occurred_at ASC, external_id ASC);
+
+CREATE INDEX memory_input_events_batch
+        ON memory_input_events (agent_id, batch_id, status);
+
+CREATE INDEX memory_input_events_lifecycle
+        ON memory_input_events (agent_id, lifecycle, status, occurred_at ASC);
+
+CREATE INDEX memory_input_events_disposition
+        ON memory_input_events
+          (agent_id, processing_disposition, occurred_at ASC, external_id ASC);
+
+CREATE INDEX memory_input_events_product_source ON memory_input_events
+        (agent_id, json_extract(metadata_json, '$.eventSource.owner'),
+         json_extract(metadata_json, '$.eventSource.spaceId'), json_extract(metadata_json, '$.eventSource.commitSequence'));
+
+CREATE INDEX memory_input_events_experience_source ON memory_input_events(agent_id,json_extract(metadata_json,'$.eventSource.owner'),json_extract(metadata_json,'$.eventSource.experienceRef.experienceSequence'));
+
+CREATE INDEX memory_recall_reactivation_receipts_agent_time
+        ON memory_recall_reactivation_receipts(agent_id, created_at DESC);
+
+CREATE INDEX memory_fts_rows_memory ON memory_fts_rows(memory_id);
+
+CREATE INDEX memory_fts_rows_agent ON memory_fts_rows(agent_id);
+
+CREATE UNIQUE INDEX entities_id_agent ON entities(id, agent_id);
+
+CREATE INDEX entity_names_lookup ON entity_names(agent_id, name_key, kind, entity_id);
+
+CREATE INDEX memory_embeddings_content_reuse ON memory_embeddings(model, content_hash, memory_id);
+
+CREATE TRIGGER memory_input_events_erased_immutable BEFORE UPDATE ON memory_input_events
+        WHEN json_extract(OLD.metadata_json,'$.eventSourceErased')=1
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER source_records_erased_immutable BEFORE UPDATE ON source_records
+        WHEN json_extract(OLD.metadata_json,'$.eventSourceErased')=1
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_nodes_erased_immutable BEFORE UPDATE ON memory_nodes
+        WHEN json_extract(OLD.metadata_json,'$.eventSourceErased')=1
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_embeddings_erased_insert BEFORE INSERT ON memory_embeddings
+        WHEN EXISTS (SELECT 1 FROM memory_nodes WHERE id=NEW.memory_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_embeddings_erased_update BEFORE UPDATE ON memory_embeddings
+        WHEN EXISTS (SELECT 1 FROM memory_nodes WHERE id=NEW.memory_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_retrieval_contexts_erased_insert BEFORE INSERT ON memory_retrieval_contexts
+        WHEN EXISTS (SELECT 1 FROM memory_nodes WHERE id=NEW.memory_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_retrieval_contexts_erased_update BEFORE UPDATE ON memory_retrieval_contexts
+        WHEN EXISTS (SELECT 1 FROM memory_nodes WHERE id=NEW.memory_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_sources_erased_insert BEFORE INSERT ON memory_sources
+        WHEN EXISTS (SELECT 1 FROM memory_nodes WHERE id=NEW.memory_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        OR EXISTS (SELECT 1 FROM source_records WHERE id=NEW.source_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_sources_erased_update BEFORE UPDATE ON memory_sources
+        WHEN EXISTS (SELECT 1 FROM memory_nodes WHERE id=NEW.memory_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        OR EXISTS (SELECT 1 FROM source_records WHERE id=NEW.source_id AND json_extract(metadata_json,'$.eventSourceErased')=1)
+        BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_ERASED'); END;
+
+CREATE TRIGGER memory_input_events_cleared_insert BEFORE INSERT ON memory_input_events
+      WHEN json_extract(NEW.metadata_json,'$.eventSourceErased') IS NOT 1 AND EXISTS (
+        SELECT 1 FROM memory_event_source_scopes scope, json_each(scope.clears_json) cutoff
+        WHERE scope.agent_id=NEW.agent_id AND scope.owner=json_extract(NEW.metadata_json,'$.eventSource.owner')
+        AND json_extract(cutoff.value,'$.spaceId')=json_extract(NEW.metadata_json,'$.eventSource.spaceId')
+        AND json_extract(NEW.metadata_json,'$.eventSource.commitSequence')<=json_extract(cutoff.value,'$.throughSequence'))
+      BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_CLEARED'); END;
+
+CREATE TRIGGER memory_input_events_cleared_update BEFORE UPDATE ON memory_input_events
+      WHEN json_extract(NEW.metadata_json,'$.eventSourceErased') IS NOT 1 AND EXISTS (
+        SELECT 1 FROM memory_event_source_scopes scope, json_each(scope.clears_json) cutoff
+        WHERE scope.agent_id=NEW.agent_id AND scope.owner=json_extract(NEW.metadata_json,'$.eventSource.owner')
+        AND json_extract(cutoff.value,'$.spaceId')=json_extract(NEW.metadata_json,'$.eventSource.spaceId')
+        AND json_extract(NEW.metadata_json,'$.eventSource.commitSequence')<=json_extract(cutoff.value,'$.throughSequence'))
+      BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_CLEARED'); END;
+
+CREATE TRIGGER memory_input_events_experience_fence_insert BEFORE INSERT ON memory_input_events
+      WHEN json_extract(NEW.metadata_json,'$.eventSourceErased') IS NOT 1 AND json_extract(NEW.metadata_json,'$.eventSource.version')=2 AND EXISTS (
+        SELECT 1 FROM memory_event_source_scopes scope WHERE scope.agent_id=NEW.agent_id AND scope.owner=json_extract(NEW.metadata_json,'$.eventSource.owner')
+          AND (json_extract(scope.experience_scope_json,'$.agentGeneration')!=json_extract(NEW.metadata_json,'$.eventSource.agentGeneration')
+            OR json_extract(NEW.metadata_json,'$.eventSource.experienceRef.experienceSequence')<=json_extract(scope.experience_scope_json,'$.clearedThroughExperienceSequence')))
+      BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_CLEARED'); END;
+
+CREATE TRIGGER memory_input_events_experience_fence_update BEFORE UPDATE ON memory_input_events
+      WHEN json_extract(NEW.metadata_json,'$.eventSourceErased') IS NOT 1 AND json_extract(NEW.metadata_json,'$.eventSource.version')=2 AND EXISTS (
+        SELECT 1 FROM memory_event_source_scopes scope WHERE scope.agent_id=NEW.agent_id AND scope.owner=json_extract(NEW.metadata_json,'$.eventSource.owner')
+          AND (json_extract(scope.experience_scope_json,'$.agentGeneration')!=json_extract(NEW.metadata_json,'$.eventSource.agentGeneration')
+            OR json_extract(NEW.metadata_json,'$.eventSource.experienceRef.experienceSequence')<=json_extract(scope.experience_scope_json,'$.clearedThroughExperienceSequence')))
+      BEGIN SELECT RAISE(ABORT,'EVENT_SOURCE_CLEARED'); END;
+
+CREATE TRIGGER memory_lexical_text_invalidate AFTER UPDATE OF title,content ON memory_nodes
+        BEGIN UPDATE memory_fts_rows SET lexical_text=NULL WHERE memory_id=NEW.id; END;
+
+CREATE TRIGGER retrieval_revision_memory_nodes_insert AFTER INSERT ON memory_nodes
+          BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_nodes_update AFTER UPDATE ON memory_nodes
+          BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_nodes_delete AFTER DELETE ON memory_nodes
+          BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_embeddings_insert AFTER INSERT ON memory_embeddings
+          BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_embeddings_update AFTER UPDATE ON memory_embeddings
+          BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_embeddings_delete AFTER DELETE ON memory_embeddings
+          BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_entities_insert AFTER INSERT ON memory_entities
+        BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_entities_update AFTER UPDATE ON memory_entities
+        BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_memory_entities_delete AFTER DELETE ON memory_entities
+        BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+CREATE TRIGGER retrieval_revision_concept_names AFTER UPDATE OF canonical_name,aliases_json ON entities
+        WHEN NEW.kind='concept' AND (OLD.canonical_name<>NEW.canonical_name OR OLD.aliases_json<>NEW.aliases_json)
+        BEGIN UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='retrieval-revision'; END;
+
+INSERT INTO memory_meta (key, value) VALUES
+  ('retrieval-database-id', lower(hex(randomblob(16)))),
+  ('retrieval-revision', '0');

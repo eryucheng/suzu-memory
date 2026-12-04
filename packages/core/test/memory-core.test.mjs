@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DatabaseSync } from "node:sqlite";
 
 import {
   databaseInfo,
@@ -32,7 +31,7 @@ import {
   SCHEMA_VERSION,
   updateAssociationGraph,
 } from "../src/index.mjs";
-import { MIGRATIONS } from "../src/schema.mjs";
+import { createDatabaseAt } from "./schema-fixture.mjs";
 import { createHash } from "node:crypto";
 import { updateStructureAssociations } from '../src/association-graph.mjs';
 
@@ -76,10 +75,10 @@ test('optional context skips a standalone oversized candidate and stops at a ful
   assert.ok(probes.every(selected => !selected.includes('remaining')), 'A full packet keeps its relevance order.');
 });
 
-test('v59 refreshes only mismatched vectors and removes ambiguous identity terms from old indexes', () => {
+test('v59 reuses existing vectors and removes ambiguous identity terms from old indexes', () => {
   const filename = path.join(temporaryDirectory('suzu-embedding-v59-'), 'memory.db');
   const agentId = 'old-library';
-  const old = closeAfterTests(openMemoryDatabase(filename));
+  const old = closeAfterTests(createDatabaseAt(filename, 58));
   const prior = new MemoryRepository(old);
   const event = prior.upsertMemory({ id: 'stable', agentId, kind: 'event', layer: 'episodic',
     title: '参观美术馆', content: '下班后去看了美术馆的新展。' });
@@ -107,7 +106,6 @@ test('v59 refreshes only mismatched vectors and removes ambiguous identity terms
     contentHash: createHash('sha256').update('标题：二十八岁\n内容：林说自己二十八岁。\n检索标签：年龄 多大').digest('hex') });
   old.prepare("UPDATE memory_fts_rows SET lexical_text=lexical_text || '多大' WHERE memory_id=?").run(age.id);
   assert.ok(prior.searchShortLexical(agentId, ['多大']).some(hit => hit.id === age.id));
-  old.prepare('DELETE FROM schema_migrations WHERE version=59').run();
   old.close();
 
   const database = closeAfterTests(openMemoryDatabase(filename));
@@ -117,8 +115,8 @@ test('v59 refreshes only mismatched vectors and removes ambiguous identity terms
   assert.deepEqual(repository.searchShortLexical(agentId, ['多大']), []);
   assert.ok(repository.searchShortLexical(agentId, ['年龄']).some(hit => hit.id === age.id));
   const tasks = repository.listMaintenanceTasks(agentId, { taskTypes: ['memory-embedding'] });
-  assert.deepEqual(tasks.map(task => task.payload.memoryIds), [[age.id]]);
-  assert.equal(tasks[0].status, 'pending');
+  assert.deepEqual(tasks, []);
+  assert.ok(repository.listEmbeddings(agentId, 'v4', { memoryIds: [age.id] })[0]);
   assert.equal(repository.listEmbeddings(agentId, 'v4').find(vector => vector.memory_id === event.id)?.content_hash, stableHash);
   assert.equal(repository.listEmbeddings(agentId, 'v4', { memoryIds: [utterance.id] })[0]?.content_hash, legacyUtteranceHash);
   assert.notEqual(prepareMemoryEmbeddingDocument(repository, utterance).contentHash, legacyUtteranceHash);
@@ -126,15 +124,7 @@ test('v59 refreshes only mismatched vectors and removes ambiguous identity terms
 
 test('v52 relation migration preserves applied records and recovers scoped reasons and conditions', () => {
   const databasePath = path.join(temporaryDirectory('suzu-relations-v52-'), 'memory.db');
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT;');
-  for (const migration of MIGRATIONS.filter(item => item.version <= 52)) {
-    if (migration.apply) migration.apply(legacy); else legacy.exec(migration.sql);
-    legacy.prepare('INSERT INTO schema_migrations VALUES (?, ?, ?)').run(migration.version, migration.name, '2026-11-01T00:00:00Z');
-  }
-  legacy.exec(`PRAGMA foreign_keys=ON;
-    CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, agent_id UNINDEXED, title, content, tokenize='unicode61');
-    INSERT INTO memory_meta VALUES ('search_tokenizer', 'unicode61');`);
+  const legacy = closeAfterTests(createDatabaseAt(databasePath, 52));
   const prior = new MemoryRepository(legacy), agentId = 'shift-owner';
   const source = prior.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'schedule',
     content: 'Lin says night shifts disrupted practice, so she paused driving lessons for the two-month night-shift period.' });
@@ -176,7 +166,7 @@ test('v52 relation migration preserves applied records and recovers scoped reaso
 
 test('restores saved event continuity edges with current evidence during upgrade', () => {
   const databasePath = path.join(temporaryDirectory('suzu-continuity-upgrade-'), 'memory.db');
-  const old = closeAfterTests(openMemoryDatabase(databasePath));
+  const old = closeAfterTests(createDatabaseAt(databasePath, 54));
   const repository = new MemoryRepository(old), agentId = 'shift-owner';
   const rationale = '两条原话描述的是同一件事。';
   const cases = [];
@@ -212,7 +202,6 @@ test('restores saved event continuity edges with current evidence during upgrade
     cases.push({ pair, expected: mode === 'lost-source' ? repository.findEdge(pair) : confirmed,
       origin: repository.getMemory(fromMemoryId) });
   }
-  old.prepare('DELETE FROM schema_migrations WHERE name = ?').run('restore-event-continuity-evidence-edges');
   old.close();
 
   const upgraded = closeAfterTests(openMemoryDatabase(databasePath)), current = new MemoryRepository(upgraded);
@@ -229,7 +218,7 @@ test('restores saved event continuity edges with current evidence during upgrade
 
 test('upgrade transfers unfinished event continuation once and preserves settled decisions', () => {
   const databasePath = path.join(temporaryDirectory('suzu-continuity-queue-'), 'memory.db');
-  const old = closeAfterTests(openMemoryDatabase(databasePath)), agentId = 'owner';
+  const old = closeAfterTests(createDatabaseAt(databasePath, 55)), agentId = 'owner';
   const repository = new MemoryRepository(old);
   for (const id of ['started', 'finished']) {
     repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
@@ -240,7 +229,6 @@ test('upgrade transfers unfinished event continuation once and preserves settled
   const legacy = repository.enqueueMaintenanceTask({ agentId, lane: 'semantic', taskType: 'event-continuity',
     payload: { memoryIds: ['started', 'finished'] } });
   repository.claimMaintenanceTasks({ agentId, lane: 'semantic', taskTypes: ['event-continuity'], maximumTasks: 1, workerId: 'legacy' });
-  old.prepare('DELETE FROM schema_migrations WHERE version = 56').run();
   old.close();
 
   for (let open = 0; open < 2; open++) {
@@ -287,164 +275,6 @@ test("creates a versioned SQLite memory database with Chinese search", () => {
   );
   assert.equal(repository.search("agent-test", "面")[0].id, "breakfast");
   database.close();
-});
-
-test("upgrades schema v32 by adding an empty maintenance queue without rewriting data", () => {
-  const directory = temporaryDirectory("suzu-memory-v32-");
-  const databasePath = path.join(directory, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 32)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-04T00:00:00.000Z");
-  }
-  legacy.prepare(`
-    INSERT INTO memory_meta (key, value) VALUES ('migration-sentinel', 'preserved')
-  `).run();
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  assert.equal(
-    migrated.prepare("SELECT value FROM memory_meta WHERE key = 'migration-sentinel'").get().value,
-    "preserved",
-  );
-  assert.equal(
-    Number(migrated.prepare("SELECT COUNT(*) AS count FROM memory_maintenance_tasks").get().count),
-    0,
-  );
-  migrated.close();
-});
-
-test("upgrades schema v33 and makes an interrupted legacy input batch recoverable", () => {
-  const directory = temporaryDirectory("suzu-memory-v33-");
-  const databasePath = path.join(directory, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 33)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-04T00:00:00.000Z");
-  }
-  const legacyRepository = new MemoryRepository(legacy);
-  const inserted = legacyRepository.appendInputEvent({
-    agentId: "agent-test",
-    externalId: "legacy-interrupted-event",
-    protocolVersion: 1,
-    eventType: "conversation.turn",
-    actorRole: "user",
-    actorKey: "user",
-    worldId: "relationship",
-    worldFrame: "relational",
-    occurredAt: "2026-08-04T01:00:00.000Z",
-    knownAt: "2026-08-04T01:00:00.000Z",
-    recordedAt: "2026-08-04T01:00:00.000Z",
-    content: { text: "旧版本在领取后被关闭。" },
-  });
-  legacy.prepare(`
-    INSERT INTO memory_input_batches (
-      id, agent_id, status, input_hash, event_count, event_ids_json,
-      output_json, error_message, created_at, completed_at
-    ) VALUES (?, ?, 'processing', ?, 1, ?, '{}', '', ?, NULL)
-  `).run(
-    "legacy-batch",
-    "agent-test",
-    "0".repeat(64),
-    JSON.stringify([inserted.event.id]),
-    "2026-08-04T01:00:00.000Z",
-  );
-  legacy.prepare(`
-    UPDATE memory_input_events
-    SET status = 'processing', batch_id = 'legacy-batch'
-    WHERE id = ?
-  `).run(inserted.event.id);
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  const repository = new MemoryRepository(migrated);
-  const claimed = repository.claimPendingInputEvents("agent-test", {
-    workerId: "new-worker",
-    createdAt: "2026-08-04T01:01:00.000Z",
-  });
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  assert.equal(repository.getInputBatch("agent-test", "legacy-batch").status, "failed");
-  assert.equal(claimed.events.length, 1);
-  assert.equal(claimed.batch.lease_owner, "new-worker");
-  migrated.close();
-});
-
-test("upgrades schema v35 with recoverable consolidation leases and active event lifecycles", () => {
-  const directory = temporaryDirectory("suzu-memory-v35-");
-  const databasePath = path.join(directory, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 35)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-04T00:00:00.000Z");
-  }
-  const legacyRepository = new MemoryRepository(legacy);
-  legacy.prepare(`
-    INSERT INTO memory_consolidation_runs (
-      id, agent_id, policy_version, trigger_ids_json, candidate_ids_json,
-      candidate_reasons_json, graph_edge_ids_json, input_hash, status,
-      metadata_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '[]', '{}', '[]', ?, 'running', '{}', ?, ?)
-  `).run(
-    "legacy-running-consolidation",
-    "agent-test",
-    "legacy-policy",
-    JSON.stringify(["legacy-trigger"]),
-    "1".repeat(64),
-    "2026-08-04T01:00:00.000Z",
-    "2026-08-04T01:00:00.000Z",
-  );
-  const legacyEvent = legacyRepository.appendInputEvent({
-    agentId: "agent-test",
-    externalId: "legacy-active-event",
-    eventType: "conversation.turn",
-    actorRole: "user",
-    actorKey: "user",
-    occurredAt: "2026-08-04T01:00:00.000Z",
-    content: { text: "迁移前事件。" },
-  });
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  const repository = new MemoryRepository(migrated);
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  const recovered = repository.listClaimableConsolidationRuns("agent-test", {
-    now: "2026-08-04T01:01:00.000Z",
-  });
-  assert.equal(recovered.length, 1);
-  assert.equal(recovered[0].id, "legacy-running-consolidation");
-  assert.equal(
-    repository.getInputEvent("agent-test", legacyEvent.event.id).lifecycle,
-    "active",
-  );
-  migrated.close();
 });
 
 test("keeps generated retrieval context versioned, searchable, and separate from memory truth", () => {
@@ -2516,433 +2346,6 @@ test("resolves entity aliases without merging ambiguous names", () => {
   database.close();
 });
 
-test("migrates a schema v3 database without guessing missing identity", () => {
-  const root = temporaryDirectory("suzu-memory-schema-v3-");
-  const databasePath = path.join(root, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 3)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at)
-      VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-07-31T00:00:00.000Z");
-  }
-  legacy.prepare(`
-    INSERT INTO memory_nodes (
-      id, agent_id, kind, layer, title, content,
-      recorded_at, status, confidence, importance, perspective,
-      metadata_json, created_at, updated_at,
-      subject_role, subject_key, canonical_key, reality,
-      evidence_mode, temporal_state, revision_action
-    ) VALUES (?, ?, ?, ?, '', ?, ?, 'active', 1, 0.5, '', '{}', ?, ?, ?, ?, '', 'real', 'imported', 'historical', 'add')
-  `).run(
-    "legacy-user-fact",
-    "agent-test",
-    "event",
-    "episodic",
-    "用户去过科技馆。",
-    "2026-07-04T04:00:00.000Z",
-    "2026-07-04T04:00:00.000Z",
-    "2026-07-04T04:00:00.000Z",
-    "user",
-    "user",
-  );
-  legacy.prepare(`
-    INSERT INTO memory_nodes (
-      id, agent_id, kind, layer, title, content,
-      recorded_at, status, confidence, importance, perspective,
-      metadata_json, created_at, updated_at,
-      subject_role, subject_key, canonical_key, reality,
-      evidence_mode, temporal_state, revision_action
-    ) VALUES (?, ?, ?, ?, '', ?, ?, 'active', 1, 0.5, '', '{}', ?, ?, 'unknown', '', '', 'real', 'imported', 'historical', 'add')
-  `).run(
-    "legacy-unknown-event",
-    "agent-test",
-    "event",
-    "episodic",
-    "主体无法确定的旧事件。",
-    "2026-07-05T04:00:00.000Z",
-    "2026-07-05T04:00:00.000Z",
-    "2026-07-05T04:00:00.000Z",
-  );
-  legacy.prepare(`
-    INSERT INTO source_records (
-      id, agent_id, source_kind, source_locator, external_id,
-      occurred_at, recorded_at, speaker, content, content_hash,
-      metadata_json, created_at
-    ) VALUES (?, ?, 'conversation', '', ?, ?, ?, ?, ?, ?, '{}', ?)
-  `).run(
-    "legacy-source-user-utterance",
-    "agent-test",
-    "legacy-message-1",
-    "2026-07-06T04:00:00.000Z",
-    "2026-07-06T04:05:00.000Z",
-    "User",
-    "我刚刚去了科技馆。",
-    "legacy-content-hash",
-    "2026-07-06T04:05:00.000Z",
-  );
-  legacy.prepare(`
-    INSERT INTO memory_nodes (
-      id, agent_id, kind, layer, title, content,
-      recorded_at, status, confidence, importance, perspective,
-      metadata_json, created_at, updated_at,
-      subject_role, subject_key, canonical_key, reality,
-      evidence_mode, temporal_state, revision_action
-    ) VALUES (?, ?, 'utterance', 'episodic', '', ?, ?, 'active', 1, 0.5, '', '{}', ?, ?, 'user', 'user', '', 'real', 'explicit', 'historical', 'add')
-  `).run(
-    "legacy-user-utterance",
-    "agent-test",
-    "我刚刚去了科技馆。",
-    "2026-07-06T04:05:00.000Z",
-    "2026-07-06T04:05:00.000Z",
-    "2026-07-06T04:05:00.000Z",
-  );
-  legacy.prepare(`
-    INSERT INTO memory_sources (memory_id, source_id, relation, created_at)
-    VALUES (?, ?, 'verbatim', ?)
-  `).run(
-    "legacy-user-utterance",
-    "legacy-source-user-utterance",
-    "2026-07-06T04:05:00.000Z",
-  );
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  assert.equal(
-    migrated.prepare("SELECT known_at FROM memory_nodes WHERE id = 'legacy-user-fact'").get().known_at,
-    "2026-07-04T04:00:00.000Z",
-  );
-  assert.equal(
-    Number(migrated.prepare(`
-      SELECT COUNT(*) AS count FROM memory_actor_roles
-      WHERE memory_id = 'legacy-user-fact' AND role = 'subject'
-        AND actor_role = 'user' AND actor_key = 'user'
-    `).get().count),
-    1,
-  );
-  assert.equal(
-    Number(migrated.prepare(`
-      SELECT COUNT(*) AS count FROM memory_actor_roles
-      WHERE memory_id = 'legacy-unknown-event'
-    `).get().count),
-    0,
-  );
-  assert.equal(
-    migrated.prepare(`
-      SELECT known_at FROM source_records
-      WHERE id = 'legacy-source-user-utterance'
-    `).get().known_at,
-    "2026-07-06T04:00:00.000Z",
-  );
-  assert.equal(
-    Number(migrated.prepare(`
-      SELECT COUNT(*) AS count FROM memory_actor_roles
-      WHERE memory_id = 'legacy-user-utterance' AND role = 'speaker'
-        AND actor_role = 'user' AND actor_key = 'user'
-    `).get().count),
-    1,
-  );
-  const migratedEvidence = migrated.prepare(`
-    SELECT authority, source_trust, evidence_strength
-    FROM memory_sources
-    WHERE memory_id = 'legacy-user-utterance'
-      AND source_id = 'legacy-source-user-utterance'
-      AND relation = 'verbatim'
-  `).get();
-  assert.equal(migratedEvidence.authority, "verbatim_record");
-  assert.equal(migratedEvidence.source_trust, 1);
-  assert.equal(migratedEvidence.evidence_strength, 1);
-  migrated.close();
-});
-
-test("upgrades an existing schema v5 review queue without losing pending decisions", () => {
-  const root = temporaryDirectory("suzu-memory-schema-v5-");
-  const databasePath = path.join(root, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 5)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at)
-      VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-01T00:00:00.000Z");
-  }
-  legacy.prepare(`
-    INSERT INTO memory_ingestion_decisions (
-      id, agent_id, batch_id, candidate_index, decision,
-      result_status, review_state, reason_codes_json,
-      candidate_json, source_refs_json, memory_id,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, 0, 'review', 'review', 'pending', ?, ?, ?, NULL, ?, ?)
-  `).run(
-    "legacy-review",
-    "agent-test",
-    "legacy-batch",
-    '["unknown-subject"]',
-    '{"kind":"event"}',
-    '["M0001"]',
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-  );
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  const decision = new MemoryRepository(migrated)
-    .getIngestionDecision("agent-test", "legacy-review");
-  assert.equal(decision.review_state, "pending");
-  assert.deepEqual(decision.reasonCodes, ["unknown-subject"]);
-  assert.deepEqual(decision.sourceIds, []);
-  assert.deepEqual(decision.resolvedCandidate, {});
-  assert.equal(decision.resolved_at, null);
-  migrated.close();
-});
-
-test("upgrades schema v10 shadow audits without treating incomplete legacy rows as applicable", () => {
-  const root = temporaryDirectory("suzu-memory-schema-v10-");
-  const databasePath = path.join(root, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec("PRAGMA foreign_keys = ON");
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 10)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at)
-      VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-02T00:00:00.000Z");
-  }
-  legacy.prepare(`
-    INSERT INTO memory_nodes (
-      id, agent_id, kind, layer, content, recorded_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    "legacy-shadow-memory",
-    "agent-test",
-    "event",
-    "episodic",
-    "旧版影子候选。",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-  );
-  const inputHash = createHash("sha256").update("legacy-shadow-input").digest("hex");
-  legacy.prepare(`
-    INSERT INTO memory_plasticity_shadow_runs (
-      id, agent_id, policy_version, observation_window_id,
-      window_start, window_end, input_hash, candidate_count,
-      metadata_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, '{}', ?)
-  `).run(
-    "legacy-shadow-run",
-    "agent-test",
-    "legacy-combined-policy",
-    "legacy-window",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-02T00:00:00.000Z",
-    inputHash,
-    "2026-08-02T00:05:00.000Z",
-  );
-  legacy.prepare(`
-    INSERT INTO memory_plasticity_shadow_changes (
-      id, run_id, agent_id, target_type, target_id, learning_target,
-      intent_view, evidence_class, evidence_tier, candidate_direction,
-      current_value, decayed_value, positive_step, negative_step,
-      proposed_value, blocked, block_reason, evidence_json, created_at
-    ) VALUES (?, ?, ?, 'memory', ?, 'accessibility', '', ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '{}', ?)
-  `).run(
-    "legacy-shadow-change",
-    "legacy-shadow-run",
-    "agent-test",
-    "legacy-shadow-memory",
-    "exposure-only",
-    "weak",
-    "increase",
-    0.5,
-    0.49,
-    0.01,
-    0,
-    0.5,
-    "2026-08-02T00:05:00.000Z",
-  );
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  const repository = new MemoryRepository(migrated);
-  const run = repository.getPlasticityShadowRun("agent-test", "legacy-shadow-run");
-  assert.equal(run.changes[0].targetPolicyVersion, "");
-  assert.equal(run.changes[0].baseState.exists, false);
-  assert.throws(() => repository.applyPlasticityShadowRun({
-    agentId: "agent-test",
-    runId: run.id,
-    expectedInputHash: inputHash,
-    actor: "human:test",
-    appliedAt: "2026-08-02T00:10:00.000Z",
-  }), /no target policy version/u);
-  assert.equal(repository.listPlasticityApplications("agent-test").length, 0);
-  migrated.close();
-});
-
-test("upgrades schema v16 without guessing state families from legacy content", () => {
-  const root = temporaryDirectory("suzu-memory-schema-v16-");
-  const databasePath = path.join(root, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec("PRAGMA foreign_keys = ON");
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 16)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at)
-      VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-02T00:00:00.000Z");
-  }
-  const insertLegacyNode = legacy.prepare(`
-    INSERT INTO memory_nodes (
-      id, agent_id, kind, layer, content, recorded_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertLegacyNode.run(
-    "legacy-event-with-preference-word",
-    "agent-test",
-    "event",
-    "episodic",
-    "用户说过自己喜欢围棋，但这仍然只是一条旧事件。",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-  );
-  insertLegacyNode.run(
-    "legacy-stateful-fact",
-    "agent-test",
-    "fact",
-    "semantic",
-    "用户会写 Node.js 脚本。",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-    "2026-08-01T00:00:00.000Z",
-  );
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  const repository = new MemoryRepository(migrated);
-  const event = repository.getMemory("legacy-event-with-preference-word");
-  const stateful = repository.getMemory("legacy-stateful-fact");
-  assert.equal(event.state_family, "not_applicable");
-  assert.equal(event.state_phase, "not_applicable");
-  assert.equal(stateful.state_family, "unspecified");
-  assert.equal(stateful.state_phase, "unspecified");
-  migrated.close();
-});
-
-test("upgrades schema v18 with deterministic root scopes and preserves pending proposals", () => {
-  const root = temporaryDirectory("suzu-memory-schema-v18-");
-  const databasePath = path.join(root, "memory.db");
-  const legacy = closeAfterTests(new DatabaseSync(databasePath));
-  legacy.exec("PRAGMA foreign_keys = ON");
-  legacy.exec(`
-    CREATE TABLE schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    ) STRICT;
-  `);
-  for (const migration of MIGRATIONS.filter((item) => item.version <= 18)) {
-    legacy.exec(migration.sql);
-    legacy.prepare(`
-      INSERT INTO schema_migrations (version, name, applied_at)
-      VALUES (?, ?, ?)
-    `).run(migration.version, migration.name, "2026-08-02T00:00:00.000Z");
-  }
-  const insertNode = legacy.prepare(`
-    INSERT INTO memory_nodes (
-      id, agent_id, kind, layer, content, recorded_at, created_at, updated_at,
-      subject_role, subject_key, canonical_key, representation_layer,
-      state_family, state_phase, temporal_state
-    ) VALUES (?, 'agent-test', ?, ?, ?, '2026-08-02T00:00:00.000Z',
-      '2026-08-02T00:00:00.000Z', '2026-08-02T00:00:00.000Z',
-      ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertNode.run(
-    "v18-event",
-    "event",
-    "episodic",
-    "一条普通事件。",
-    "user",
-    "user",
-    "",
-    "unspecified",
-    "not_applicable",
-    "not_applicable",
-    "historical",
-  );
-  insertNode.run(
-    "v18-reported-belief",
-    "belief_state",
-    "semantic",
-    "用户报告自己喜欢安静的雨天。",
-    "user",
-    "user",
-    "user:belief:rain",
-    "reported",
-    "belief",
-    "active",
-    "current",
-  );
-  legacy.prepare(`
-    INSERT INTO memory_reported_state_proposals (
-      id, agent_id, state_family, subject_role, subject_key, canonical_key,
-      action, previous_memory_id, proposed_kind, state_phase, temporal_state,
-      draft_json, review_version, input_hash, proposal_hash, metadata_json,
-      created_at, updated_at
-    ) VALUES (
-      'v18-pending', 'agent-test', 'belief', 'user', 'user', 'user:belief:rain',
-      'reinforce', 'v18-reported-belief', 'belief_state', 'active', 'current',
-      '{}', 'legacy-review-v1', 'legacy-input', 'legacy-proposal', '{}',
-      '2026-08-02T00:00:00.000Z', '2026-08-02T00:00:00.000Z'
-    )
-  `).run();
-  legacy.close();
-
-  const migrated = closeAfterTests(openMemoryDatabase(databasePath));
-  assert.equal(databaseInfo(migrated).schemaVersion, SCHEMA_VERSION);
-  const repository = new MemoryRepository(migrated);
-  assert.equal(repository.getMemory("v18-event").state_scope_key, "not_applicable");
-  assert.equal(repository.getMemory("v18-reported-belief").state_scope_key, "root");
-  const proposal = repository.getReportedStateProposal("agent-test", "v18-pending");
-  assert.equal(proposal.targetScopeKey, "root");
-  assert.equal(proposal.proposedScopeKey, "root");
-  assert.equal(proposal.review_state, "pending");
-  migrated.close();
-});
-
 test("expands a typed memory graph without crossing Agent boundaries", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
@@ -4320,51 +3723,18 @@ test("promotes the primary user and Agent to stable actor entities above their m
   database.close();
 });
 
-test('entity migration preserves actor, relationship and memory IDs while allowing homonyms', () => {
-  const databasePath = path.join(temporaryDirectory('entity-migration-'), 'memory.db');
-  let database = openMemoryDatabase(databasePath);
-  let repository = new MemoryRepository(database);
-  const structure = ensureCompanionRelationshipStructure({ repository, agentId: 'migration-agent',
-    primaryUserId: 'human', primaryUserName: 'Paris', companionId: 'migration-agent', companionName: 'Suzu' });
-  repository.upsertMemory({ id: 'visit', agentId: 'migration-agent', kind: 'event', layer: 'episodic', content: 'Visited Paris.' });
-  const city = repository.upsertEntity({ id: 'original-city', agentId: 'migration-agent', kind: 'place', canonicalName: 'Paris', aliases: ['巴黎'] });
-  repository.linkMemoryEntity({ memoryId: 'visit', entityId: city.id });
-  // Reconstruct the exact v48 entity table around real foreign-key consumers.
-  database.exec(`PRAGMA foreign_keys=OFF;
-    DROP TABLE entity_names;
-    CREATE TABLE legacy_entities(id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,kind TEXT NOT NULL,
-      canonical_name TEXT NOT NULL,aliases_json TEXT NOT NULL DEFAULT '[]',metadata_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(agent_id,kind,canonical_name)) STRICT;
-    INSERT INTO legacy_entities SELECT * FROM entities;
-    DROP TABLE entities; ALTER TABLE legacy_entities RENAME TO entities;
-    CREATE UNIQUE INDEX entities_id_agent ON entities(id,agent_id);
-    DELETE FROM schema_migrations WHERE version=49; PRAGMA foreign_keys=ON;`);
-  database.close();
-  database = closeAfterTests(openMemoryDatabase(databasePath));
-  repository = new MemoryRepository(database);
-  assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
-  assert.equal(repository.getActorEntityBinding({ agentId: 'migration-agent', actorRole: 'user', actorKey: 'human' }).entity_id, structure.user.id);
-  assert.equal(repository.listRelationships('migration-agent')[0].members.length, 2);
-  assert.equal(repository.listMemoryEntities('visit')[0].id, city.id);
-  assert.equal(repository.findEntitiesByName({ agentId: 'migration-agent', kind: 'place', name: '巴黎' })[0].id, city.id);
-  const homonym = repository.upsertEntity({ id: 'another-city', agentId: 'migration-agent', kind: 'place', canonicalName: 'Paris' });
-  assert.notEqual(homonym.id, city.id);
-  assert.equal(repository.findEntitiesByName({ agentId: 'migration-agent', name: 'Paris' }).length, 3);
-  assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
-});
-
 test('entity lookup deduplicates aliases and rolls back cross-agent links', () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
   const repository = new MemoryRepository(database);
   repository.upsertEntity({ id: 'city', agentId: 'a', kind: 'place', canonicalName: 'Paris', aliases: ['巴黎'] });
   repository.upsertEntity({ id: 'person', agentId: 'a', kind: 'person', canonicalName: 'Paris' });
+  repository.upsertEntity({ id: 'second-city', agentId: 'a', kind: 'place', canonicalName: 'Paris' });
   repository.upsertEntity({ id: 'foreign', agentId: 'b', kind: 'place', canonicalName: 'Paris' });
-  assert.deepEqual(new Set(repository.findEntitiesByNames({ agentId: 'a', names: ['Paris', '巴黎', 'Paris'] }).map(entity => entity.id)), new Set(['city', 'person']));
+  assert.deepEqual(new Set(repository.findEntitiesByNames({ agentId: 'a', names: ['Paris', '巴黎', 'Paris'] }).map(entity => entity.id)), new Set(['city', 'person', 'second-city']));
   repository.upsertMemory({ id: 'event', agentId: 'a', kind: 'event', layer: 'episodic', content: 'Visited Paris.' });
   assert.throws(() => repository.linkMemoryEntities({ memoryId: 'event', entityIds: ['city', 'foreign'] }), /same Agent/);
   assert.deepEqual(repository.listMemoryEntities('event'), []);
 });
-
 
 test('declined transaction results roll back nested entity changes while the outer operation continues', () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
@@ -4400,7 +3770,6 @@ test('a failed database commit rolls back and permits the next independent write
   assert.equal(repository.findEntitiesByName({ agentId: 'a', name: 'Paris' })[0].id, 'valid');
   assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
 });
-
 
 test("automatic graph creation and cleanup isolate reality within the existing exact world scope", () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));

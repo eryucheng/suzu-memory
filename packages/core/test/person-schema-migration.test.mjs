@@ -8,7 +8,8 @@ import test from 'node:test';
 import { importDatabaseAsAgent } from '../../service/src/database-backup.mjs';
 import { databaseInfo, expectedStructureSummary, listPersonFacts, MemoryRepository, openMemoryDatabase,
   organizationInputIsCurrent, readOrganizationInput, searchPersonLexical, sqliteFilePath } from '../src/index.mjs';
-import { MIGRATIONS, SCHEMA_VERSION } from '../src/schema.mjs';
+import { SCHEMA_VERSION } from '../src/schema.mjs';
+import { createDatabaseAt } from './schema-fixture.mjs';
 import { linkPersonObservation, recordPersonObservation } from './person-evidence-fixture.mjs';
 import { PERSON_FACT_AFFIRMATION_KEY } from '../src/person-storage.mjs';
 
@@ -22,23 +23,6 @@ function temporary(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-person-schema-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   return directory;
-}
-
-function legacyDatabase(filename, version) {
-  const database = new DatabaseSync(sqliteFilePath(filename));
-  database.exec('PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)');
-  for (const migration of MIGRATIONS.filter(item => item.version <= version)) {
-    if (migration.foreignKeysOff) database.exec('PRAGMA foreign_keys=OFF');
-    database.exec('BEGIN IMMEDIATE');
-    if (migration.apply) migration.apply(database);
-    else database.exec(migration.sql);
-    database.prepare("INSERT INTO schema_migrations VALUES (?, ?, '2026-10-01T00:00:00Z')").run(migration.version, migration.name);
-    database.exec('COMMIT');
-    if (migration.foreignKeysOff) database.exec('PRAGMA foreign_keys=ON');
-  }
-  database.exec(`CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, agent_id UNINDEXED, title, content, tokenize='unicode61');
-    INSERT INTO memory_meta VALUES ('search_tokenizer', 'unicode61')`);
-  return database;
 }
 
 function archiveWords(repository, source) {
@@ -94,7 +78,7 @@ function seedLegacy(database) {
 
 for (const version of [56, 64, 66]) test(`genuine schema v${version} to v67 preserves vector tuples and outstanding embedding tasks`, t => {
   const filename = path.join(temporary(t), 'legacy.db');
-  const old = legacyDatabase(filename, version);
+  const old = createDatabaseAt(filename, version);
   const fixture = seedLegacy(old);
   const before = vectorRows(old), oldTasks = tasks(old);
   const beforeRevisions = version === 66 ? cacheRevisions(old) : null;
@@ -145,7 +129,7 @@ for (const version of [56, 64, 66]) test(`genuine schema v${version} to v67 pres
 
 test('v67 separates normalized literal numbers, product positions and changed decision evidence from typed references', t => {
   const filename = path.join(temporary(t), 'legacy-positions.db');
-  const database = legacyDatabase(filename, 66);
+  const database = createDatabaseAt(filename, 66);
   const repository = new MemoryRepository(database);
   const { holder } = seedLegacy(database);
   const create = (id, content, words) => {
@@ -192,7 +176,7 @@ test('v67 separates normalized literal numbers, product positions and changed de
 
 test('a verified v1 summary snapshot with the same hash becomes v2 and sees later typed ranges', t => {
   const filename = path.join(temporary(t), 'legacy-input.db');
-  const database = legacyDatabase(filename, 66);
+  const database = createDatabaseAt(filename, 66);
   const repository = new MemoryRepository(database);
   const member = { agentId, id: 'member-without-identity', kind: 'event', layer: 'episodic', content: '人物在冲洗胶卷。' };
   repository.upsertMemory(member);
@@ -219,7 +203,7 @@ test('a verified v1 summary snapshot with the same hash becomes v2 and sees late
 
 test('failed v67 work rolls back the schema, evidence rows, and unchanged vectors', t => {
   const filename = path.join(temporary(t), 'rollback.db');
-  const database = legacyDatabase(filename, 66);
+  const database = createDatabaseAt(filename, 66);
   seedLegacy(database);
   const before = vectorRows(database);
   database.exec(`CREATE TRIGGER fail_v67 BEFORE INSERT ON memory_meta WHEN NEW.key='person-migration-v67'
@@ -240,7 +224,7 @@ test('failed v67 work rolls back the schema, evidence rows, and unchanged vector
 test('a v66 observation without a source version cannot attest equivalence after a v67 source edit', t => {
   const filename = path.join(temporary(t), 'unversioned-observation.sqlite');
   const subject = { agentId, stateFamily: 'relationship', subjectRole: 'user', subjectKey: 'reader', canonicalKey: 'sister-equivalence' };
-  const legacy = legacyDatabase(filename, 66);
+  const legacy = createDatabaseAt(filename, 66);
   let source, observation, draft;
   try {
     const repository = new MemoryRepository(legacy);
@@ -332,7 +316,7 @@ test('reopening an earlier v67 restores indexed actor binding and rechecks equiv
 test('rebinds typed spans, facts and people FTS without collisions in an imported database', t => {
   const root = temporary(t);
   const sourcePath = path.join(root, 'before-import.db');
-  const old = legacyDatabase(sourcePath, 66);
+  const old = createDatabaseAt(sourcePath, 66);
   const fixture = seedLegacy(old);
   old.close();
   const upgraded = openMemoryDatabase(sourcePath);
