@@ -134,6 +134,10 @@ export function readStateJudgmentResults(stateFamily, output, tasks) {
   return inspectStateJudgmentResults(stateFamily, output, tasks).results;
 }
 
+export const hasStateJudgmentResults = output => output != null && typeof output === 'object'
+  && !Array.isArray(output) && Array.isArray(output.results);
+export const STATE_JUDGMENT_CONTAINER_FAILURE = 'malformed-results-container';
+
 export function inspectStateJudgmentResults(stateFamily, output, tasks) {
   const general = stateFamily === GENERAL_STATE_JUDGMENT_LANE;
   const schema = stateJudgmentSchema(stateFamily)?.properties.results.items;
@@ -141,18 +145,23 @@ export function inspectStateJudgmentResults(stateFamily, output, tasks) {
   const allowed = new Map(general ? tasks.map(({ taskId, family }) => [taskId, generalResultSchemas[family]])
     : tasks.map(taskId => [taskId, schema]));
   const results = new Map();
-  const seen = new Set(), invalid = new Set(), duplicates = new Set();
-  if (output && Array.isArray(output.results)) for (const result of output.results) {
+  const validTaskIds = [], missingTaskIds = [], invalidTaskIds = [], duplicateTaskIds = [];
+  const malformedContainer = !hasStateJudgmentResults(output);
+  const seen = new Map(), duplicates = new Set();
+  if (!malformedContainer) for (const result of output.results) {
     const taskId = result?.taskId;
-    const expected = allowed.get(taskId);
-    if (!expected) continue;
-    if (seen.has(taskId)) {
-      duplicates.add(taskId);
-      results.delete(taskId);
-    } else if (conforms(result, expected)) results.set(taskId, result);
-    else invalid.add(taskId);
-    seen.add(taskId);
+    if (!allowed.has(taskId)) continue;
+    if (seen.has(taskId)) duplicates.add(taskId);
+    else seen.set(taskId, result);
   }
-  return { results, validTaskIds: [...results.keys()], missingTaskIds: [...allowed.keys()].filter(id => !seen.has(id)),
-    invalidTaskIds: [...invalid], duplicateTaskIds: [...duplicates] };
+  if (!malformedContainer) for (const [taskId, expected] of allowed) {
+    if (duplicates.has(taskId)) duplicateTaskIds.push(taskId);
+    else if (!seen.has(taskId)) missingTaskIds.push(taskId);
+    else if (!expected || !conforms(seen.get(taskId), expected)) invalidTaskIds.push(taskId);
+    else {
+      results.set(taskId, seen.get(taskId));
+      validTaskIds.push(taskId);
+    }
+  }
+  return { results, malformedContainer, validTaskIds, missingTaskIds, invalidTaskIds, duplicateTaskIds };
 }

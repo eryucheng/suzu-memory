@@ -80,8 +80,13 @@ function resolveTaskParser(request) {
       || new Set(children.map(task => task.stateAnalysisRequestId)).size !== children.length) {
       throw invalid('State judgment requires its registered lane contract and distinct tasks.');
     }
-    const declarations = general ? children : taskIds;
-    return output => ({ results: [...analysis.readStateJudgmentResults(request.stateFamily, output, declarations).values()] });
+    return output => {
+      if (!analysis.hasStateJudgmentResults(output)) {
+        throw Object.assign(invalid('State judgment requires an object with a results array.'),
+          { retryReason: analysis.STATE_JUDGMENT_CONTAINER_FAILURE });
+      }
+      return { results: output.results };
+    };
   }
   const task = tasks.get(request?.schemaName);
   if (task) {

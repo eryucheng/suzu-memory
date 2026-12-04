@@ -32,6 +32,7 @@ function setupRequest({
   targetSpec = {},
   eventFields = {},
   sourceMetadata = {},
+  requestMetadata = {},
   hasSpeakerRole = true,
   content = `我一直很喜欢${targetLabel}，这个可以记住。`,
   personSpans = [],
@@ -95,7 +96,7 @@ function setupRequest({
     evidenceMode,
     memoryIds: [memory.id, ...additionalEvidence.map(item => item.memory.id)],
     sourceIds: [source.id, ...additionalEvidence.map(item => item.source.id)],
-    metadata: { subjectName: "用户" },
+    metadata: { subjectName: "用户", ...requestMetadata },
     createdAt,
   });
   const kindByFamily = {
@@ -645,7 +646,7 @@ test('six saved preferences retain their comparison slots when stronger lexical 
   }
 });
 
-test('invalid, duplicate and missing task IDs retry in isolation and are classified in physical receipts', async t => {
+for (const reverse of [false, true]) test(`validated host output preserves the four task buckets (reverse=${reverse})`, async t => {
   const root=setupRequest({stateFamily:'belief',targetSpec: roleTargets.belief,batchId:'fault'});
   t.after(()=>root.database.close());
   const goal = add(root,{stateFamily:'goal',suffix:'2',batchId:'fault'});
@@ -658,23 +659,20 @@ test('invalid, duplicate and missing task IDs retry in isolation and are classif
       const good = stateJudgmentFixture(call);
       assertMemoryTaskRequest(call);
       if (calls.length === 1) {
-        for (const [family, corrupt] of [
-          ['goal', result => { result.observations[0].phase = 'ongoing'; }],
-          ['goal', result => { result.family = 'condition'; }],
-          ['belief', result => { result.observations[0].intent = 'plan'; }],
-        ]) {
-          const copy = structuredClone(good.output);
-          const target = copy.results.find(result => result.family === family);
-          corrupt(target);
-          assert.deepEqual(validateMemoryTaskOutput(call, copy).results, copy.results.filter(result => result !== target));
-        }
         const bad = good.output.results.find(result => result.family === 'goal');
         delete bad.observations[0].phase;
-        good.output.results = good.output.results.filter(result => result.family !== 'habit');
-        good.output.results.push(good.output.results.find(result => result.family === 'condition'));
-        assert.deepEqual(validateMemoryTaskOutput(call, good.output).results.map(result => result.family), ['belief']);
+        const duplicate = good.output.results.find(result => result.family === 'condition');
+        good.output.results = good.output.results.filter(result => result.family !== 'habit').flatMap(result =>
+          result === duplicate ? [{ ...duplicate, observations: [{ ...duplicate.observations[0], intent: 'plan' }] }, duplicate] : [result]);
+        good.output.results.push({ ...duplicate, taskId: 't99' }, null);
+        if (reverse) good.output.results.reverse();
+      } else {
+        assert.equal(root.repository.getStateAnalysisRequest(agentId, root.request.id).status, 'completed');
       }
-      return {...good,requestId:'call-'+calls.length,usage:{prompt_tokens:32}};
+      const validated = validateMemoryTaskOutput(call, { ...good.output, unused: true });
+      assert.deepEqual(validated, good.output);
+      return { ...good, output: JSON.parse(JSON.stringify(validated)), requestId: 'call-'+calls.length,
+        usage: { prompt_tokens: 32 } };
     }}));
   assert.equal(calls[0].length, 4);
   assert.ok(calls.slice(1).every(items => items.length === 1));
@@ -693,6 +691,94 @@ test('invalid, duplicate and missing task IDs retry in isolation and are classif
     ['duplicate-task-id', 'invalid-task-result', 'missing-task-id']);
   assert.deepEqual(result.results.map(item=>item.automaticRetries),[0,1,1,1]);
   assert.ok(result.results.every(item=>item.proposal?.resultMemoryId));
+});
+
+for (const throughHost of [false, true]) test(`a malformed container splits once with its own charge and cause (host=${throughHost})`, async t => {
+  const root = setupRequest({ stateFamily: 'goal', batchId: 'bad-container' });
+  t.after(() => root.database.close());
+  const sibling = add(root, { stateFamily: 'habit', batchId: root.request.batch_id, suffix: '2' });
+  const calls = [], charges = [];
+  const run = await withUsageRecorder(event => charges.push(event), () => processPendingStateAnalysisRequests({
+    repository: root.repository, agentId, usageLedgerPath: 'test-usage.jsonl',
+    generator: async call => {
+      const ids = call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId);
+      calls.push(ids);
+      const { output, ...info } = stateJudgmentFixture(call);
+      const receipt = { ...info, requestId: 'physical-'+calls.length, usage: { prompt_tokens: 20 },
+        metadata: { providerDiagnostics: { marker: 'fixture' } } };
+      const raw = ids.length > 1 || ids[0] === sibling.request.id ? { results: 'bad' } : output;
+      if (!throughHost) return { ...receipt, output: raw };
+      try { return { ...receipt, output: validateMemoryTaskOutput(call, raw) }; }
+      catch (error) { throw Object.assign(error, receipt); }
+    },
+  }));
+  assert.deepEqual(calls, [[root.request.id, sibling.request.id], [root.request.id],
+    [sibling.request.id], [sibling.request.id], [sibling.request.id]]);
+  assert.deepEqual(charges.map(event => event.requestId), calls.map((_, i) => 'physical-'+(i+1)));
+  assert.ok(run.results[0].proposal);
+  assert.equal(run.results[0].automaticRetries, 0);
+  const failed = run.results[1];
+  assert.equal(failed.attemptCount, 3);
+  assert.equal(failed.failure.details.retryReason, 'malformed-results-container');
+  assert.equal(failed.failure.details.errorCode, 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT');
+  assert.equal(failed.failure.details.modelRequestId, 'physical-5');
+  assert.deepEqual(failed.failure.details.providerDiagnostics, { marker: 'fixture' });
+  const [first, left, right] = charges.map(event => event.metadata.stateJudgmentBatch);
+  assert.equal(first.failureReason, 'malformed-results-container');
+  assert.deepEqual(first.tasks.map(task => task.stateAnalysisRequestId), calls[0]);
+  for (const bucket of ['validTaskIds', 'invalidTaskIds', 'missingTaskIds', 'duplicateTaskIds']) assert.deepEqual(first[bucket], []);
+  assert.deepEqual([left, right].map(batch => [batch.dispatchReason, batch.retryDepth]),
+    [['malformed-results-container', 1], ['malformed-results-container', 1]]);
+});
+
+test('an explicitly truncated malformed singleton consumes only the truncation attempt', async t => {
+  const root = setupRequest({ stateFamily: 'goal' });
+  t.after(() => root.database.close());
+  let calls = 0;
+  const run = await processPendingStateAnalysisRequests({ repository: root.repository, agentId, generator: async () => {
+    calls++;
+    return { output: {}, metadata: { outputTruncated: true } };
+  } });
+  assert.equal(calls, 1);
+  assert.equal(run.results[0].failure.details.errorCode, 'MAX_TOKENS');
+  assert.equal(run.results[0].failure.details.retryReason, 'output-truncated');
+});
+
+test('state judgment rejects wrong family fields and keeps short references scoped to a task', async t => {
+  const first = setupRequest({ stateFamily: 'goal', batchId: 'reference-scope' });
+  t.after(() => first.database.close());
+  const habit = add(first, { stateFamily: 'habit', batchId: first.request.batch_id, suffix: '2' });
+  const condition = add(first, { stateFamily: 'condition', batchId: first.request.batch_id, suffix: '3' });
+  const otherGoal = add(first, { stateFamily: 'goal', subjectRole: 'other', subjectKey: 'friend',
+    batchId: first.request.batch_id, suffix: '4' });
+  const scope = [];
+  const result = await processPendingStateAnalysisRequests({ repository: first.repository, agentId, generator: async call => {
+    const ids = call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId);
+    const good = stateJudgmentFixture(call, (task, _data, index) => {
+      if (ids.length > 1 && ids[index] === otherGoal.request.id) {
+        scope.push(...task.earlierTaskIds);
+        return { matchRef: 't1', row: { change: 'cancel', phase: 'cancelled' } };
+      }
+      return {};
+    });
+    if (ids.length > 1) {
+      good.output.results.find(item => item.family === 'condition').observations[0].intent = 'plan';
+      good.output.results.find(item => item.family === 'habit').family = 'condition';
+    }
+    return { ...good, output: validateMemoryTaskOutput(call, good.output) };
+  } });
+  assert.deepEqual(scope, []);
+  const byId = new Map(result.results.map(item => [item.request.id, item]));
+  for (const fixture of [habit, condition]) {
+    const recovered = byId.get(fixture.request.id);
+    assert.equal(recovered.attempts[0].failure.details.retryReason, 'invalid-task-result');
+    assert.equal(recovered.automaticRetries, 1);
+    assert.ok(recovered.proposal);
+  }
+  const rejected = byId.get(otherGoal.request.id);
+  assert.equal(rejected.proposal, null);
+  assert.equal(rejected.reason, 'model-target-reference-unbound');
+  assert.equal(first.repository.getMemory(byId.get(first.request.id).proposal.resultMemoryId).state_phase, 'active');
 });
 
 test('malformed reply JSON is charged and retried within the existing task limit', async t => {
@@ -833,6 +919,233 @@ test('a truncated response retries the missing predecessor before its same-subje
   assert.equal(proposals.get(later.request.id).action, 'cancel');
   assert.equal(repository.getMemory(proposals.get(root.request.id).resultMemoryId).state_phase, 'cancelled');
 });
+
+for (const fault of ['missing', 'invalid', 'save', 'apply', 'prepare', 'refresh', 'truncated-invalid']) {
+  test(`an unresolved predecessor cannot publish later same-lane work (${fault})`, { timeout: 5000 }, async t => {
+    const batchId = 'recover-order';
+    // SQLite enumerates the cancel before the create, opposite to evidence order.
+    const next = setupRequest({ stateFamily: 'goal', suffix: '1', batchId, targetLabel: 'Cancel the draft',
+      content: 'I canceled my plan to submit the draft.', sourceAt: '2026-07-10T14:00:00Z' });
+    t.after(() => next.database.close());
+    const { repository } = next;
+    const first = add(next, { stateFamily: 'goal', batchId, suffix: '2', targetLabel: 'Submit the draft',
+      content: 'I commit to submitting the draft.', sourceAt: '2026-07-10T12:00:00Z' });
+    const sibling = add(next, { stateFamily: 'habit', batchId, suffix: '3', targetLabel: 'Weekend journal',
+      content: 'I write a journal every weekend.' });
+    const third = add(next, { stateFamily: 'goal', batchId, suffix: '4', targetLabel: 'Start illustrations',
+      content: 'I commit to starting the illustrations.', sourceAt: '2026-07-10T16:00:00Z' });
+    const current = fixture => repository.getStateAnalysisRequest(agentId, fixture.request.id);
+    const runs = fixture => repository.listStateAnalysisRuns(agentId, { analysisRequestId: fixture.request.id });
+    const calls = [], charges = [], notifications = [];
+    let faults = 0, competitors = 0, beforeRetry;
+    function verifyWaiting() {
+      beforeRetry = [current(next).status, current(next).metadata.attemptCount || 0, runs(next).length,
+        current(next).metadata.firstStage, current(third).status, runs(third).length, current(sibling).status];
+    }
+    let embeddingProvider;
+    if (fault === 'prepare') {
+      seedComparisonStates(first, 7, 'order-draft-embedding');
+      embeddingProvider = Object.assign(async () => assert.fail('Use batched embeddings.'), {
+        model: 'order-draft-embedding', dimensions: 2,
+        embedMany: async texts => ({ model: 'order-draft-embedding', vectors: texts.map(text =>
+          text.includes(first.source.content) && faults++ === 0 ? [0, 0] : [1, 0]) }),
+      });
+    }
+    if (fault === 'save') {
+      const save = repository.saveStateAnalysisFirstStage.bind(repository);
+      repository.saveStateAnalysisFirstStage = input => {
+        if (input.requestId === first.request.id && faults++ === 0) throw new Error('Fixture cannot save checkpoint');
+        return save(input);
+      };
+    }
+    if (fault === 'refresh') {
+      const materialize = repository.materializeStateAnalysisMemory.bind(repository);
+      repository.materializeStateAnalysisMemory = (agent, id) => {
+        if (id === first.request.id && calls.length === 1 && faults++ === 0) throw new Error('Fixture cannot refresh draft');
+        return materialize(agent, id);
+      };
+    }
+    const saveProposal = repository.recordReportedStateProposal.bind(repository);
+    repository.recordReportedStateProposal = input => {
+      if (fault === 'apply' && input.metadata.stateAnalysisRequestId === first.request.id && faults++ === 0) {
+        throw new Error('Fixture cannot apply judgment');
+      }
+      if (input.metadata.stateAnalysisRequestId === first.request.id && current(first).metadata.attemptCount && !beforeRetry) verifyWaiting();
+      return saveProposal(input);
+    };
+    const generator = async call => {
+      const ids = call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId);
+      calls.push(ids);
+      if (ids.length === 1 && ids[0] === first.request.id && current(first).metadata.attemptCount) {
+        verifyWaiting();
+        const contender = await processStateAnalysisRequest({ repository, agentId, requestId: next.request.id,
+          generator: () => { competitors++; } });
+        assert.equal(contender.status, 'deferred');
+      }
+      const result = stateJudgmentFixture(call, (task, data, index) => {
+        if (ids[index] === first.request.id) {
+          if (calls.length === 1 && ['missing', 'refresh', 'truncated-invalid'].includes(fault)) return null;
+          if ((calls.length === 1 && fault === 'invalid') || (calls.length === 2 && fault === 'truncated-invalid')) {
+            return { row: { phase: 'bad' } };
+          }
+          return { row: { intent: 'commitment' } };
+        }
+        if (ids[index] === next.request.id) {
+          const row = { stance: 'deny', change: 'cancel', phase: 'cancelled', intent: 'commitment', value: '' };
+          if (ids.includes(first.request.id) || calls.length === 1) {
+            const [prior] = task.earlierTaskIds;
+            return { row, matchRef: prior || '', links: prior ? [{ from: task.memoryIds[0], to: prior,
+              relation: 'replaces', overlap: 'exact' }] : [] };
+          }
+          assert.equal(current(first).status, 'completed');
+          assert.deepEqual(task.earlierTaskIds, []);
+          const candidate = data.candidates.find(item => task.candidateIds.includes(item.id) && item.current?.title === 'Submit the draft');
+          assert.ok(candidate, 'the create is now a versioned candidate');
+          return { row, matchRef: candidate.id, links: [{ from: task.memoryIds[0], to: candidate.id,
+            relation: 'replaces', overlap: 'exact' }] };
+        }
+        if (ids[index] === third.request.id && calls.length > 1) assert.equal(current(next).status, 'completed');
+        return {};
+      });
+      return { ...result, requestId: 'ordered-'+calls.length, usage: { prompt_tokens: 20 },
+        ...(calls.length === 1 && ['refresh', 'truncated-invalid'].includes(fault) && { metadata: { outputTruncated: true } }) };
+    };
+    const run = await withUsageRecorder(event => charges.push(event), () => processPendingStateAnalysisRequests({
+      agentId, repository, embeddingProvider, generator, usageLedgerPath: 'test-usage.jsonl',
+      onProposal: proposal => notifications.push(proposal.metadata.stateAnalysisRequestId),
+    }));
+    assert.deepEqual(beforeRetry, ['pending', 0, 0, undefined, 'pending', 0, 'completed']);
+    assert.equal(competitors, 0);
+    assert.deepEqual(notifications.filter(id => id !== sibling.request.id), [first.request.id, next.request.id, third.request.id]);
+    const byId = new Map(run.results.map(result => [result.request.id, result]));
+    const created = byId.get(first.request.id), cancel = byId.get(next.request.id);
+    assert.equal(created.proposal?.action, 'create', created.reason);
+    assert.equal(cancel.proposal?.action, 'cancel', cancel.reason);
+    assert.equal(repository.getMemory(created.proposal.resultMemoryId).state_phase, 'cancelled');
+    assert.equal(created.automaticRetries, 1);
+    assert.equal(cancel.automaticRetries, 0);
+    assert.equal(runs(first).length, 1);
+    assert.ok(run.results.every(result => result.request.status === 'completed'));
+    assert.ok([first, next, third, sibling].every(fixture => !current(fixture).lease_owner));
+    assert.deepEqual(charges.filter(event => event.feature === 'memory-state-first-stage').map(event => event.requestId),
+      calls.map((_, index) => 'ordered-'+(index+1)));
+    if (fault === 'apply') {
+      assert.equal(calls.filter(ids => ids.includes(first.request.id)).length, 1);
+      assert.equal(runs(first)[0].metadata.firstStageReplayed, true);
+    }
+  });
+}
+
+test('archived relationships compare at the same ordered application point after rollback', { timeout: 5000 }, async t => {
+  const config = { batchId: 'archived-order', stateFamily: 'relationship', targetLabel: 'Trusted colleague',
+    targetSpec: roleTargets.relationship, content: 'I trust this colleague.',
+    requestMetadata: { relationshipJudgment: { link: 'none', change: 'start', verdict: 'assertion', confidence: 0.98,
+      basis: 'self_report', stance: 'affirm', direction: 'holder_to_counterpart', duration: 'ongoing',
+      value: 'Trusted colleague', scope: '', namingType: 'none', temporalState: 'current' },
+    extractionReceipt: { model: 'archive', requestId: 'shared-archive' } },
+  };
+  const later = setupRequest({ ...config, sourceAt: '2026-07-10T14:00:00Z' });
+  t.after(() => later.database.close());
+  const first = add(later, { ...config, suffix: '2', sourceAt: '2026-07-10T12:00:00Z' });
+  const { repository } = first;
+  const previous = () => repository.getStateAnalysisRequest(agentId, first.request.id);
+  const next = () => repository.getStateAnalysisRequest(agentId, later.request.id);
+  const runs = id => repository.listStateAnalysisRuns(agentId, { analysisRequestId: id });
+  const original = repository.recordReportedStateProposal.bind(repository);
+  const attempts = [], charges = [];
+  let called = 0;
+  repository.recordReportedStateProposal = input => {
+    const id = input.metadata.stateAnalysisRequestId;
+    attempts.push([id, previous().status, next().status, next().metadata.attemptCount || 0, runs(later.request.id).length]);
+    if (attempts.length === 1) throw new Error('First archive application rolls back');
+    if (attempts.length === 2) {
+      assert.equal(previous().metadata.attemptCount, 1);
+      assert.equal(runs(first.request.id).length, 1, 'only the current transactional write is visible');
+      assert.equal(repository.listReportedStateProposals(agentId).length, 0);
+    }
+    return original(input);
+  };
+  const result = await withUsageRecorder(event => charges.push(event), () => processPendingStateAnalysisRequests({
+    agentId, repository, usageLedgerPath: 'test-usage.jsonl', generator: async () => { called++; },
+  }));
+  assert.equal(called, 0);
+  assert.deepEqual(charges, []);
+  assert.deepEqual(attempts, [[first.request.id, 'pending', 'pending', 0, 0],
+    [first.request.id, 'pending', 'pending', 0, 0], [later.request.id, 'completed', 'pending', 0, 1]]);
+  const [held, created] = result.results;
+  assert.equal(created.proposal?.action, 'create', created.reason);
+  assert.equal(held.proposal?.resultMemoryId, created.proposal.resultMemoryId, held.reason);
+  assert.ok(created.proposal.resultMemoryId);
+  for (const request of [previous(), next()]) {
+    assert.equal(request.status, 'completed');
+    assert.equal(request.metadata.firstStage, undefined);
+    const audit = runs(request.id);
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].request_id, 'shared-archive');
+    assert.equal(audit[0].metadata.judgmentSource, 'archive');
+  }
+});
+
+test('independent lane recovery overlaps within the configured generation limit', { timeout: 5000 }, async t => {
+  const first = setupRequest({ stateFamily: 'goal', batchId: 'recovery-concurrency' });
+  t.after(() => first.database.close());
+  add(first, { stateFamily: 'habit', batchId: first.request.batch_id, suffix: '2' });
+  add(first, { stateFamily: 'condition', batchId: first.request.batch_id, suffix: '3' });
+  let active = 0, peak = 0, calls = 0;
+  const run = await processPendingStateAnalysisRequests({ repository: first.repository, agentId,
+    firstStageBatchOptions: { concurrency: 2 }, generator: async call => {
+      calls++;
+      if (call.stateAnalysisTasks.length > 1) return { output: { results: [] } };
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+      return stateJudgmentFixture(call);
+    },
+  });
+  assert.equal(peak, 2);
+  assert.equal(calls, 4);
+  assert.ok(run.results.every(result => result.automaticRetries === 1 && result.proposal));
+});
+
+for (const change of ['source', 'lease']) test(`an obsolete predecessor does not release its successor (${change})`,
+  { timeout: 5000 }, async t => {
+    const first = setupRequest({ stateFamily: 'goal', batchId: 'obsolete-order' });
+    t.after(() => first.database.close());
+    const later = add(first, { stateFamily: 'goal', batchId: first.request.batch_id, suffix: '2', sourceAt: '2026-07-10T14:00:00Z' });
+    const { repository } = first;
+    const ids = [first.request.id, later.request.id];
+    const source = first.source;
+    const revise = knownAt => repository.upsertSource({ id: source.id, agentId, externalId: source.external_id,
+      sourceKind: source.source_kind, content: source.content, occurredAt: source.occurred_at, knownAt,
+      recordedAt: source.recorded_at, speaker: source.speaker, metadata: source.metadata });
+    const run = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+      if (change === 'source') revise('2026-07-10T12:30:00.000Z');
+      else {
+        repository.recoverStateAnalysisRequests(agentId, { force: true });
+        assert.ok(repository.claimStateAnalysisRequests({ agentId, requestIds: ids, workerId: 'next-owner' }));
+      }
+      return stateJudgmentFixture(call, task => ({ matchRef: task.earlierTaskIds[0] || '' }));
+    } });
+    assert.equal(run.status, 'deferred');
+    assert.equal(run.results[0].reason, change === 'source' ? 'STATE_ANALYSIS_INPUT_CHANGED' : 'STATE_ANALYSIS_LEASE_LOST');
+    assert.equal(run.results[1].reason, 'state-analysis-predecessor-pending');
+    for (const id of ids) {
+      const request = repository.getStateAnalysisRequest(agentId, id);
+      assert.equal(request.status, 'pending');
+      assert.equal(request.lease_owner, change === 'lease' ? 'next-owner' : '');
+      assert.equal(request.metadata.firstStage, undefined);
+      assert.equal(request.metadata.attemptCount || 0, 0);
+      assert.deepEqual(repository.listStateAnalysisRuns(agentId, { analysisRequestId: id }), []);
+      if (change === 'lease') repository.releaseStateAnalysisRequest({ agentId, requestId: id, workerId: 'next-owner' });
+    }
+    let calls = 0;
+    const repaired = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+      calls++;
+      return stateJudgmentFixture(call);
+    } });
+    assert.equal(calls, 1);
+    assert.ok(repaired.results.every(result => result.request.status === 'completed'));
+  });
 
 async function judgeOne(fixture, decision = () => ({})) {
   return processStateAnalysisRequest({ repository: fixture.repository, agentId, requestId: fixture.request.id,
@@ -1059,7 +1372,7 @@ test('pause and resume normalize the modeled goal phase before storing each vers
   assert.equal(root.repository.getMemory(initial.proposal.resultMemoryId).state_phase, 'in_progress');
 });
 
-for (const firstKind of ['accumulating', 'report', 'report-with-current', 'failed']) test('same-batch target references follow a valid earlier ' + firstKind + ' result', async t => {
+for (const firstKind of ['accumulating', 'report', 'report-with-current', 'failed']) test('same-batch target references follow a valid earlier ' + firstKind + ' result', { timeout: 5000 }, async t => {
   const accumulates = firstKind === 'accumulating';
   const config = accumulates
     ? { batchId: 'same-batch-selection', stateFamily: 'preference', targetLabel: '爵士乐', representationLayer: 'inferred', evidenceMode: 'observed' }
@@ -1076,9 +1389,14 @@ for (const firstKind of ['accumulating', 'report', 'report-with-current', 'faile
   const next = add(root, { ...config, suffix: '2', sourceAt: '2026-07-11T14:00:00Z',
     content: accumulates ? '我又选了一张爵士唱片。' : '我这周的确在值夜班。' });
   let calls = 0;
+  const waiting = [];
   const result = await processPendingStateAnalysisRequests({ repository: root.repository, agentId,
     generator: async call => {
       calls++;
+      if (firstKind === 'failed' && calls > 1) {
+        const request = root.repository.getStateAnalysisRequest(agentId, next.request.id);
+        waiting.push([request.status, request.metadata.attemptCount || 0, request.metadata.firstStage]);
+      }
       return stateJudgmentFixture(call, (task, _data, index) => {
         if (firstKind === 'failed' && index === 0) return null;
         const row = accumulates ? { verdict: 'evidence', basis: 'choice', signal: 'active_choice' }
@@ -1095,6 +1413,7 @@ for (const firstKind of ['accumulating', 'report', 'report-with-current', 'faile
   const stored = result.results.find(item => item.request.id === next.request.id);
   if (firstKind === 'failed') {
     assert.equal(calls, 3);
+    assert.deepEqual(waiting, [['pending', 0, undefined], ['pending', 0, undefined]]);
     assert.equal(previous.metadata.outcome, 'provisional-review');
     assert.equal(previous.metadata.stateJudgmentResult?.canonicalKey, undefined);
     assert.equal(stored.reason, 'earlier-state-unavailable');

@@ -190,3 +190,25 @@ test('combined consolidation validates both child domains and disallows undeclar
   assert.throws(() => validateMemoryTaskOutput(request, { ...output, relations: { proposals: [{}] } }));
   assert.throws(() => validateMemoryTaskOutput(request, { ...output, extra: {} }));
 });
+test('state judgment validates the declared lane and only normalizes the reply container', () => {
+  for (const stateFamily of ['general', 'identity', 'preference', 'relationship']) {
+    const tasks = [{ taskId: 't1', stateAnalysisRequestId: 'state-request',
+      ...(stateFamily === 'general' && { family: 'belief' }) }];
+    const call = { schemaName: analysis.STATE_JUDGMENT_SCHEMA_NAME, stateFamily, promptLanguage: 'en',
+      schema: analysis.stateJudgmentSchema(stateFamily), modelSchema: analysis.stateJudgmentSchema(stateFamily, 'en'),
+      stateAnalysisTasks: tasks };
+    assertMemoryTaskRequest(call);
+    const results = [null, { taskId: 't99' }, { taskId: 't1', extra: true }, { taskId: 't1' }];
+    assert.deepEqual(validateMemoryTaskOutput(call, { results, extra: true }), { results });
+    assert.deepEqual(validateMemoryTaskOutput(call, { results: [] }), { results: [] });
+    for (const bad of [null, [], {}, { results: 'bad' }]) {
+      assert.throws(() => validateMemoryTaskOutput(call, bad),
+        { code: 'MEMORY_TASK_SCHEMA_INVALID', retryReason: 'malformed-results-container' });
+    }
+    for (const altered of [{ schema: {} }, { modelSchema: {} }, { stateAnalysisTasks: [{ ...tasks[0], taskId: 't2' }] },
+      { stateAnalysisTasks: [...tasks, { ...tasks[0], taskId: 't2' }] }]) {
+      assert.throws(() => validateMemoryTaskOutput({ ...call, ...altered }, {}),
+        error => error.code === 'MEMORY_TASK_SCHEMA_INVALID' && !error.retryReason);
+    }
+  }
+});
