@@ -21,20 +21,21 @@ export function stateJudgmentFixture(call, decide = () => ({})) {
   data.candidates = data.candidates.map(candidate => Object.hasOwn(candidate, 'current')
     ? candidate : { ...candidate, current: candidate.anchor });
   return { model: 'state-judgment-test', output: { results: data.tasks.flatMap((task, index) => {
+    const family = task.family ?? call.stateFamily;
     const outcome = decide(task, data, index);
     if (!outcome) return [];
     const { row = {}, matchRef = '', links = [], formation = [], observations } = outcome;
     return [{
-      taskId: task.taskId, matchRef, links, observations: observations || task.memoryIds.map(memoryId => {
+      taskId: task.taskId, ...(task.family && { family }), matchRef, links, observations: observations || task.memoryIds.map(memoryId => {
         const memory = data.memories.find(item => item.id === memoryId);
         return {
           memoryId, sourceIds: memory.sourceIds.length === 1 ? [] : memory.sourceIds,
           verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
           stance: 'affirm', time: 'current', change: 'none', value: task.target.stateLabel, scope: '',
-          confidence: 0.98, reason: '固定主体的原话支持。', ...defaultFields[call.stateFamily], ...row,
+          confidence: 0.98, reason: '固定主体的原话支持。', ...defaultFields[family], ...row,
         };
       }),
-      ...(call.stateFamily === 'preference' && { formation }),
+      ...(family === 'preference' && { formation }),
     }];
   }) } };
 }

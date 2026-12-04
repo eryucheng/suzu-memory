@@ -68,19 +68,21 @@ function resolveTaskParser(request) {
       return output;
     };
   }
-    if (request?.schemaName === analysis.STATE_JUDGMENT_SCHEMA_NAME) {
-      const schema = analysis.STATE_JUDGMENT_SCHEMAS[request.stateFamily];
-      const children = request.stateAnalysisTasks;
-      const taskIds = Array.isArray(children) ? children.map(task => task?.taskId) : [];
-      if (!schema || !isDeepStrictEqual(request.schema, schema) || !taskIds.length
-        || (request.modelSchema && !isDeepStrictEqual(request.modelSchema, analysis.stateJudgmentSchema(request.stateFamily, request.promptLanguage)))
-        || new Set(taskIds).size !== taskIds.length || taskIds.some((taskId, index) => taskId !== 't'+(index+1))
-        || children.some(task => !task?.stateAnalysisRequestId)
-        || new Set(children.map(task => task.stateAnalysisRequestId)).size !== children.length) {
-        throw invalid('State judgment requires its registered family contract and distinct tasks.');
-      }
-      return output => ({ results: [...analysis.readStateJudgmentResults(request.stateFamily, output, taskIds).values()] });
+  if (request?.schemaName === analysis.STATE_JUDGMENT_SCHEMA_NAME) {
+    const general = request.stateFamily === analysis.GENERAL_STATE_JUDGMENT_LANE;
+    const schema = analysis.stateJudgmentSchema(request.stateFamily);
+    const children = request.stateAnalysisTasks;
+    const taskIds = Array.isArray(children) ? children.map(task => task?.taskId) : [];
+    if (!schema || !isDeepStrictEqual(request.schema, schema) || !taskIds.length
+      || (request.modelSchema && !isDeepStrictEqual(request.modelSchema, analysis.stateJudgmentSchema(request.stateFamily, request.promptLanguage)))
+      || taskIds.some((taskId, index) => taskId !== 't'+(index+1))
+      || children.some(task => !task?.stateAnalysisRequestId || (general && !analysis.isGeneralStateJudgmentFamily(task.family)))
+      || new Set(children.map(task => task.stateAnalysisRequestId)).size !== children.length) {
+      throw invalid('State judgment requires its registered lane contract and distinct tasks.');
     }
+    const declarations = general ? children : taskIds;
+    return output => ({ results: [...analysis.readStateJudgmentResults(request.stateFamily, output, declarations).values()] });
+  }
   const task = tasks.get(request?.schemaName);
   if (task) {
     if (task[1] === parseStructureGeneration) {

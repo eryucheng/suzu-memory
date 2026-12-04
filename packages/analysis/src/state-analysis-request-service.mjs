@@ -12,7 +12,7 @@ import { isStateAnalysisBudgetError } from './request-budget.mjs';
 import { prepareStateMemoryCandidates, bindStateJudgmentTarget, stateCandidateView, readStateComparison } from './state-memory-candidates.mjs';
 import { proposeReportedStateFromReview } from './reported-state-persistence.mjs';
 import { withStateAnalysisExecution, withStateAnalysisExecutions, isStateAnalysisExecutionObsolete } from './state-analysis-execution.mjs';
-import { buildStateJudgmentBatch, createStateJudgmentBatch, stateJudgmentLanguage } from './state-judgment-batch.mjs';
+import { buildStateJudgmentCheckpointRequest, createStateJudgmentBatch, stateJudgmentLanguage } from './state-judgment-batch.mjs';
 import { applyPreferenceJudgment, bindStateJudgment, formReportedState, resolveStateJudgmentMatch } from './state-judgment-engine.mjs';
 import { recordStateJudgment, previousIdentityValues, STATE_JUDGMENT_VERSION, stateJudgmentHash } from './state-judgment-storage.mjs';
 import { queueCounterpartRelationshipRequests } from './relationship-requests.mjs';
@@ -200,7 +200,7 @@ async function prepareJob(options, request) {
   const material = analysisSourceMaterial({ ...snapshot, stateCandidates: [...candidates, ...comparisonMemories],
     semanticMemory: context.draft });
   const job = { repository, request, snapshot, context, material, language, execution: analysisExecution };
-  const single = buildStateJudgmentBatch([job]).request;
+  const single = buildStateJudgmentCheckpointRequest(job);
   const checkpoint = analysisExecution.firstStage(single, snapshot);
   return { ...job, checkpoint, inputHash: stateJudgmentHash([single.input, single.schema, single.systemPrompt, material, request.input_hash]) };
 }

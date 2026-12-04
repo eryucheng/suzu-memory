@@ -62,6 +62,12 @@ const formation=array(object({
   level:choices('selection_tendency situational_tolerance stable_preference no_conclusion'),
   supportIds:array(string),oppositionIds:array(string),reason:string,
 }));
+
+export const GENERAL_STATE_JUDGMENT_LANE = 'general';
+const specialistFamilies = new Set(['identity', 'preference', 'relationship']);
+const generalFamilies = MEMORY_STATE_FAMILIES.filter(family => !specialistFamilies.has(family));
+export const isGeneralStateJudgmentFamily = family => generalFamilies.includes(family);
+
 function schemasFor(language) {
   const familyFields = extensions(language);
   return Object.fromEntries(MEMORY_STATE_FAMILIES.map(family => {
@@ -83,7 +89,32 @@ const freeze = value => {
 export const STATE_JUDGMENT_SCHEMA_NAME = 'memory-state-judgment-v1';
 export const STATE_JUDGMENT_SCHEMAS = freeze(schemasFor('zh'));
 const englishSchemas = freeze(schemasFor('en'));
-export const stateJudgmentSchema = (family, language) => (language === 'en' ? englishSchemas : STATE_JUDGMENT_SCHEMAS)[family];
+const generalFields = {};
+const generalExtensions = extensions('zh');
+for (const family of generalFamilies) {
+  for (const [field, schema] of Object.entries(generalExtensions[family] ?? {})) {
+    const previous = generalFields[field];
+    generalFields[field] = previous
+      ? { ...schema, enum: [...new Set([...previous.enum, ...schema.enum])] }
+      : schema;
+  }
+}
+// The fixed wire schema lists the available fields once. The per-task parser
+// below enforces the required fields and enum subsets of the declared family.
+const generalSchema = freeze({
+  description: 'Suzu state judgment lane general',
+  ...object({ results: array(object({
+    taskId: string, family: { type: 'string', enum: generalFamilies }, matchRef: string,
+    observations: array(object({ ...common, ...generalFields }, Object.keys(common))), links: array(link),
+  })) }),
+});
+const generalResultSchemas = freeze(Object.fromEntries(generalFamilies.map(family => {
+  const { properties } = STATE_JUDGMENT_SCHEMAS[family].properties.results.items;
+  return [family, object({ ...properties, family: { type: 'string', enum: [family] } })];
+})));
+
+export const stateJudgmentSchema = (family, language) => family === GENERAL_STATE_JUDGMENT_LANE ? generalSchema
+  : (language === 'en' ? englishSchemas : STATE_JUDGMENT_SCHEMAS)[family];
 
 function conforms(value, schema) {
   if (schema.enum) return schema.enum.includes(value);
@@ -99,16 +130,19 @@ function conforms(value, schema) {
   return typeof value === schema.type;
 }
 
-export function readStateJudgmentResults(stateFamily, output, taskIds) {
-  const schema = STATE_JUDGMENT_SCHEMAS[stateFamily]?.properties.results.items;
+export function readStateJudgmentResults(stateFamily, output, tasks) {
+  const general = stateFamily === GENERAL_STATE_JUDGMENT_LANE;
+  const schema = stateJudgmentSchema(stateFamily)?.properties.results.items;
   if (!schema) throw new Error('Unknown state judgment family.');
-  const allowed = new Set(taskIds);
+  const allowed = new Map(general ? tasks.map(({ taskId, family }) => [taskId, generalResultSchemas[family]])
+    : tasks.map(taskId => [taskId, schema]));
   const results = new Map();
   const invalid = new Set();
   if (output && Array.isArray(output.results)) for (const result of output.results) {
     const taskId = result?.taskId;
-    if (!allowed.has(taskId)) continue;
-    if (results.has(taskId) || invalid.has(taskId) || !conforms(result, schema)) {
+    const expected = allowed.get(taskId);
+    if (!expected) continue;
+    if (results.has(taskId) || invalid.has(taskId) || !conforms(result, expected)) {
       invalid.add(taskId);
       results.delete(taskId);
     } else results.set(taskId, result);

@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMaterials,
   memoryWorldsCompatible, timestampInTimeZone, personModelTextInstruction,
-  createPersonModelCodec, personModelTable, boundActorEntity, memoryPersonText, personEntity, storedPersonText } from '@suzu-memory/core';
+  createPersonModelCodec, mergePersonModelTables, personModelTable, boundActorEntity, memoryPersonText, personEntity,
+  storedPersonText } from '@suzu-memory/core';
 import { detectExtractionLanguage, extractionContextLanguage, extractionOutputLanguage } from '@suzu-memory/extraction';
 import { appendUsageEvent } from '@suzu-memory/usage-ledger';
-import { STATE_JUDGMENT_SCHEMA_NAME, STATE_JUDGMENT_SCHEMAS, stateJudgmentSchema, readStateJudgmentResults } from './state-judgment-contract.mjs';
+import { GENERAL_STATE_JUDGMENT_LANE, STATE_JUDGMENT_SCHEMA_NAME, isGeneralStateJudgmentFamily,
+  stateJudgmentSchema, readStateJudgmentResults } from './state-judgment-contract.mjs';
 import { previousIdentityValues } from './state-judgment-storage.mjs';
 import { analysisEvidenceOutputLanguage, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 import { stateTargetsCompatible } from './state-memory-candidates.mjs';
@@ -17,6 +19,8 @@ const common = resource('state-judgment-system-prompt.md');
 const guidance = JSON.parse(resource('state-judgment-family-guidance.json'));
 const englishCommon = resource('state-judgment-system-prompt.en.md');
 const englishGuidance = JSON.parse(resource('state-judgment-family-guidance.en.json'));
+const generalGuidance = resource('state-judgment-general-guidance.md');
+const englishGeneralGuidance = resource('state-judgment-general-guidance.en.md');
 const times = ['occurredAt', 'knownAt', 'recordedAt', 'eventStart', 'eventEnd', 'validFrom', 'validTo'];
 const currencyFields = ['requestId', 'model', 'metadata', 'usage', 'durationMs', 'costAmount', 'costCurrency'];
 const known = job => job.snapshot.memories.map(memory => memory.knownAt).filter(Boolean).sort().at(-1) || job.request.created_at;
@@ -28,8 +32,11 @@ export function stateJudgmentLanguage(snapshot, family) {
 }
 
 export function stateJudgmentPrompt(family, language) {
-  return (language === 'en' ? [englishCommon, englishGuidance[family], personModelTextInstruction(language)]
-    : ['【输出语言：'+extractionOutputLanguage(language)+'】', common, guidance[family], personModelTextInstruction(language)]).join('\n\n');
+  const general = family === GENERAL_STATE_JUDGMENT_LANE;
+  return (language === 'en'
+    ? [englishCommon, general ? englishGeneralGuidance : englishGuidance[family], personModelTextInstruction(language)]
+    : ['【输出语言：'+extractionOutputLanguage(language)+'】', common, general ? generalGuidance : guidance[family],
+      personModelTextInstruction(language)]).join('\n\n');
 }
 
 function localTimes(value, timeZone) {
@@ -40,9 +47,11 @@ function localTimes(value, timeZone) {
   return result;
 }
 
+const stateJudgmentLane = family => isGeneralStateJudgmentFamily(family) ? GENERAL_STATE_JUDGMENT_LANE : family;
+
 export function stateJudgmentBatchKey(job) {
   const { request, snapshot } = job;
-  return JSON.stringify([request.batch_id, request.state_family,
+  return JSON.stringify([request.batch_id, stateJudgmentLane(request.state_family),
     snapshot.world, job.language, snapshot[STATE_ANALYSIS_TIME_ZONE]]);
 }
 
@@ -110,8 +119,18 @@ function statePersonMaterial(job, id) {
 }
 
 export function buildStateJudgmentBatch(jobs) {
+  return buildBatch(jobs, stateJudgmentLane(jobs[0].request.state_family));
+}
+
+// Checkpoints store bound domain judgments. Keep the original single-task
+// fingerprint so a paid judgment can still be replayed after an upgrade.
+export function buildStateJudgmentCheckpointRequest(job) {
+  return buildBatch([job], job.request.state_family).request;
+}
+
+function buildBatch(jobs, lane) {
   const first = jobs[0];
-  const family = first.request.state_family;
+  const general = lane === GENERAL_STATE_JUDGMENT_LANE;
   const language = first.language;
   const zone = first.snapshot[STATE_ANALYSIS_TIME_ZONE];
   const pools = { source: new Map(), memory: new Map(), candidate: new Map(), value: new Map() };
@@ -121,6 +140,8 @@ export function buildStateJudgmentBatch(jobs) {
   const material = jobs.map((job, index) => statePersonMaterial(job, 't' + (index + 1)));
   const personModel = createPersonModelCodec({ repository: first.repository, agentId: first.request.agent_id,
     groups: material.map(item => item.group), language });
+  const sharedPeople = general && mergePersonModelTables(material.map(({ group }) => personModel.forGroup(group.id))).people;
+  const sharedRelationships = new Set(personModel.relationships.map(row => JSON.stringify(row)));
   function reference(pool, prefix, id, value) {
     const key = JSON.stringify([id, value]);
     if (!pool.has(key)) pool.set(key, { id: prefix+(pool.size+1), ...value });
@@ -210,21 +231,29 @@ export function buildStateJudgmentBatch(jobs) {
     }
     if (target.holder) { delete target.subjectKey; delete target.holderEntityId; }
     const draft = context.draft && personRow(context.draft, {});
-    rows.push({ taskId, target, representationLayer: stateJudgmentLayer(request), evidenceMode: request.evidence_mode,
+    const personTable = general ? {
+      personIds: Object.keys(codec.people),
+      people: Object.fromEntries(Object.entries(codec.people).filter(([id, fields]) =>
+        !isDeepStrictEqual(fields, sharedPeople[id]))),
+      relationships: codec.relationships.filter(row => !sharedRelationships.has(JSON.stringify(row))),
+    } : personModelTable(codec);
+    rows.push({ taskId, ...(general && { family: request.state_family }),
+      target, representationLayer: stateJudgmentLayer(request), evidenceMode: request.evidence_mode,
       memoryIds, sourceIds: [...sourceToReal.keys()], comparisonMemoryIds, candidateIds: [...candidates.keys()],
       earlierTaskIds: [...earlier.keys()],
       ...(request.metadata.eventGoalEvidence && { eventRelation: request.metadata.eventGoalEvidence.relation }),
       ...(draft && { stateDescription: { title: draft.title, content: draft.content } }),
-      ...personModelTable(codec) });
+      ...personTable });
     scopes.push({ taskId, sourceToReal, memoryToReal, currentMemories, comparisons, candidates, earlier, valueToReal, codec, targetPeople: personMaterial.targetPeople });
   }
-  const schema = STATE_JUDGMENT_SCHEMAS[family];
   const request = {
-    schemaName: STATE_JUDGMENT_SCHEMA_NAME, schema, stateFamily: family, allowPartialOutput: true,
-    ...(language === 'en' && { modelSchema: stateJudgmentSchema(family, language) }),
-    stateAnalysisTasks: jobs.map((job, index) => ({ taskId: rows[index].taskId, stateAnalysisRequestId: job.request.id })),
-    systemPrompt: stateJudgmentPrompt(family, language), promptLanguage: language,
-    input: JSON.stringify({ world: first.snapshot.world, sourceRecords: [...pools.source.values()],
+    schemaName: STATE_JUDGMENT_SCHEMA_NAME, schema: stateJudgmentSchema(lane), stateFamily: lane, allowPartialOutput: true,
+    ...(language === 'en' && { modelSchema: stateJudgmentSchema(lane, language) }),
+    stateAnalysisTasks: jobs.map((job, index) => ({ taskId: rows[index].taskId, stateAnalysisRequestId: job.request.id,
+      ...(general && { family: job.request.state_family }) })),
+    systemPrompt: stateJudgmentPrompt(lane, language), promptLanguage: language,
+    input: JSON.stringify({ world: first.snapshot.world,
+      ...(general && { people: sharedPeople, relationships: personModel.relationships }), sourceRecords: [...pools.source.values()],
       memories: [...pools.memory.values()], candidates: [...pools.candidate.values()], tasks: rows }),
     ...(materialSources.length && { sourceMaterial: mergeEventSourceMaterials(materialSources) }),
   };
@@ -295,7 +324,9 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
     }
 
     const warning = await account(receipt, items);
-    const results = readStateJudgmentResults(request.stateFamily, receipt.output, scopes.map(scope => scope.taskId));
+    const declarations = request.stateFamily === GENERAL_STATE_JUDGMENT_LANE
+      ? request.stateAnalysisTasks : scopes.map(scope => scope.taskId);
+    const results = readStateJudgmentResults(request.stateFamily, receipt.output, declarations);
     const lanes = [...Map.groupBy(items.keys(), index => stateJudgmentIsolationKey(items[index])).values()];
     const remaining = new Set();
     const live = new Set();
