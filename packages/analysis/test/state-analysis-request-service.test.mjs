@@ -499,25 +499,34 @@ test('independent state families overlap while languages in one state lane commi
   assert.ok(result.results.every(row => row.request.status === 'completed'));
 });
 
-test('a state lane failure before grouping settles every job in the lane', { timeout: 2000 }, async () => {
-  const batch = createStateJudgmentBatch({ agentId: 'agent', requestIds: ['first', 'second', 'other'],
-    generator: async () => assert.fail('No job requires generation.') });
+test('a state lane preparation failure rejects its jobs without losing the paid checkpoint in another lane', { timeout: 2000 }, async () => {
+  let calls = 0;
+  const batch = createStateJudgmentBatch({ agentId: 'agent', requestIds: ['first', 'second', 'other'], generator: async () => {
+    calls++;
+    assert.fail('No job requires generation.');
+  } });
   const snapshot = { world: { reality: 'real', worldFrame: 'physical' }, memories: [], sourceRecords: [] };
   const submit = (id, family, checkpoint) => batch.submit({
     request: { id, batch_id: 'archive', state_family: family, subject_role: 'user', subject_key: 'owner',
       created_at: '2026-04-02T10:00:00Z' }, snapshot, checkpoint,
     execution: { finishAnalysis() {} }, finished: Promise.resolve(),
   });
-  const generation = { output: { unchanged: true } };
+  const failure = { code: 'CHECKPOINT_READ_FAILED', message: 'Could not read the lane checkpoint.' };
+  const unavailable = { get generation() { throw Object.assign(new Error(failure.message), { code: failure.code }); } };
+  const generation = { requestId: 'already-paid', output: { results: [] } };
   const [first, second, other] = await Promise.allSettled([
-    submit('first', 'goal', undefined), submit('second', 'goal', { generation }),
+    submit('first', 'goal', unavailable), submit('second', 'goal', { generation }),
     submit('other', 'identity', { generation }),
   ]);
-  assert.equal(first.status, 'rejected');
-  assert.equal(second.status, 'rejected');
-  assert.equal(first.reason, second.reason);
+  for (const outcome of [first, second]) {
+    assert.equal(outcome.status, 'rejected');
+    assert.equal(outcome.reason.code, failure.code);
+    assert.equal(outcome.reason.message, failure.message);
+  }
   assert.equal(other.status, 'fulfilled');
-  assert.equal(other.value.generation, generation);
+  assert.equal(other.value.generation.requestId, 'already-paid');
+  assert.deepEqual(other.value.generation.output, { results: [] });
+  assert.equal(calls, 0);
 });
 
 test('a truncated batch refreshes the successor after its predecessor settles and replays the returned checkpoint', async t => {

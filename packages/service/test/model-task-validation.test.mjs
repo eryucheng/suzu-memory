@@ -9,7 +9,7 @@ import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '../src/index.
 import { createOpenAiCompatibleStructuredGenerator } from '../../providers/src/index.mjs';
 import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 
-test('the external extraction decoder hands off one domain draft for validation', () => {
+test('external extraction decodes each reply once without changing its evidence references', () => {
   const { request } = buildLongTermExtractionRequest({ messages: [
     { id: 'walk', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'Lin walked to the pier.' },
   ] });
@@ -17,19 +17,26 @@ test('the external extraction decoder hands off one domain draft for validation'
   let calls = 0;
   request.decodeOutput = wire => {
     calls++;
-    const draft = decode(wire);
-    // The handoff supports a read-only domain array iterator. Wire rewriting
-    // would try to map this collection again.
-    Object.defineProperty(draft.memories, 'map', { value: () => assert.fail('Decoded memories were rewritten.') });
-    return Object.freeze(draft);
+    return decode(wire);
   };
   const wire = { memories: [{ classification: { category: 'event' }, title: 'Walk', content: 'Lin walked to the pier.',
-    subject: { name: 'Lin' }, evidence: ['M0001'], evidenceMode: 'explicit', temporalState: 'completed',
+    subject: { name: 'Lin' }, evidence: ['M0001.1'], evidenceMode: 'explicit', temporalState: 'completed',
     time: null, confidence: 1, importance: 0.5 }] };
-  const [memory] = validateMemoryTaskOutput(request, wire).memories;
-  assert.deepEqual(memory.sourceRefs, ['M0001']);
+  const original = structuredClone(wire);
+  assert.deepEqual(validateMemoryTaskOutput(request, wire).memories, [{
+    classification: { category: 'event' }, title: 'Walk', content: 'Lin walked to the pier.',
+    subject: { name: 'Lin' }, actors: [], reality: 'real', sourceRefs: ['M0001'],
+    evidenceMode: 'explicit', temporalState: 'completed', revisionAction: 'add',
+    time: null, confidence: 1, importance: 0.5,
+  }]);
   assert.equal(calls, 1);
-  assert.throws(() => validateMemoryTaskOutput(request, { memories: [{ ...wire.memories[0], evidence: ['M9999'] }] }));
+  assert.deepEqual(wire, original);
+
+  const unknown = { memories: [{ ...original.memories[0], evidence: ['M0001.1', 'M9999'] }] };
+  const originalUnknown = structuredClone(unknown);
+  assert.throws(() => validateMemoryTaskOutput(request, unknown), { code: 'MEMORY_TASK_SCHEMA_INVALID' });
+  assert.equal(calls, 2);
+  assert.deepEqual(unknown, originalUnknown);
 });
 
 test('relation contracts accept scoped explanatory relations', () => {

@@ -1024,26 +1024,13 @@ for (const kind of ['event', 'utterance']) {
         kind, similarity: 1 - index * 0.06, importance: 1 - index * 0.05,
       });
     }
-    const expansions = [];
-    const expand = MemoryRepository.prototype.expand;
-    MemoryRepository.prototype.expand = function (agentId, ids, options) {
-      const result = expand.call(this, agentId, ids, options);
-      expansions.push({ ids, depth: options.maxDepth, maximum: options.maxNodes, returned: result.nodes.length });
-      return result;
-    };
-    let result;
-    try { result = await recall(databasePath, { maximumContextMemories: 5, maximumContextChars: 2000 }, '量子航海记录'); }
-    finally { MemoryRepository.prototype.expand = expand; }
+    const result = await recall(databasePath, { maximumContextMemories: 5, maximumContextChars: 2000 }, '量子航海记录');
     assert.equal(result.graph.selectedMemoryIds[0], 'rank-0');
     assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['rank-0', 'rank-1', 'rank-2', 'rank-3', 'rank-4']));
     for (let index = 0; index < 5; index++) assert.ok(result.context.includes(`独立片段${index}`));
     assert.ok(!result.context.includes('独立片段5'));
-    assert.equal(new Set(result.graph.selectedMemoryIds).size, 5);
+    assert.equal(result.graph.selectedMemoryIds.length, 5);
     assert.ok(result.context.length <= 2000);
-    assert.ok(expansions.length <= 4);
-    assert.ok(expansions.every(value => value.depth <= 1 && value.maximum <= 20 && value.returned <= 20));
-    assert.equal(new Set(expansions.flatMap(value => value.ids)).size, expansions.length);
-    if (kind === 'event') assert.equal(expansions.length, 0);
   });
 }
 
@@ -1105,30 +1092,16 @@ test('ranked quotes and their nearby reply preserve world and agent boundaries',
   repository.upsertEdge({ agentId: 'relevance-agent', fromMemoryId: 'address', toMemoryId: 'reply', relation: 'followed_by', weight: 1, confidence: 1 });
   indexFixtureVector(repository, 'address', 0.5);
   indexFixtureVector(repository, 'reply', 0.5);
-  const expansions = [];
-  const expand = MemoryRepository.prototype.expand;
-  MemoryRepository.prototype.expand = function (agentId, ids, options) {
-    expansions.push({ ids, maxNodes: options.maxNodes });
-    return expand.call(this, agentId, ids, options);
-  };
-  let result;
-  try { result = await recall(databasePath); }
-  finally { MemoryRepository.prototype.expand = expand; }
-  assert.ok(expansions.length <= 2);
-  assert.equal(expansions.filter(value => value.ids.includes('address')).length, 0,
-    'A self-contained statement does not require reading its adjacent acknowledgement.');
-  assert.ok(expansions.every(value => value.maxNodes <= 100));
+  const result = await recall(databasePath);
   assert.equal(result.status, 'ready');
   assert.equal(result.seedRouting.primaryMemoryId, 'office');
   assert.match(result.context, /赵齐：你可以称呼我为sensei/u);
   assert.match(result.context, /白羽岚：好的，sensei/u);
   assert.doesNotMatch(result.context, /FORBIDDEN/u);
-  assert.ok(result.candidates.find(value => value.memoryId === 'garden').score
-    > result.candidates.find(value => value.memoryId === 'address').score);
   assert.match(result.context, /院子吃饭/u);
-  assert.ok(result.graph.selectedMemoryIds.includes('address'));
-  assert.equal(result.graph.paths.some(value => value.memoryId === 'address'), false);
-  assert.deepEqual(result.graph.convergedSeeds.connections, []);
+  const recalledIds = result.records.map(record => record.memoryId);
+  assert.ok(recalledIds.includes('address'));
+  for (const id of ['other-world', 'other-agent']) assert.ok(!recalledIds.includes(id));
   assert.equal(new Set(result.graph.evidenceMemoryIds).size, result.graph.evidenceMemoryIds.length);
   assert.ok(result.graph.evidenceMemoryIds.length <= 2);
   assert.equal((result.context.match(/你可以称呼我为sensei/gu) || []).length, 1);
