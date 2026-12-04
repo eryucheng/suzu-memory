@@ -1,3 +1,4 @@
+import { logicalArchiveEventId } from './archive-windows.mjs';
 import { repairExtractionCandidates, requestExtractionOutput, selectCurrentRepairCandidates } from './extraction-repair.mjs';
 import {
   archiveRepairedLongTermEvidence,
@@ -182,13 +183,6 @@ export function companionMessagesFromEvents(events, identity) {
   return messages;
 }
 
-function logicalEventId(event) {
-  return clean(companionEventFragment(event)?.parentEventId)
-    || clean(event?.external_id)
-    || clean(event?.eventId)
-    || clean(event?.id);
-}
-
 function companionArchiveWindows(events, archiveWindows, identity) {
   if (!Array.isArray(archiveWindows) || !archiveWindows.length) return [];
   const assignedWindowByEventId = new Map();
@@ -222,7 +216,7 @@ function companionArchiveWindows(events, archiveWindows, identity) {
   });
   const observedEventIds = new Set();
   for (const event of events) {
-    const eventId = logicalEventId(event);
+    const eventId = logicalArchiveEventId(event);
     const windowIndex = assignedWindowByEventId.get(eventId);
     if (windowIndex === undefined) {
       throw new Error(`Claimed logical input event ${eventId || "(missing id)"} has no archive window.`);

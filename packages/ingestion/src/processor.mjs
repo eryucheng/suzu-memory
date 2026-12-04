@@ -431,15 +431,7 @@ export async function processPendingCompanionEvents({
 
   generated = archive.generated;
   terminalGenerationFailure = archive.terminalFailure;
-  const postProcessing = archive.postProcessing || {
-    associations: { status: "skipped", memories: 0 },
-    embeddingIndex: { status: "skipped", reason: "post-processing-not-recorded" },
-    retrievalContexts: { status: "skipped", reason: "post-processing-not-recorded" },
-    consolidationPlan: null,
-    structureProposals: { status: "skipped", reason: "post-processing-not-recorded" },
-    maintenanceTasks: [],
-    warnings: [],
-  };
+  const { postProcessing } = archive;
   const warnings = [...postProcessing.warnings, ...usageWarnings];
   if (terminalGenerationFailure) {
     warnings.push(

@@ -23,9 +23,12 @@ import {
 
 import {
   appendCompanionEvents,
+  createConversationArchiveWindows,
+  groupConversationEventsByArchiveWindow,
   normalizeCompanionEvent,
   processPendingCompanionEvents,
   reviseCompanionEvent,
+  toProcessingArchiveWindows,
 } from "../src/index.mjs";
 import { generateCompanionEventBatch, retryCompanionExtractionRepair } from "../src/processing-stages.mjs";
 import { repairExtractionCandidates, selectCurrentRepairCandidates } from "../src/extraction-repair.mjs";
@@ -782,6 +785,10 @@ test('archived repair can recover a dated draft saved by an older validator with
   const stored = repository.getMemory(retried.candidateResults[0].memoryId);
   assert.equal(stored.content, memory.content);
   assert.equal(stored.event_date, '2023-08-19');
+  assert.equal(retried.postProcessing.embeddingIndex.status, 'queued');
+  const embedding = repository.getMaintenanceTask(AGENT_ID, retried.postProcessing.embeddingIndex.taskId);
+  assert.equal(embedding.task_type, 'memory-embedding');
+  assert.deepEqual(embedding.payload.memoryIds, [stored.id]);
   assert.equal(repository.listMemories(AGENT_ID, { kinds: ['utterance'] }).items.length, 1);
 });
 
@@ -2289,25 +2296,29 @@ test("routes cross-window evidence to repair before archiving either window", as
   const first = event({ eventId: "window-event-1", content: { text: "第一件独立事情。" } });
   const second = event({
     eventId: "window-event-2",
+    metadata: { host: { id: "chat", sessionId: "legacy" } },
     occurredAt: "2026-08-04T03:00:00.000Z",
     knownAt: "2026-08-04T03:00:00.000Z",
     content: { text: "第二件独立事情。" },
   });
-  appendCompanionEvents({
+  const { events: rows } = appendCompanionEvents({
     repository,
     agentId: AGENT_ID,
     identity: IDENTITY,
     events: [first, second],
   });
+  const { eventId: legacyId, ...legacyFields } = second;
+  const archiveWindows = toProcessingArchiveWindows(
+    groupConversationEventsByArchiveWindow([first, { ...legacyFields, id: legacyId }])
+      .flatMap(plan => createConversationArchiveWindows(plan)),
+  );
+  assert.deepEqual(archiveWindows.map(({ continuityId }) => continuityId), ["conversation", "host:chat:session:legacy"]);
   let requests = 0;
   const result = await processPendingCompanionEvents({
     repository,
     agentId: AGENT_ID,
     identity: IDENTITY,
-    archiveWindows: [
-      { id: "window-a", coreEventIds: [first.eventId] },
-      { id: "window-b", coreEventIds: [second.eventId] },
-    ],
+    archiveWindows,
     generator: async request => {
       requests += 1;
       if (requests === 2) {
@@ -2322,7 +2333,11 @@ test("routes cross-window evidence to repair before archiving either window", as
   });
   assert.equal(requests, 2);
   assert.equal(result.archiveWindows, 2);
+  assert.equal(result.eventsProcessed, 2);
   assert.equal(result.messagesArchived, 2);
+  assert.deepEqual(rows.map(row => repository.getInputEvent(AGENT_ID, row.id).status), ["archived", "archived"]);
+  assert.deepEqual(repository.listMemories(AGENT_ID, { kinds: ["utterance"] }).items.map(row => row.content).sort(),
+    [first.content.text, second.content.text].sort());
   assert.equal(result.memoriesStored, 0);
   assert.equal(result.generationDiagnostics.repairRejectedCandidateCount, 1);
   const followedBy = database.prepare(`
@@ -2690,25 +2705,27 @@ test("reassembles every fragment before extraction and archives one complete utt
     statuses: ["pending"],
     limit: 100,
   }).items;
-  const generated = await generateCompanionEventBatch({
-    events: pending,
-    identity: IDENTITY,
-    memoriesOverride: extractionModelFixture([]),
-  });
-  assert.equal(generated.messages.length, 1);
-  assert.equal(generated.messages[0].text, longText);
-  assert.equal(generated.messages[0].inputEventIds.length, pending.length);
-  assert.equal(generated.messages[0].logicalEvent.fragmentCount, pending.length);
-  assert.equal(generated.input.split(longText).length - 1, 1);
+  assert.ok(pending.length > 1);
+  const archiveWindows = toProcessingArchiveWindows(createConversationArchiveWindows({ events: pending }, { maximumEvents: 1 }));
 
+  const inputs = [];
   const processed = await processPendingCompanionEvents({
     repository,
     agentId: AGENT_ID,
     identity: IDENTITY,
     maximumContentCharacters: 100,
-    memoriesOverride: extractionModelFixture([]),
+    archiveWindows,
+    generator: async ({ input }) => {
+      inputs.push(input);
+      return { output: { memories: [] } };
+    },
   });
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].split(longText).length - 1, 1);
   assert.equal(processed.eventsProcessed, pending.length);
+  assert.deepEqual(repository.listInputEvents(AGENT_ID, { statuses: ["archived"] }).items.map(row => row.id).sort(),
+    pending.map(row => row.id).sort());
+  assert.equal(processed.archiveWindows, 1);
   assert.equal(processed.messagesArchived, 1);
   const utterances = repository.listMemories(AGENT_ID, {
     statuses: [],
@@ -3241,6 +3258,11 @@ test("archives raw evidence and queues human review after transport retries are 
   assert.equal(review.result.failures[0].errorCode, "MEMORY_PROVIDER_TRANSPORT_EXHAUSTED");
   assert.equal(review.payload.memoryIds.length, 1);
   assert.equal(repository.getMemory(review.payload.memoryIds[0]).kind, "utterance");
+  assert.equal(result.embeddingIndex.status, "queued");
+  const embedding = repository.getMaintenanceTask(AGENT_ID, result.embeddingIndex.taskId);
+  assert.equal(embedding.task_type, "memory-embedding");
+  assert.deepEqual(embedding.payload.memoryIds, review.payload.memoryIds);
+  assert.deepEqual(result.structureProposals, { status: "skipped", reason: "no-new-memories" });
 
   const next = await processPendingCompanionEvents({
     repository,
@@ -3300,10 +3322,9 @@ test("reclaims an expired interrupted input batch without allowing its old worke
   database.close();
 });
 
-test("queues expensive post-processing without calling providers in the archive turn", async () => {
+test("returns persisted post-processing tasks from the normal archive turn", async () => {
   const { database, repository } = repositoryFixture();
   appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event() });
-  let embeddingCalls = 0;
   const result = await processPendingCompanionEvents({
     repository,
     agentId: AGENT_ID,
@@ -3316,13 +3337,8 @@ test("queues expensive post-processing without calling providers in the archive 
         { role: "experiencer", actorRole: "user", actorName: "User", confidence: 1 },
       ],
     })]),
-    embeddingProvider: async () => {
-      embeddingCalls += 1;
-      throw new Error("embedding unavailable");
-    },
   });
   assert.equal(result.status, "processed");
-  assert.equal(embeddingCalls, 0);
   assert.equal(result.embeddingIndex.status, "queued");
   assert.deepEqual(
     result.maintenanceTasks.map((task) => `${task.lane}:${task.taskType}`).sort(),
@@ -3334,6 +3350,8 @@ test("queues expensive post-processing without calling providers in the archive 
   const queuedTasks = repository.listMaintenanceTasks(AGENT_ID, { statuses: ["pending"] });
   const embeddingTask = queuedTasks.find((task) => task.task_type === "memory-embedding");
   const semanticTasks = queuedTasks.filter((task) => task.lane === "semantic");
+  assert.equal(result.embeddingIndex.taskId, embeddingTask.id);
+  assert.deepEqual(result.maintenanceTasks.map(task => task.id).sort(), queuedTasks.map(task => task.id).sort());
   const utterance = repository.listMemories(AGENT_ID, { statuses: ["active"] }).items
     .find((memory) => memory.kind === "utterance");
   assert.deepEqual(
@@ -3349,7 +3367,8 @@ test("queues expensive post-processing without calling providers in the archive 
 
 test("rolls back archival when required follow-up tasks cannot be persisted", async () => {
   const { database, repository } = repositoryFixture();
-  appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event() });
+  const original = event();
+  appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: original });
   const originalEnqueue = repository.enqueueMaintenanceTask.bind(repository);
   repository.enqueueMaintenanceTask = (options) => {
     if (options.taskType === "memory-embedding") {
@@ -3357,25 +3376,32 @@ test("rolls back archival when required follow-up tasks cannot be persisted", as
     }
     return originalEnqueue(options);
   };
-  await assert.rejects(processPendingCompanionEvents({
+  const run = minute => processPendingCompanionEvents({
     repository,
     agentId: AGENT_ID,
     identity: IDENTITY,
     memoriesOverride: extractionModelFixture([generatedEventCandidate({ sourceRefs: ["M0001"] })]),
-  }), /queue storage unavailable/u);
-  assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ["pending"] }).total, 1);
-  assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ["archived"] }).total, 0);
-  assert.equal(repository.listMaintenanceTasks(AGENT_ID, { statuses: ["pending"] }).length, 0);
-  repository.enqueueMaintenanceTask = originalEnqueue;
-  const retried = await processPendingCompanionEvents({
-    repository,
-    agentId: AGENT_ID,
-    identity: IDENTITY,
-    memoriesOverride: extractionModelFixture([generatedEventCandidate({ sourceRefs: ["M0001"] })]),
+    now: new Date(`2026-08-04T02:0${minute}:00.000Z`),
   });
+  for (const minute of [5, 6, 7]) {
+    await assert.rejects(run(minute), { code: "QUEUE_STORAGE_UNAVAILABLE" });
+    assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ["pending"] }).total, 1);
+    assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ["archived"] }).total, 0);
+    assert.deepEqual(repository.listInputBatches(AGENT_ID).map(batch => batch.status), Array(minute - 4).fill("failed"));
+    assert.equal(repository.listMemories(AGENT_ID, { statuses: [] }).items.length, 0);
+    assert.equal(repository.listMaintenanceTasks(AGENT_ID).length, 0);
+  }
+  repository.enqueueMaintenanceTask = originalEnqueue;
+  const retried = await run(8);
   assert.equal(retried.status, "processed");
   assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ["archived"] }).total, 1);
-  assert.ok(repository.listMaintenanceTasks(AGENT_ID, { statuses: ["pending"] }).length > 0);
+  const utterances = repository.listMemories(AGENT_ID, { kinds: ["utterance"] }).items;
+  assert.deepEqual(utterances.map(row => row.content), [original.content.text]);
+  assert.equal(retried.embeddingIndex.status, "queued");
+  const embedding = repository.getMaintenanceTask(AGENT_ID, retried.embeddingIndex.taskId);
+  assert.equal(embedding.task_type, "memory-embedding");
+  assert.equal(embedding.status, "pending");
+  assert.ok(embedding.payload.memoryIds.includes(utterances[0].id));
   database.close();
 });
 
