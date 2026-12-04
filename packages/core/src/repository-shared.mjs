@@ -73,3 +73,25 @@ export function normalizeNode(row) {
     metadata: parseJson(row.metadata_json, {}),
   };
 }
+
+export function validTimestamp(value) {
+  return Number.isFinite(Date.parse(clean(value)));
+}
+
+export function normalizeSource(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    metadata: parseJson(row.metadata_json, {}),
+  };
+}
+
+export function normalizeEdge(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    weight: Number(row.weight),
+    confidence: Number(row.confidence),
+    metadata: parseJson(row.metadata_json, {}),
+  };
+}
