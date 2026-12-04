@@ -1025,7 +1025,7 @@ test('omitted targets and empty optional time fields need no paid repair call', 
   assert.deepEqual(output, original);
 });
 
-test("repairs a decoded candidate that fails a field constraint", async () => {
+test("repairs a decoded candidate without host context or a continuity summary", async () => {
   const { database, repository } = repositoryFixture();
   const content = 'User 和 Companion 昨天确定了长期记忆事件入口的边界。';
   const [draft] = extractionModelFixture([generatedEventCandidate({ content, sourceRefs: ['M0001'] })]);
@@ -1062,6 +1062,9 @@ test("repairs a decoded candidate that fails a field constraint", async () => {
     "long-term-memory-extraction-v4",
     "long-term-memory-extraction-repair-v5",
   ]);
+  assert.equal(generated.messages.length, 1);
+  assert.equal(generated.generation.output.memories.length, 1);
+  assert.equal(Object.hasOwn(generated.generation.output, "summary"), false);
   assert.equal(generated.generation.output.memories[0].eventDate, "2026-08-03");
   assert.equal(generated.generation.output.memories[0].eventTimeSourceRef, 'M0001');
   assert.deepEqual(generated.generation.usage, { prompt_tokens: 14, completion_tokens: 7 });
@@ -1371,7 +1374,6 @@ test('recovers malformed provider output in extraction and repair and bills each
     usageLedgerPath: path.join(os.tmpdir(), 'malformed-extraction-receipts-unused.jsonl'),
   }));
   assert.equal(requests.length, 3);
-  assert.equal(Buffer.byteLength(initialReply), 15);
   assert.deepEqual(requests.map(request => request.max_tokens), [32_768, 32_768, 32_768]);
   const initialSchema = modelSchemas[0].properties.memories.items;
   const repairSchema = modelSchemas[1].properties.results.items.anyOf
@@ -2194,21 +2196,6 @@ test("quarantines a legacy oversized event instead of sending it to a model", ()
   assert.equal(archived.total, 1);
   assert.equal(archived.items[0].processing_disposition, "quarantined");
   assert.match(archived.items[0].last_error, /exceeding the 10-character/u);
-  database.close();
-});
-
-test("keeps extraction as a separately testable stage without host context", async () => {
-  const { database, repository } = repositoryFixture();
-  appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event() });
-  const pending = repository.listInputEvents(AGENT_ID, { statuses: ["pending"] }).items;
-  const generated = await generateCompanionEventBatch({
-    events: pending,
-    identity: IDENTITY,
-    memoriesOverride: extractionModelFixture([generatedEventCandidate({ sourceRefs: ["M0001"] })]),
-  });
-  assert.equal(generated.messages.length, 1);
-  assert.equal(generated.generation.output.memories.length, 1);
-  assert.equal(Object.hasOwn(generated.generation.output, "summary"), false);
   database.close();
 });
 

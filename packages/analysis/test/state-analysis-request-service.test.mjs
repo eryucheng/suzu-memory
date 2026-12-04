@@ -520,7 +520,7 @@ test('a state lane failure before grouping settles every job in the lane', { tim
   assert.equal(other.value.generation, generation);
 });
 
-test('a checkpoint found when refreshing a truncated batch is replayed after its predecessor settles', async t => {
+test('a truncated batch refreshes the successor after its predecessor settles and replays the returned checkpoint', async t => {
   const { database, repository } = setupRequest({ stateFamily: 'goal' });
   t.after(() => database.close());
   const calls = [];
@@ -2027,7 +2027,7 @@ test('budget-split tasks see the version committed by their preceding physical c
   assert.deepEqual(result.results.map(item=>item.review?.action),['create','cancel']);
 });
 
-test('a recovered lease reuses the paid sibling checkpoint while invalid output is judged again', async t=>{
+test('lease recovery reuses the persisted paid judgment and resends only the sibling without a valid result', async t=>{
   const f=setupRequest({stateFamily:'goal', batchId: 'checkpoint'});
   t.after(()=>f.database.close());
   const sibling = add(f, { stateFamily: 'habit', batchId: f.request.batch_id, suffix: '2' });
