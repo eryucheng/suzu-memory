@@ -312,7 +312,7 @@ export const memoryMethods = {
       if (ownsPersonFacts(state) || ownsPersonFacts(existingMemory)) this.queuePersonProjection({ factId: memoryId });
       this.syncSearch(memoryId);
       return this.getMemory(memoryId);
-    }, { utteranceNeighbors: normalizedKind === 'utterance' || this.getMemory(memoryId)?.kind === 'utterance' });
+    }, { utteranceNeighbors: true, writesUtterance: normalizedKind === 'utterance' });
   },
 
   getMemory(id) {
@@ -1522,14 +1522,14 @@ export const memoryRecordMethods = {
     actor = "system",
     reason = "",
   }) {
-    const before = this.getMemory(memoryId);
+    const normalizedAgentId = clean(agentId);
     const normalizedMetadata = metadata && typeof metadata === "object" && !Array.isArray(metadata)
       ? metadata
       : null;
-    if (!before || before.agent_id !== clean(agentId)) throw new Error("没有找到要更新元数据的记忆。");
-    if (!normalizedMetadata) throw new Error("记忆元数据必须是对象。");
-    let after;
-    withEmbeddingInputMutation(this, [before.id], () => {
+    return withEmbeddingInputMutation(this, [memoryId], () => {
+      const before = this.getMemory(memoryId);
+      if (!before || before.agent_id !== normalizedAgentId) throw new Error("没有找到要更新元数据的记忆。");
+      if (!normalizedMetadata) throw new Error("记忆元数据必须是对象。");
       this.database.prepare(`
         UPDATE memory_nodes
         SET metadata_json = ?, updated_at = ?
@@ -1537,13 +1537,13 @@ export const memoryRecordMethods = {
       `).run(
         json(normalizedMetadata, {}),
         nowIso(),
-        clean(agentId),
+        normalizedAgentId,
         before.id,
       );
-      after = this.getMemory(before.id);
+      const after = this.getMemory(before.id);
       if (ownsPersonFacts(before)) this.queuePersonProjection({ factId: before.id });
       this.recordMutation({
-        agentId: clean(agentId),
+        agentId: normalizedAgentId,
         memoryId: before.id,
         action: "edit",
         actor: clean(actor) || "system",
@@ -1551,8 +1551,8 @@ export const memoryRecordMethods = {
         before,
         after,
       });
-    }, { utteranceNeighbors: before.kind === 'utterance' });
-    return after;
+      return after;
+    }, { utteranceNeighbors: true });
   },
 
   setMemoryDeleted({
@@ -1688,8 +1688,8 @@ export const memoryRecordMethods = {
 
 export const memoryStatusMethods = {
   updateMemoryStatus(id, status, { refreshDisputes = true } = {}) {
-    const before = this.getMemory(id);
     return withEmbeddingInputMutation(this, [id], () => {
+      const before = this.getMemory(id);
       const changed = this.database.prepare(`
         UPDATE memory_nodes SET status = ?, updated_at = ? WHERE id = ?
       `).run(status, nowIso(), id);
@@ -1698,7 +1698,7 @@ export const memoryStatusMethods = {
       if (ownsPersonFacts(before)) this.queuePersonProjection({ factId: id });
       if (refreshDisputes && before) refreshMemoryDisputes(this, before.agent_id, [id]);
       return this.getMemory(id);
-    }, { utteranceNeighbors: before?.kind === 'utterance' });
+    }, { utteranceNeighbors: true });
   },
 };
 

@@ -33,11 +33,16 @@ export function withParticipantIndexUpdate(repository, agentId, entityId, mutati
 
 // Compare the same projection on both sides of a write. A stored row may
 // have been produced by an older template and is valid until its inputs move.
-export function withEmbeddingInputMutation(repository, memoryIds, mutation, { utteranceNeighbors = false, trackRemovals = false } = {}) {
+export function withEmbeddingInputMutation(repository, memoryIds, mutation, {
+  utteranceNeighbors = false, writesUtterance = false, trackRemovals = false,
+} = {}) {
   return repository.transaction(() => {
+    // The old kind determines the embedding inputs and must be read with the write lock.
+    const includeNeighbors = writesUtterance
+      || (utteranceNeighbors && memoryIds.some(id => repository.getMemory(id)?.kind === 'utterance'));
     const previous = repository.database.prepare('WITH changed AS (SELECT value AS id FROM json_each(?)), watched AS ('
       + 'SELECT id FROM changed'
-      + (utteranceNeighbors ? `
+      + (includeNeighbors ? `
         UNION
         SELECT node.id FROM memory_edges edge JOIN memory_nodes node ON node.id=edge.from_memory_id
           WHERE edge.to_memory_id IN changed AND edge.relation='followed_by' AND edge.weight >= ? AND node.kind='utterance'
@@ -46,7 +51,7 @@ export function withEmbeddingInputMutation(repository, memoryIds, mutation, { ut
           WHERE edge.from_memory_id IN changed AND edge.relation='followed_by' AND edge.weight >= ? AND node.kind='utterance'
       ` : '')
       + ') SELECT memory_id, count(*) AS count FROM memory_embeddings WHERE memory_id IN watched GROUP BY memory_id')
-      .all(JSON.stringify(memoryIds), ...(utteranceNeighbors ? [UTTERANCE_EMBEDDING_MINIMUM_WEIGHT, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT] : []))
+      .all(JSON.stringify(memoryIds), ...(includeNeighbors ? [UTTERANCE_EMBEDDING_MINIMUM_WEIGHT, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT] : []))
       .map(row => ({ ...row, input: embeddingInput(repository, repository.getMemory(row.memory_id)) }));
     const result = mutation();
     const refresh = [];

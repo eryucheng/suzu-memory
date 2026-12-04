@@ -8,6 +8,7 @@ import { eventSourceInputEligible } from './event-source-contract.mjs';
 import { syncPersonProjection } from './person-projection.mjs';
 import { memoryWorldsCompatible } from "./ontology.mjs";
 import { parseJson } from './repository-shared.mjs';
+import { attachRollbackError, rollbackSqliteBoundary, sqliteTransactionActive } from './sqlite-transaction.mjs';
 import {
   inputEventMethods,
   ingestionDecisionMethods,
@@ -35,8 +36,17 @@ import {
 
 export { inputEventContentHash } from './repository-input-events.mjs';
 
+const transactionsByConnection = new WeakMap();
+
 export class MemoryRepository {
+  #connectionTransaction;
+
   constructor(database, { timeZone = DEFAULT_MEMORY_TIME_ZONE } = {}) {
+    // SQLite can unwind all savepoints, including those opened by other
+    // repositories on this connection. Share failure state through that stack.
+    const transaction = transactionsByConnection.get(database) ?? { frame: null, failure: null };
+    this.#connectionTransaction = transaction;
+    transactionsByConnection.set(database, transaction);
     this.timeZone = timeZone;
     // Restricted read adapters can wrap a connection whose functions are already registered.
     if (typeof database.function === 'function') {
@@ -57,10 +67,28 @@ export class MemoryRepository {
         )));
     }
     this.sourceEpoch = guardSourceEpoch(database, () => {
+      this.#assertTransactionUsable();
       currentEventSourceExecution()?.signal?.throwIfAborted();
       assertRepositoryWriteCurrent(this);
+    }, error => {
+      if (!transaction.frame || transaction.failure) return;
+      try {
+        if (sqliteTransactionActive(database)) return;
+      } catch (stateError) {
+        attachRollbackError(error, stateError);
+      }
+      // Record the original error before a callback can catch it and write
+      // again on a connection that SQLite has returned to autocommit.
+      transaction.failure = { error };
+    }, () => {
+      const frame = transaction.frame;
+      if (!frame) return;
+      const epochs = frame.epochs ??= new Map();
+      const epoch = this.sourceEpoch;
+      if (!epochs.has(epoch)) epochs.set(epoch, epoch.checkpoint());
     });
     this.database = this.sourceEpoch.database;
+    transactionsByConnection.set(this.database, transaction);
     this.transactionDepth = 0;
   }
 
@@ -69,46 +97,80 @@ export class MemoryRepository {
     return `${local}:${external}`;
   }
 
-  transaction(callback, { rollbackWhen = null, savepoint: nestedWrite = false } = {}) {
+  #assertTransactionUsable() {
+    const { failure } = this.#connectionTransaction;
+    if (failure) throw failure.error;
+  }
+
+  // The legacy savepoint option remains accepted; the connection's existing
+  // transaction (or a repository parent frame) determines ownership.
+  transaction(callback, { rollbackWhen = null } = {}) {
+    this.#assertTransactionUsable();
+    const transaction = this.#connectionTransaction;
     const depth = this.transactionDepth;
-    let parentChanges = this.personProjectionChanges;
-    const nested = depth > 0 || nestedWrite;
-    const sourceEpoch = this.sourceEpoch.checkpoint();
-    const savepoint = `memory_nested_${depth}`;
-    this.database.exec(nested ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
-    this.transactionDepth += 1;
+    const parentChanges = this.personProjectionChanges;
+    const parentFrame = transaction.frame;
+    const savepointDepth = parentFrame?.depth ?? 0;
+    const savepoint = parentFrame || sqliteTransactionActive(this.database) ? `memory_nested_${savepointDepth}` : null;
+    this.database.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+    const frame = { depth: savepointDepth + 1, epochs: null };
+    transaction.frame = frame;
+    this.transactionDepth = depth + 1;
     this.personProjectionChanges = null;
     const declined = {};
-    let result;
+    let result, projection, completed = false;
     try {
       result = callback();
-      if (rollbackWhen?.(result)) throw declined;
-      const projection = this.personProjectionChanges;
+      this.#assertTransactionUsable();
+      const shouldRollback = rollbackWhen?.(result);
+      this.#assertTransactionUsable();
+      if (shouldRollback) throw declined;
+      projection = this.personProjectionChanges;
       if (projection && !depth) syncPersonProjection(this, { memoryIds: [...projection.facts],
         searchMemoryIds: projection.search, entityChanges: projection.entities });
-      this.database.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
-      if (projection && depth) {
-        this.personProjectionChanges = parentChanges;
-        for (const id of projection.facts) this.queuePersonProjection({ factId: id });
-        for (const id of projection.search) this.queuePersonProjection({ searchId: id });
-        for (const [agentId, ids] of projection.entities) for (const entityId of ids) this.queuePersonProjection({ agentId, entityId });
-        parentChanges = this.personProjectionChanges;
+      this.#assertTransactionUsable();
+      this.database.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+      completed = true;
+    } catch (caught) {
+      const error = transaction.failure ? transaction.failure.error : caught;
+      try {
+        if (!rollbackSqliteBoundary(this.database, savepoint)) {
+          if (error === declined) throw new Error('SQLite transaction ended before conditional rollback.');
+          transaction.failure ??= { error };
+        }
+      } catch (rollbackError) {
+        if (error === declined) {
+          transaction.failure ??= { error: rollbackError };
+          throw rollbackError;
+        }
+        transaction.failure ??= { error };
+        attachRollbackError(error, rollbackError);
       }
-      return result;
-    } catch (error) {
-      if (!nested) {
-        this.database.exec("ROLLBACK");
-      } else {
-        this.database.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        this.database.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      }
-      this.sourceEpoch.restore(sourceEpoch);
       if (error === declined) return result;
       throw error;
     } finally {
+      if (frame.epochs) {
+        if (!completed) {
+          for (const [epoch, observed] of frame.epochs) epoch.restore(observed);
+        } else if (parentFrame) {
+          // A released savepoint can still be undone by its parent. Retain
+          // the first observation per repository at that parent boundary.
+          const epochs = parentFrame.epochs ??= new Map();
+          for (const [epoch, observed] of frame.epochs) if (!epochs.has(epoch)) epochs.set(epoch, observed);
+        }
+      }
       this.personProjectionChanges = parentChanges;
       this.transactionDepth = depth;
+      transaction.frame = parentFrame;
+      if (!parentFrame) transaction.failure = null;
     }
+    // A child contributes projection work only after its boundary succeeded.
+    if (projection && depth) {
+      for (const id of projection.facts) this.queuePersonProjection({ factId: id });
+      for (const id of projection.search) this.queuePersonProjection({ searchId: id });
+      for (const [agentId, ids] of projection.entities) for (const entityId of ids) this.queuePersonProjection({ agentId, entityId });
+    }
+    return result;
   }
 }
 

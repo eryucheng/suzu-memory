@@ -6,6 +6,7 @@ import { MemoryRepository } from "./repository.mjs";
 import { MIGRATIONS, SCHEMA_VERSION } from "./schema.mjs";
 import { ensureMemorySearchTables, searchTablesReady } from './search-database.mjs';
 import { CREATE_REPORTED_COUNTERPART_INDEX, PERSON_FACT_AFFIRMATION_KEY, REPORTED_COUNTERPART_INDEX } from './person-storage.mjs';
+import { attachRollbackError, rollbackSqliteBoundary } from './sqlite-transaction.mjs';
 
 function isoNow() {
   return new Date().toISOString();
@@ -42,7 +43,11 @@ function applyMigrations(database) {
       }
       database.exec("COMMIT");
     } catch (error) {
-      database.exec("ROLLBACK");
+      try {
+        rollbackSqliteBoundary(database);
+      } catch (rollbackError) {
+        attachRollbackError(error, rollbackError);
+      }
       throw error;
     } finally {
       if (migration.foreignKeysOff) database.exec('PRAGMA foreign_keys = ON');
