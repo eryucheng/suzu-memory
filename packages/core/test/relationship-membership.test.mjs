@@ -1,3 +1,4 @@
+import { createDatabaseAt } from './schema-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import os from 'node:os';
@@ -10,7 +11,7 @@ test('opening a v69 database removes generated groups and links while preserving
   const filename = path.join(directory, 'memory.db');
   const agentId = 'owner';
   const automatic = 'deterministic-relationship-membership-v1';
-  const before = openMemoryDatabase(filename);
+  const before = createDatabaseAt(filename, 69);
   let primary, generated, adopted, expanded, renamed, participantIds;
   try {
     const repository = new MemoryRepository(before);
@@ -41,8 +42,6 @@ test('opening a v69 database removes generated groups and links while preserving
       memberRole: 'organizer', provenance: 'human' });
     before.prepare("UPDATE relationships SET label='爬山队', updated_at='2099-01-01T00:00:00.000Z' WHERE id=?").run(renamed.id);
 
-    // Version 70 changes data only. Restore the migration marker to exercise reopening a v69 store.
-    before.prepare('DELETE FROM schema_migrations WHERE version=70').run();
   } finally {
     before.close();
   }

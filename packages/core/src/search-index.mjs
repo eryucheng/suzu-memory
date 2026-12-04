@@ -90,44 +90,6 @@ export function buildMemorySearchDocument(memory, { content = memory.content, co
   return { title, content: [body, extra].filter(Boolean).join('\n') };
 }
 
-export function backfillConceptSearchRows(database) {
-  if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_fts'").get()) return;
-  const memories = database.prepare(`SELECT DISTINCT node.id, node.agent_id FROM memory_entities link
-    JOIN entities entity ON entity.id = link.entity_id AND entity.kind = 'concept'
-    JOIN memory_nodes node ON node.id = link.memory_id`).all();
-  const read = database.prepare(`SELECT fts.rowid, fts.title, fts.content, node.content AS original_content
-    FROM memory_fts_rows search JOIN memory_fts fts ON fts.rowid=search.fts_rowid
-    JOIN memory_nodes node ON node.id=search.memory_id WHERE search.memory_id=?`);
-  const update = database.prepare('UPDATE memory_fts SET content=? WHERE rowid=?');
-  const lexical = database.prepare('UPDATE memory_fts_rows SET lexical_text=? WHERE fts_rowid=?');
-  const byAgent = new Map();
-  for (const memory of memories) {
-    const ids = byAgent.get(memory.agent_id) || [];
-    ids.push(memory.id); byAgent.set(memory.agent_id, ids);
-  }
-  for (const [agentId, ids] of byAgent) for (let offset = 0; offset < ids.length; offset += 256) {
-    const batch = ids.slice(offset, offset + 256), labelsById = memoryConceptLabels(database, agentId, batch);
-    for (const id of batch) for (const row of read.all(id)) {
-      const labels = labelsById.get(id);
-      const extra = conceptSearchText(`${row.title}\n${row.content}`, labels);
-      if (extra) update.run(`${row.content}\n${extra}`, row.rowid);
-      const original = `${row.title}\n${row.original_content}`;
-      lexical.run(normalizedSearchDocument(`${original}\n${conceptSearchText(original, labels)}`), row.rowid);
-    }
-  }
-}
-
-export function backfillSearchRows(database) {
-  const table = database.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_fts'").get();
-  if (!table) return;
-  const insert = database.prepare(`INSERT OR REPLACE INTO memory_fts_rows(fts_rowid,memory_id,agent_id,lexical_text)
-    VALUES(?,?,?,?)`);
-  for (const row of database.prepare(`SELECT fts.rowid,fts.memory_id,node.agent_id,node.title,node.content
-    FROM memory_fts fts JOIN memory_nodes node ON node.id=fts.memory_id`).all()) {
-    insert.run(row.rowid, row.memory_id, row.agent_id, normalizedSearchDocument(`${row.title}\n${row.content}`));
-  }
-}
-
 export function removeSearchRows(database, memoryId) {
   const people = database.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_fts_people'").get();
   if (people && database.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_fts_people_terms'").get()) {

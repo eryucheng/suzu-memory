@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createDatabaseAt } from './schema-fixture.mjs';
 import { MemoryRepository, openMemoryDatabase, SCHEMA_VERSION } from '../src/index.mjs';
 
 test('search updates replace prior matches and roll back with the memory', t => {
@@ -57,27 +58,6 @@ test('search honors match filters on SQLite adapters without statement iterators
   database.exec('BEGIN; ROLLBACK');
 });
 
-test('v44 search rows are backfilled without changing stored records or search ranks', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-search-migration-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const file = path.join(root, 'memory.db');
-  let database = openMemoryDatabase(file);
-  const repository = new MemoryRepository(database);
-  repository.upsertMemory({ id: 'legacy', agentId: 'test', kind: 'event', layer: 'episodic', content: '科技馆机器人展。' });
-  const before = repository.search('test', '科技馆');
-  for (const row of database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'retrieval_revision_%' OR name='memory_lexical_text_invalidate')").all()) {
-    database.exec(`DROP TRIGGER "${row.name}"`);
-  }
-  database.exec(`DROP TABLE memory_fts_rows; DELETE FROM schema_migrations WHERE version=45;
-    DELETE FROM memory_meta WHERE key IN ('retrieval-database-id','retrieval-revision');`);
-  database.close();
-  database = openMemoryDatabase(file);
-  try {
-    assert.deepEqual(new MemoryRepository(database).search('test', '科技馆'), before);
-    assert.equal(database.prepare('SELECT memory_id FROM memory_fts_rows').get().memory_id, 'legacy');
-  } finally { database.close(); }
-});
-
 for (const language of [
   { name: 'English', concept: 'optical astronomy', alias: 'night sky study', renamed: 'amateur stargazing',
     content: 'Avery attends the weekly activity.' },
@@ -88,11 +68,13 @@ for (const language of [
     const database = openMemoryDatabase(':memory:');
     t.after(() => database.close());
     const repository = new MemoryRepository(database);
-    repository.upsertMemory({ id: 'activity', agentId: 'test', kind: 'event', layer: 'episodic', content: language.content });
+    repository.upsertMemory({ id: 'activity', agentId: 'test', kind: 'event', layer: 'episodic', content: language.content, worldId: 'story', worldFrame: 'fictional' });
     const concept = repository.upsertEntity({ agentId: 'test', kind: 'concept', canonicalName: language.concept, aliases: [language.alias] });
     assert.equal(repository.search('test', language.alias).length, 0);
     repository.linkMemoryEntity({ memoryId: 'activity', entityId: concept.id });
-    assert.equal(repository.search('test', language.alias)[0].id, 'activity');
+    assert.equal(repository.search('test', language.alias, { worldId: 'story', worldFrame: 'fictional' })[0].id, 'activity');
+    assert.equal(repository.search('test', language.alias, { worldId: 'elsewhere' }).length, 0);
+    assert.equal(repository.search('another-agent', language.alias).length, 0);
     const before = repository.search('test', language.alias);
     repository.linkMemoryEntity({ memoryId: 'activity', entityId: concept.id });
     assert.deepEqual(repository.search('test', language.alias), before);
@@ -117,47 +99,18 @@ for (const language of [
   });
 }
 
-test('v50 concept links become searchable on upgrade while stored records and source scope stay unchanged', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-concept-migration-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const file = path.join(root, 'memory.db');
-  let database = openMemoryDatabase(file);
-  const repository = new MemoryRepository(database);
-  const memory = repository.upsertMemory({ id: 'legacy', agentId: 'test', kind: 'event', layer: 'episodic',
-    content: 'Avery helped there every weekend.', worldId: 'story', worldFrame: 'fictional' });
-  const concept = repository.upsertEntity({ agentId: 'test', kind: 'concept', canonicalName: 'community gardening' });
-  repository.linkMemoryEntity({ memoryId: memory.id, entityId: concept.id });
-  database.prepare('UPDATE memory_fts SET content=? WHERE memory_id=?').run(memory.content, memory.id);
-  database.prepare('UPDATE memory_fts_rows SET lexical_text=NULL WHERE memory_id=?').run(memory.id);
-  for (const row of database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'retrieval_revision_memory_entities_%' OR name='retrieval_revision_concept_names')").all()) {
-    database.exec(`DROP TRIGGER "${row.name}"`);
-  }
-  database.exec('DELETE FROM schema_migrations WHERE version=51');
-  assert.equal(repository.search('test', 'gardening').length, 0);
-  database.close();
-  database = openMemoryDatabase(file);
-  try {
-    const upgraded = new MemoryRepository(database);
-    assert.deepEqual(upgraded.getMemory(memory.id), memory);
-    assert.equal(upgraded.search('test', 'gardening', { worldId: 'story', worldFrame: 'fictional' })[0].id, memory.id);
-    assert.equal(upgraded.search('test', 'gardening', { worldId: 'elsewhere' }).length, 0);
-    assert.equal(upgraded.search('another-agent', 'gardening').length, 0);
-
-  } finally { database.close(); }
-});
-
 test('v64 without an FTS table rebuilds current documents and v65 identity labels on open', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-fts-recovery-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'memory.db');
-  let db = openMemoryDatabase(file);
+  let db = createDatabaseAt(file, 64);
   try {
     const repo = new MemoryRepository(db);
     for (const [id, content] of [['occupation', '我是建筑师。'], ['education', '我学的是汉语言文学。']]) {
       repo.upsertMemory({ agentId: 'test', id, kind: 'fact', layer: 'semantic', content,
         stateFamily: 'identity', metadata: { stateTarget: { identityField: id } } });
     }
-    db.exec('DROP TABLE memory_fts; DELETE FROM schema_migrations WHERE version=65');
+    db.exec('DROP TABLE memory_fts');
     db.close();
     db = null;
     db = openMemoryDatabase(file);
@@ -176,7 +129,7 @@ test('upgrading archived utterances removes inherited search labels and keeps di
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-utterance-label-upgrade-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'memory.db');
-  let database = openMemoryDatabase(file);
+  let database = createDatabaseAt(file, 53);
   try {
     const repository = new MemoryRepository(database);
     const concept = repository.upsertEntity({ agentId: 'test', kind: 'concept',
@@ -201,7 +154,6 @@ test('upgrading archived utterances removes inherited search labels and keeps di
     const query = 'recovery point objective';
     const ids = repo => repo.search('test', query).map(item => item.id).sort();
     assert.deepEqual(ids(repository), ['backup', 'event', 'inspection']);
-    database.exec('DELETE FROM schema_migrations WHERE version = 54');
     database.close();
     database = null;
     database = openMemoryDatabase(file);

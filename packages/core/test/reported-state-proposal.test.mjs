@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { MIGRATIONS } from "../src/schema.mjs";
+import { createDatabaseAt, seedLegacyPreferences } from "./schema-fixture.mjs";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import fs from "node:fs";
@@ -1170,11 +1170,11 @@ for (const originReview of ['pending', 'accepted']) for (const action of ['accep
   });
 }
 
-function pendingGoalFixture(t, world) {
+function pendingGoalFixture(t, world, version) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pending-reported-goal-"));
   const databasePath = path.join(root, "memory.db");
-  const database = openMemoryDatabase(databasePath);
-  t.after(() => { database.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const database = version ? createDatabaseAt(databasePath, version) : openMemoryDatabase(databasePath);
+  t.after(() => { if (database.isOpen) database.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const repository = new MemoryRepository(database);
   const canonicalKey = "user:goal:exhibition";
   function propose({ id, action = "create", previous = null, content, time = "2026-08-02T08:00:00.000Z" }) {
@@ -1311,7 +1311,7 @@ test('applying and dismissing a state dispute each retire the dependent topic an
 
 for (const legacySuspension of [false, true]) test(`v63 preserves reported state ownership and suspended replacement recovery, legacy=${legacySuspension}`, t => {
   const world = { reality: 'fictional', worldId: 'novel', worldFrame: 'relational' };
-  const { repository, database, databasePath, propose } = pendingGoalFixture(t, world);
+  const { repository, database, databasePath, propose } = pendingGoalFixture(t, world, 62);
   const agentId = 'agent-test';
   const first = propose({ id: 'visit', content: 'On Saturday I plan to visit the observatory.' });
   const original = applyReportedStateProposal(repository, { agentId, proposalId: first.id }).memory;
@@ -1328,7 +1328,7 @@ for (const legacySuspension of [false, true]) test(`v63 preserves reported state
   if (legacySuspension) database.prepare(`UPDATE memory_reported_state_proposals
     SET metadata_json = json_set(metadata_json, '$.reportedStateTransitionSuspended', json(?)) WHERE id = ?`)
     .run(JSON.stringify({ previousVersion: option.previousVersion }), later.id);
-  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  database.close();
   const upgraded = openMemoryDatabase(databasePath);
   try {
     const repo = new MemoryRepository(upgraded);
@@ -1349,7 +1349,7 @@ for (const legacySuspension of [false, true]) test(`v63 preserves reported state
 test('v63 preserves alternate predecessors of a resumed reported state', t => {
   const { repository, database, databasePath, propose } = pendingGoalFixture(t, {
     reality: 'fictional', worldId: 'novel', worldFrame: 'relational',
-  });
+  }, 62);
   const agentId = 'agent-test';
   const apply = proposal => applyReportedStateProposal(repository, { agentId, proposalId: proposal.id }).memory;
   const initial = apply(propose({ id: 'saturday-visit', content: 'I plan to visit the observatory on Saturday.' }));
@@ -1366,7 +1366,7 @@ test('v63 preserves alternate predecessors of a resumed reported state', t => {
   assert.equal(repository.getMemory(third.id).status, 'active');
   const transition = readReportedStateTransition(repository, repository.getReportedStateProposal(agentId, latest.id));
   assert.ok(transition.alternatives.some(({ transition: option }) => option.memoryId === second.id));
-  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  database.close();
   const upgraded = openMemoryDatabase(databasePath);
   try {
     const repo = new MemoryRepository(upgraded);
@@ -1385,7 +1385,8 @@ test('v63 preserves alternate predecessors of a resumed reported state', t => {
 
 test('v63 preserves the reported preference version and leaves a manually edited state independent', t => {
   const world = { reality: 'hypothetical', worldId: 'thought-experiment', worldFrame: 'physical' };
-  const { repository, database, databasePath, propose } = pendingGoalFixture(t, world);
+  const { repository, database, databasePath, propose } = pendingGoalFixture(t, world, 62);
+  seedLegacyPreferences(database);
   const agentId = 'agent-test', canonicalKey = 'user:preference:tea';
   const observation = addReportedBeliefObservation(repository, { id: 'tea-preference', stateFamily: 'preference', canonicalKey,
     signal: 'explicit_preference', sourceContent: 'In this scenario I like tea.', content: 'I like tea.', world });
@@ -1401,7 +1402,7 @@ test('v63 preserves the reported preference version and leaves a manually edited
   const oldVersion = repository.getReportedStateProposal(agentId, goal.id).metadata.reportedStateApplication.version;
   repository.editMemoryManually({ agentId, memoryId: editable.id, patch: { content: 'My plan is to visit the planetarium.' } });
   assert.equal(appliedReportedStateMemory(repository, repository.getReportedStateProposal(agentId, goal.id)), null);
-  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  database.close();
   const upgraded = openMemoryDatabase(databasePath);
   try {
     const repo = new MemoryRepository(upgraded);
@@ -1493,7 +1494,6 @@ test('withdraws legacy reported-state reinforcement and keeps later independent 
   assert.deepEqual(new Set(current.sources.map(source => source.id)), new Set(draft.evidenceSourceIds));
 });
 
-
 for (const [language, original, query, cancelled, replacement] of [
   ['Chinese', '周末去看展的计划已经确定，我准备周六去看展。', '看展的计划', '我不去了。', '改成周日，地点换到东馆。'],
   ['English', 'I plan to visit the art exhibition on Saturday.', 'exhibition plans', 'I am not going.', "Let's make it Sunday at the east hall instead."],
@@ -1564,7 +1564,6 @@ for (const [language, original, query, cancelled, replacement] of [
     assert.ok(bounded.context.includes(current.content));
   });
 }
-
 
 for (const action of ['cancel', 'supersede']) test('state updates retain source-scope boundaries: ' + action, async t => {
   const { repository, database, databasePath, propose } = pendingGoalFixture(t);
@@ -1900,35 +1899,6 @@ test("maintenance applies an older pending cancellation that already has a provi
   assert.ok(repository.getMemory(pending.id).metadata.reportedStateTransition);
   const dismissed = resolveReportedStateProposal(repository, { agentId: "agent-test", proposalId: cancellation.id, action: "dismiss" });
   assert.equal(dismissed.restored.status, "active");
-});
-
-test("repairs only derived reported world attributes with matching semantic provenance", t => {
-  const { database, repository } = setup(); t.after(() => database.close());
-  const observation = addReportedBeliefObservation(repository);
-  database.prepare("UPDATE memory_nodes SET world_id=?, world_frame=? WHERE id=?").run("story-a", "fictional", observation.memory_id);
-  const draft = repository.upsertMemory({ id: "semantic-world-draft", agentId: "agent-test", kind: "belief_state", layer: "provisional",
-    content: "Within this story, the subject finds rain peaceful.", title: "Rain", subjectRole: "user", subjectKey: "user",
-    reality: "fictional", worldId: "story-a", worldFrame: "fictional",
-    metadata: { stateAnalysisDraft: true, stateAnalysisRequestId: "world-request" } });
-  const proposal = repository.recordReportedStateProposal({ agentId: "agent-test", stateFamily: "belief", subjectRole: "user", subjectKey: "user",
-    canonicalKey: TARGET, action: "create", proposedState: beliefDraft(observation), reviewVersion: "test-world", inputHash: "world-input",
-    selectedObservationId: observation.id, consideredObservationIds: [observation.id],
-    metadata: { semanticMemoryId: draft.id, stateAnalysisRequestId: "world-request", semanticMemorySnapshot: { title: draft.title, content: draft.content } } });
-  const pending = materializeReportedStateProposal(repository, { agentId: "agent-test", proposalId: proposal.id }).memory;
-  const formal = resolveReportedStateProposal(repository, { agentId: "agent-test", proposalId: proposal.id, action: "accept" }).memory;
-  assert.equal(formal.reality, "fictional");
-  database.prepare("UPDATE memory_nodes SET reality='real' WHERE id=?").run(formal.id);
-  const other = repository.upsertMemory({ id: "other-world-derived", agentId: "agent-test", kind: "belief_state", layer: "semantic",
-    subjectRole: "user", subjectKey: "user", content: "A different world", reality: "real", worldId: "story-b", worldFrame: "fictional",
-    metadata: { reportedStateProposalId: proposal.id } });
-  const migration = MIGRATIONS.find(item => item.version === 47);
-  database.exec(migration.sql);
-  assert.equal(repository.getMemory(formal.id).reality, "fictional");
-  assert.equal(repository.getMemory(other.id).reality, "real");
-  assert.equal(repository.getMemory(pending.id).status, "deleted");
-  const writes = Number(database.prepare("SELECT total_changes() AS n").get().n);
-  database.exec(migration.sql);
-  assert.equal(Number(database.prepare("SELECT total_changes() AS n").get().n), writes);
 });
 
 for (const action of ['accept', 'dismiss']) test(`a fictional goal completion and ${action} preserve the real goal`, t => {

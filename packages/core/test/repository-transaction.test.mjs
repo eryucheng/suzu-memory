@@ -1,3 +1,4 @@
+import { createDatabaseAt } from './schema-fixture.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -349,10 +350,9 @@ function filePath(t) {
 
 test('migration reporting retains SQLite auto-rollback diagnostics', t => {
   const file = filePath(t);
-  const db = new DatabaseSync(sqliteFilePath(file));
+  const db = createDatabaseAt(file, 72);
   try {
-    db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT;
-      CREATE TRIGGER fail_registration BEFORE INSERT ON schema_migrations
+    db.exec(`CREATE TRIGGER fail_registration BEFORE INSERT ON schema_migrations WHEN NEW.version=73
       BEGIN SELECT RAISE(ROLLBACK, 'migration registration failed'); END;`);
   } finally {
     db.close();
@@ -360,8 +360,8 @@ test('migration reporting retains SQLite auto-rollback diagnostics', t => {
   assert.throws(() => openMemoryDatabase(file), { code: 'ERR_SQLITE_ERROR', message: 'migration registration failed' });
   const raw = new DatabaseSync(sqliteFilePath(file));
   try {
-    assert.deepEqual(raw.prepare('SELECT version FROM schema_migrations').all(), []);
-    assert.equal(raw.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_nodes'").get(), undefined);
+    assert.equal(raw.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 72);
+    assert.equal(raw.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_nodes_utterance_time'").get(), undefined);
     raw.exec('DROP TRIGGER fail_registration');
   } finally {
     raw.close();

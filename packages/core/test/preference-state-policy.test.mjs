@@ -1,3 +1,4 @@
+import { createDatabaseAt, seedLegacyPreferences } from './schema-fixture.mjs';
 import assert from "node:assert/strict";
 import os from 'node:os';
 import path from 'node:path';
@@ -71,7 +72,8 @@ function label(evidence, signal, direction, overrides = {}) {
 
 test('v63 preserves ownership and dismissal of a materialized inferred preference', () => {
   const filename = path.join(createTestDirectory(path.join(os.tmpdir(), 'preference-v63-')), 'memory.db');
-  const database = closeAfterTests(openMemoryDatabase(filename));
+  const database = closeAfterTests(createDatabaseAt(filename, 62));
+  seedLegacyPreferences(database);
   const repository = new MemoryRepository(database);
   const agentId = 'agent-test';
   const choice = evidenceMemory(repository, { id: 'dusk-puzzle-choice', content: 'The character chose the astronomy puzzle.',
@@ -82,7 +84,7 @@ test('v63 preserves ownership and dismissal of a materialized inferred preferenc
     proposedLevel: 'selection_tendency', previewStatus: 'selection-tendency', policyVersion: 'preference-test-v1',
     evidence: [label(choice, 'active_choice', 'support')] });
   assert.equal(appliedPreferenceStateMemory(repository, proposal)?.world_frame, 'physical');
-  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  database.close();
   const repo = new MemoryRepository(closeAfterTests(openMemoryDatabase(filename)));
   const upgraded = repo.getPreferenceStateProposal(agentId, proposal.id);
   const result = appliedPreferenceStateMemory(repo, upgraded);
@@ -388,7 +390,6 @@ test("confirming a historical preference records its audit while preserving the 
   assert.equal(repository.getMemory('newer-current').status, 'active');
   database.close();
 });
-
 
 test("a fictional preference and its closure leave the real preference current", t => {
   const { database, repository } = setup(); t.after(() => database.close());

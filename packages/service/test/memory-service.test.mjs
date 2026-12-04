@@ -11,13 +11,13 @@ import { runImmediateMemoryMaintenance } from '@suzu-memory/maintenance';
 import {
   MemoryRepository,
   inputEventContentHash,
-  SCHEMA_VERSION,
   memoryRetrievalContextSourceHash,
   measureModelInputTokens,
   openMemoryDatabase,
   proposeMemoryStructure,
   proposeMemoryRelation,
   readOrganizationInput,
+  sqliteFilePath,
   validateStructureMembership,
 } from "@suzu-memory/core";
 
@@ -463,28 +463,15 @@ test("trace persistence and activation can be selected independently", async () 
   assert.equal(replay.trace.reactivation.applied, 0);
   assert.equal(service.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")).activation_count, 1);
   service.reactivateRecall({ activationId: "message-b", memoryIds: ["event-museum"], now: options.now });
+  const state = service.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum"));
   const reopened = closeAfterTests(createMemoryService({ dataRoot: service.paths.dataRoot, agentId: service.agentId }));
   assert.equal(reopened.reactivateRecall({ activationId: "message-a", memoryIds: ["event-museum"], now: options.now }).applied, 0);
+  assert.deepEqual(reopened.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")), state);
   assert.equal(reopened.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")).activation_count, 2);
   assert.equal(reopened.reactivateRecall({ activationId: "policy-off", memoryIds: ["event-museum"],
     options: { recallReactivation: { enabled: false } } }).status, "disabled");
   assert.equal(reopened.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")).activation_count, 2);
   await assert.rejects(service.search("科技馆", { ...options, persistTrace: false, reactivate: true }), /stable activationId/);
-});
-
-test("receipt migration preserves existing activation state", async () => {
-  const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "agent-test" }));
-  service.initialize();
-  seedMemory(service);
-  const recalled = await service.search("科技馆", { reactivate: true });
-  const previous = service.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum"));
-  service.withRepository((_repository, database) => database.exec("DROP TABLE memory_recall_reactivation_receipts; DELETE FROM schema_migrations WHERE version=44"));
-  const migrated = closeAfterTests(createMemoryService({ dataRoot: service.paths.dataRoot, agentId: service.agentId }));
-  assert.equal(migrated.info().database.schemaVersion, SCHEMA_VERSION);
-  assert.deepEqual(migrated.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")), previous);
-  const reapplication = migrated.withRepository(repository => repository.applyRecallReactivation({ agentId: service.agentId,
-    traceId: recalled.trace.id, policy: service.defaults.retrieval.recallReactivation }));
-  assert.equal(reapplication.applied, 0);
 });
 
 test("service scopes explicit worlds end-to-end without breaking unscoped callers", async () => {
@@ -1667,6 +1654,37 @@ for (const depth of ['normal', 'deep']) test(`service creates verified backups a
     service.getMemory("event-museum").memory.content,
     "用户上周六去了科技馆，并参观了机器人展。",
   );
+});
+
+test('backup preview, creation, restore and import reject a future database without touching source or target', t => {
+  const options = agentId => ({ dataRoot: temporaryDirectory(), agentId });
+  const source = closeAfterTests(createMemoryService(options('schema-source')));
+  const target = closeAfterTests(createMemoryService(options('schema-target')));
+  source.initialize();
+  target.initialize();
+  seedMemory(target);
+  const file = source.paths.databasePath;
+  const writer = new DatabaseSync(sqliteFilePath(file));
+  t.after(() => writer.close());
+  writer.exec("INSERT INTO schema_migrations VALUES (75, 'newer-engine', '2026-12-06T00:00:00Z')");
+  const bytes = file => ['', '-wal', '-shm', '-journal'].map(suffix =>
+    fs.existsSync(file + suffix) ? fs.readFileSync(file + suffix) : null);
+  const original = bytes(file);
+  const targetBefore = bytes(target.paths.databasePath);
+  const confirm = { confirmAgentId: target.agentId };
+  const destinationPath = path.join(temporaryDirectory(), 'denied-backup.db');
+  for (const action of [
+    () => target.inspectDatabaseBackup(file),
+    () => target.inspectDatabaseImport(file),
+    () => target.restoreDatabaseBackup(file, confirm),
+    () => target.importDatabaseAsAgent(file, confirm),
+    () => source.backupDatabase({ destinationPath }),
+  ]) {
+    assert.throws(action, { code: 'MEMORY_SCHEMA_TOO_NEW', found: 75 });
+    assert.deepEqual(bytes(file), original);
+    assert.deepEqual(bytes(target.paths.databasePath), targetBefore);
+    assert.equal(fs.existsSync(destinationPath), false);
+  }
 });
 
 test("service imports another Agent database by rebinding its scoped records to the target Agent", async () => {
