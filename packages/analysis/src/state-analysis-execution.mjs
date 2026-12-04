@@ -68,6 +68,7 @@ async function runClaimed(options, workerId, callback) {
           ])).digest('hex');
           const previous = repository.getStateAnalysisRequest(agentId, requestId).metadata.firstStage;
           return {
+            contractHash,
             generation: previous?.version === 1 && previous.contractHash === contractHash
               ? { ...previous.generation, usage: null, costAmount: 0,
                 metadata: { ...previous.generation.metadata, firstStageReplayed: true } } : null,
@@ -95,7 +96,7 @@ async function runClaimed(options, workerId, callback) {
 
 // All members settle before releasing any ownership. Each continuation has its
 // own write guard; an obsolete member cannot invalidate an unrelated sibling.
-export async function withStateAnalysisExecutions(options, requestIds, callback, { prepare, onSettled } = {}) {
+export async function withStateAnalysisExecutions(options, requestIds, callback, { prepare, onSettled, finalize } = {}) {
   const { repository, agentId, leaseSeconds = 900 } = options;
   if (!repository) throw new Error('State analysis request processing requires a repository.');
   const workerId = randomUUID();
@@ -115,8 +116,14 @@ export async function withStateAnalysisExecutions(options, requestIds, callback,
         new Error('State analysis evidence changed during draft indexing.'), { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
     };
     const prepared = await prepare?.(claimed, assertLeaseAndEvidence);
-    return await Promise.allSettled(requestIds.map(requestId => runClaimed({ ...options, ...prepared, requestId }, workerId, callback)
+    const initial = await Promise.allSettled(requestIds.map(requestId => runClaimed({ ...options, ...prepared, requestId }, workerId, callback)
       .finally(() => onSettled?.(requestId))));
+    if (!finalize) return initial;
+    const owned = new Set(claimed.map(request => request.id));
+    return await finalize(initial, (requestId, resume) => {
+      if (!owned.has(requestId)) throw new Error('State analysis continuation requires a claimed request.');
+      return runClaimed({ ...options, requestId }, workerId, resume);
+    });
   } finally {
     // Source cancellation leaves recovery to its fence; a replacement worker's
     // lease must survive late cleanup by this worker.

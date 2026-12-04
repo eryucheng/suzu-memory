@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMaterials,
   memoryWorldsCompatible, timestampInTimeZone, personModelTextInstruction,
@@ -7,7 +8,7 @@ import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMateri
 import { detectExtractionLanguage, extractionContextLanguage, extractionOutputLanguage } from '@suzu-memory/extraction';
 import { appendUsageEvent } from '@suzu-memory/usage-ledger';
 import { GENERAL_STATE_JUDGMENT_LANE, STATE_JUDGMENT_SCHEMA_NAME, isGeneralStateJudgmentFamily,
-  stateJudgmentSchema, inspectStateJudgmentResults } from './state-judgment-contract.mjs';
+  STATE_JUDGMENT_CONTAINER_FAILURE, stateJudgmentSchema, inspectStateJudgmentResults } from './state-judgment-contract.mjs';
 import { previousIdentityValues } from './state-judgment-storage.mjs';
 import { analysisEvidenceOutputLanguage, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 import { stateTargetsCompatible } from './state-memory-candidates.mjs';
@@ -267,11 +268,33 @@ function usagePortion(receipt, index) {
 }
 
 export function createStateJudgmentBatch({ generator, requestIds, agentId, usageLedgerPath, concurrency = 4, ...budgetOptions }) {
+  const runInBatchScope = AsyncLocalStorage.snapshot();
   const budget = modelRequestTokenBudget(generator, budgetOptions);
   const maximumConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 4;
   const waiting = new Set(requestIds);
   const ready = new Map();
+  const blockers = new Map();
+  let lanes = [];
   let started = false;
+
+  // First-pass attempts always settle, including those waiting for a retry.
+  // The same ordered lanes are then used for recovery under the group lease.
+  async function settle(job, { response, error } = {}) {
+    if (job.settled) return;
+    job.settled = true;
+    const lane = job.isolationLane;
+    const predecessorId = blockers.get(lane);
+    if (predecessorId) job.resolve({ predecessorId, staged: response?.result ? response : null });
+    else if (error) job.reject(error);
+    else job.resolve(response);
+    const outcome = await job.finished;
+    if (!predecessorId && outcome && (!outcome.request || outcome.request.status === 'pending')) {
+      blockers.set(lane, job.request.id);
+    }
+  }
+
+  const byLane = (items, callback) => Promise.all([...Map.groupBy(items, job => job.isolationLane).values()]
+    .map(async lane => { for (const job of lane) await callback(job); }));
 
   async function account(receipt, jobs) {
     if (!usageLedgerPath || !receipt?.model || !receipt?.usage) return null;
@@ -289,16 +312,15 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
     return runModelRequestBatches(jobs, { budget,
       prepare: items => ({ ...buildStateJudgmentBatch(items), estimatedOutputTokens: budget.maximumReservedOutputTokens }),
       async refresh(items, dispatched) {
-        const valid = [], deferred = [];
+        const valid = new Set(), deferred = new Set();
         const laneStates = new Map();
-        for (const job of items) {
-          const lane = stateJudgmentIsolationKey(job);
+        await byLane(items, async job => {
+          const lane = job.isolationLane;
           const state = laneStates.get(lane);
-          if (state === 'paused') {
-            deferred.push(job);
-            continue;
-          }
+          if (blockers.has(lane)) return settle(job);
+          if (state === 'paused') { deferred.add(job); return; }
           try {
+            if (job.refreshError) throw job.refreshError;
             if (dispatched || preceded.has(job) || state === 'replayed') {
               const fresh = await job.refresh();
               if (fresh.problem) throw Object.assign(new Error(fresh.problem), { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
@@ -306,28 +328,33 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
             }
             if (!job.checkpoint.generation) {
               job.execution.assertCurrent();
-              laneStates.set(lane, 'pending');
-              valid.push(job);
-            } else if (state === 'pending') {
+              laneStates.set(lane, 'unsent');
+              valid.add(job);
+            } else if (state === 'unsent') {
               // Recheck this checkpoint after the unsent predecessor settles.
               laneStates.set(lane, 'paused');
-              deferred.push(job);
+              deferred.add(job);
             } else {
               job.execution.finishAnalysis();
-              job.resolve({ generation: job.checkpoint.generation, job });
-              await job.finished;
+              await settle(job, { response: { generation: job.checkpoint.generation, job } });
               laneStates.set(lane, 'replayed');
             }
-          } catch (error) { job.reject(error); }
-        }
-        return { items: valid, deferred };
+          } catch (error) {
+            if (state === 'unsent') {
+              job.refreshError = error;
+              laneStates.set(lane, 'paused');
+              deferred.add(job);
+            } else await settle(job, { error });
+          }
+        });
+        return { items: items.filter(job => valid.has(job)), deferred: items.filter(job => deferred.has(job)) };
       },
       send: dispatch,
       async onFailure(items, failure) {
         const error = typeof failure === 'string' ? stateAnalysisBudgetError(failure) : failure;
-        items.forEach((job, index) => job.reject(Object.assign(new Error(error.message, { cause: error }),
-          error, usagePortion(error, index))));
-        await Promise.all(items.map(job => job.finished));
+        const portions = new Map(items.map((job, index) => [job, usagePortion(error, index)]));
+        await byLane(items, job => settle(job, { error: Object.assign(new Error(error.message, { cause: error }),
+          error, portions.get(job)) }));
       },
     });
   }
@@ -345,20 +372,40 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
       }),
     };
     const metadata = (receipt, details) => ({ ...receipt.metadata, stateJudgmentBatch: { ...batchMetadata, ...details } });
-    let receipt;
+    const declarations = request.stateFamily === GENERAL_STATE_JUDGMENT_LANE
+      ? request.stateAnalysisTasks : scopes.map(scope => scope.taskId);
+    let receipt, inspection;
     try {
       generator.assertRequestBudget?.(request);
       receipt = await generator(request);
+      inspection = inspectStateJudgmentResults(request.stateFamily, receipt?.output, declarations);
     } catch (error) {
-      error.metadata = metadata(error, { failureReason: error.code || 'provider-error' });
-      await account(error, items);
-      throw error;
+      if (error.code !== 'MEMORY_TASK_SCHEMA_INVALID' || error.retryReason !== STATE_JUDGMENT_CONTAINER_FAILURE) {
+        error.metadata = metadata(error, { failureReason: error.code || 'provider-error' });
+        const warning = await account(error, items);
+        if (warning) error.metadata.usageWarnings = [warning];
+        throw error;
+      }
+      receipt = error;
+      inspection = inspectStateJudgmentResults(request.stateFamily, null, declarations);
     }
 
-    const declarations = request.stateFamily === GENERAL_STATE_JUDGMENT_LANE
-      ? request.stateAnalysisTasks : scopes.map(scope => scope.taskId);
-    const { results, ...taskIds } = inspectStateJudgmentResults(request.stateFamily, receipt.output, declarations);
-    const lanes = [...Map.groupBy(items.keys(), index => stateJudgmentIsolationKey(items[index])).values()];
+    const { results, malformedContainer, ...taskIds } = inspection;
+    if (malformedContainer) {
+      const truncated = receipt?.metadata?.outputTruncated;
+      const retryReason = truncated ? 'output-truncated' : STATE_JUDGMENT_CONTAINER_FAILURE;
+      const error = Object.assign(new Error('State judgment requires an object with a results array.',
+        { cause: receipt instanceof Error ? receipt : undefined }), usagePortion(receipt, 0), {
+        code: truncated ? 'MAX_TOKENS' : 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT', retryReason,
+        diagnostics: receipt?.diagnostics,
+        metadata: metadata(receipt || {}, { ...taskIds, malformedContainer, failureReason: retryReason }),
+      });
+      const warning = await account(error, items);
+      if (warning) error.metadata.usageWarnings = [warning];
+      return { remaining: items, reason: retryReason, error };
+    }
+
+    const lanes = [...Map.groupBy(items.keys(), index => items[index].isolationLane).values()];
     const remaining = new Map();
     const retryReasons = {};
     for (const [key, reason] of [['missingTaskIds', 'missing-task-id'], ['invalidTaskIds', 'invalid-task-result'],
@@ -382,33 +429,27 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
       ...(receipt.metadata?.outputTruncated && { outputTruncated: true }),
     });
     const warning = await account({ ...receipt, metadata: physicalMetadata }, items);
-    const live = new Set();
+    const outcomes = new Map();
     for (const [index, job] of items.entries()) {
-      if (!remaining.has(job)) {
-        try {
-          if (!scopes[index].codec.isCurrent()) throw Object.assign(new Error('Person evidence changed during state judgment.'),
-            { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
-          job.execution.finishAnalysis();
-          live.add(job);
-        }
-        catch (error) { job.reject(error); }
-      }
+      if (remaining.has(job)) continue;
+      const scope = scopes[index];
+      const info = usagePortion(receipt, index);
+      if (warning) info.metadata = { ...info.metadata, usageWarnings: [warning] };
+      try {
+        if (!scope.codec.isCurrent()) throw Object.assign(new Error('Person evidence changed during state judgment.'),
+          { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
+        job.execution.finishAnalysis();
+        const result = results.get(scope.taskId);
+        if (!result) throw Object.assign(new Error('State judgment requires one valid result for '+scope.taskId+'.'),
+          { code: 'STATE_JUDGMENT_RESULT_INVALID', retryReason: retryReasons[scope.taskId] });
+        outcomes.set(job, { response: { result, scope, generation: info, job } });
+      } catch (error) { outcomes.set(job, { error: Object.assign(error, info) }); }
     }
     await Promise.all(lanes.map(async lane => {
       for (const index of lane) {
         const job = items[index];
         if (remaining.has(job)) break;
-        if (live.has(job)) {
-          const scope = scopes[index];
-          const result = results.get(scope.taskId);
-          const info = usagePortion(receipt, index);
-          info.metadata = { ...info.metadata, ...(warning ? { usageWarnings: [warning] } : {}) };
-          if (result) job.resolve({ result, scope, generation: info, job });
-          else job.reject(Object.assign(new Error('State judgment requires one valid result for '+scope.taskId+'.'),
-            { code: 'STATE_JUDGMENT_RESULT_INVALID', retryReason: retryReasons[scope.taskId], ...info }));
-        }
-        // A later task in this lane may refer to a version committed by this one.
-        await job.finished;
+        await settle(job, outcomes.get(job));
       }
     }));
     return { remaining: items.filter(job => remaining.has(job)),
@@ -420,56 +461,86 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
 
   async function consumeGroup(group, preceded) {
     try { await send(group, preceded); }
-    catch (error) {
-      group.forEach(job => job.reject(error));
+    catch (error) { await byLane(group, job => settle(job, { error })); }
+  }
+
+  async function drain(take) {
+    const active = new Set();
+    let failure;
+    while (!failure) {
+      while (active.size < maximumConcurrent) {
+        const start = take();
+        if (!start) break;
+        const run = Promise.resolve().then(start).catch(error => { failure ??= { error }; })
+          .finally(() => active.delete(run));
+        active.add(run);
+      }
+      if (!active.size) return;
+      await Promise.race(active);
     }
-    await Promise.all(group.map(job => job.finished));
+    await Promise.all(active);
+    throw failure.error;
   }
 
   async function runReadyJobs(jobs) {
     jobs.sort((a, b) => known(a).localeCompare(known(b)));
+    for (const job of jobs) job.isolationLane = stateJudgmentIsolationKey(job);
+    lanes = [...Map.groupBy(jobs, job => job.isolationLane).values()];
     let available = [];
     function queueGroup(lane, start = 0) {
       if (start === lane.length) return;
+      const head = lane[start];
+      if (blockers.has(head.isolationLane)) {
+        available.push({ lane, end: lane.length, local: () => byLane(lane.slice(start), job => settle(job)) });
+        return;
+      }
       try {
-        const head = lane[start];
+        if (head.local) {
+          available.push({ lane, end: start + 1, local: () => settle(head,
+            { response: { job: head }, error: head.error }) });
+          return;
+        }
         const key = stateJudgmentBatchKey(head);
         const replay = Boolean(head.checkpoint.generation);
         let end = start + 1;
-        while (!replay && end < lane.length && !lane[end].checkpoint.generation
+        while (!replay && end < lane.length && !lane[end].local && !lane[end].checkpoint.generation
           && stateJudgmentBatchKey(lane[end]) === key) end++;
         available.push({ lane, start, end, key, replay, jobs: lane.slice(start, end) });
       } catch (error) {
-        lane.slice(start).forEach(job => job.reject(error));
+        available.push({ lane, end: lane.length, local: () => byLane(lane.slice(start), job => settle(job, { error })) });
       }
     }
 
-    for (const lane of Map.groupBy(jobs, stateJudgmentIsolationKey).values()) queueGroup(lane);
-    const active = new Set();
-    while (available.length || active.size) {
-      while (available.length && active.size < maximumConcurrent) {
-        const first = available[0];
-        const selected = new Set(first.replay ? [first] : available.filter(group => !group.replay && group.key === first.key));
-        available = available.filter(group => !selected.has(group));
-        const groups = [...selected];
-        const preceded = new Set(groups.filter(group => group.start > 0).flatMap(group => group.jobs));
-        const run = consumeGroup(groups.flatMap(group => group.jobs), preceded).finally(() => {
-          for (const { lane, end } of groups) queueGroup(lane, end);
-          active.delete(run);
-        });
-        active.add(run);
-      }
-      if (active.size) await Promise.race(active);
-    }
+    for (const lane of lanes) queueGroup(lane);
+    await drain(() => {
+      const first = available[0];
+      if (!first) return;
+      const selected = new Set(first.local || first.replay ? [first]
+        : available.filter(group => !group.local && !group.replay && group.key === first.key));
+      available = available.filter(group => !selected.has(group));
+      const groups = [...selected];
+      const preceded = new Set(groups.filter(group => group.start > 0).flatMap(group => group.jobs));
+      return () => (first.local ? first.local() : consumeGroup(groups.flatMap(group => group.jobs), preceded)).finally(() => {
+        for (const { lane, end } of groups) queueGroup(lane, end);
+      });
+    });
   }
 
   function run() {
     if (started || waiting.size) return;
     started = true;
     const jobs = requestIds.map(id => ready.get(id)).filter(Boolean);
-    void runReadyJobs(jobs).catch(error => jobs.forEach(job => job.reject(error)));
+    void runInBatchScope(() => runReadyJobs(jobs)).catch(error => jobs.forEach(job => job.reject(error)));
   }
   return {
+    orderedRequestLanes: () => lanes.map(lane => lane.map(job => job.request.id)),
+    recoverLanes(ordered, resume) {
+      const iterator = ordered.values();
+      return drain(() => {
+        const { done, value } = iterator.next();
+        return done ? null : () => resume(value);
+      });
+    },
     submit(job) {
       return new Promise((resolve, reject) => {
         ready.set(job.request.id, { ...job, resolve, reject });
