@@ -465,9 +465,17 @@ export async function processPendingStateAnalysisRequests({ maxRequests = DEFAUL
   }
   if (typeof generator !== 'function') throw new Error('State analysis batch processing requires a generator.');
   options.agentId = agentId;
-  const requests = repository.listStateAnalysisRequests(agentId, {
-    statuses: ['pending'], stateFamilies: Object.keys(STATE_FAMILY_POLICY), limit: DEFAULT_MAXIMUM_STATE_REQUESTS,
-  }).filter(supportedRequest).slice(0, maximum);
+  const requests = [];
+  const stateFamilies = Object.keys(STATE_FAMILY_POLICY);
+  let after;
+  while (requests.length < maximum) {
+    const page = repository.listStateAnalysisRequests(agentId, {
+      statuses: ['pending'], stateFamilies, limit: DEFAULT_MAXIMUM_STATE_REQUESTS, after,
+    });
+    requests.push(...page.filter(supportedRequest).slice(0, maximum - requests.length));
+    if (page.length < DEFAULT_MAXIMUM_STATE_REQUESTS) break;
+    after = page.at(-1);
+  }
   const results = [];
   for (const group of Map.groupBy(requests, request => request.batch_id).values()) {
     const ids = group.map(request => request.id);
