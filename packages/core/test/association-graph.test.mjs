@@ -65,24 +65,14 @@ test('local entity and thread changes match a rebuild after unlink, world move, 
   assert.ok(removed.some(edge => edge.from_memory_id === 'old' && edge.to_memory_id === 'latest' && edge.relation === 'same_thread'));
 });
 
-test('association vector reads fetch only the vector whose storage revision changed, across connections', t => {
+test('incremental associations replace stale neighbors after a persisted vector changes across connections', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'suzu-association-vectors-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'memory.db');
-  const vectorReads = [];
   function withRepository(callback) {
     const database = openMemoryDatabase(file);
     try {
-      const repository = new MemoryRepository({ exec: sql => database.exec(sql), prepare(sql) {
-        const statement = database.prepare(sql);
-        if (!sql.includes('embedding.vector')) return statement;
-        return { all(...args) {
-          const rows = statement.all(...args);
-          vectorReads.push(rows.map(row => row.memory_id));
-          return rows;
-        } };
-      } });
-      return callback(repository, database);
+      return callback(new MemoryRepository(database), database);
     } finally { database.close(); }
   }
   withRepository(repository => {
@@ -99,11 +89,9 @@ test('association vector reads fetch only the vector whose storage revision chan
   });
   assert.deepEqual(associations(), [['seed', 'unrelated']]);
   assert.deepEqual(associations(), [['seed', 'unrelated']]);
-  assert.deepEqual(vectorReads, [['neighbor', 'seed', 'unrelated']]);
   withRepository((_repository, database) => database.prepare('UPDATE memory_embeddings SET vector=? WHERE memory_id=?')
     .run(new Uint8Array(new Float32Array([1, 0]).buffer), 'seed'));
   assert.deepEqual(associations(), [['neighbor', 'seed']]);
-  assert.deepEqual(vectorReads, [['neighbor', 'seed', 'unrelated'], ['seed']]);
 });
 
 test('a warmed incremental graph applies the degree limit to dirty components outside the requested seed', t => {

@@ -46,11 +46,16 @@ test('structure confirmation only records review and the confirmed contribution 
     return { original, savedDuplicate };
   });
   const topicId = original.result_memory_id;
+  const topicMembers = () => service.withRepository(repository =>
+    repository.listTopicMembers({ agentId, topicId }).map(memory => memory.id).sort());
+  assert.deepEqual(topicMembers(), ['a', 'b']);
   const embeddingTasks = () => service.withRepository(repository => repository.listMaintenanceTasks(agentId, { taskTypes: ['memory-embedding'] })
     .filter(task => task.payload.memoryIds.includes(topicId)).map(task => task.id));
   const queued = embeddingTasks();
   const confirmed = service.resolveHighLevelProposal('structure', original.id, { action: 'accept', actor: 'confirmed-by' });
   assert.equal(confirmed.resolution.memory.id, topicId);
+  assert.equal(confirmed.resolution.memory.content, candidate.content);
+  assert.deepEqual(topicMembers(), ['a', 'b']);
   assert.deepEqual(embeddingTasks(), queued, 'Confirmation must not schedule the already-applied result again.');
   assert.equal(service.getReviewConsoleProposal('structure', original.id).permissions.canRevoke, true);
 
@@ -613,7 +618,7 @@ test("service exposes a durable full association-graph rebuild", () => {
   )), true);
 });
 
-test("service uses pending structural nodes immediately and confirms them after review", async () => {
+test("service recalls a materialized pending episode before opening review and confirmation preserves it", async () => {
   const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "agent-test" }));
   service.initialize();
   const proposal = service.withRepository((repository) => {
@@ -659,6 +664,12 @@ test("service uses pending structural nodes immediately and confirms them after 
     });
   });
 
+  const episodeId = proposal.result_memory_id;
+  const recall = () => service.search("还记得科技馆和之后的晚饭吗", { persistTrace: false });
+  assert.ok((await recall()).graph.selectedMemoryIds.includes(episodeId));
+  const provisional = service.getMemory(episodeId).memory;
+  assert.equal(provisional.metadata.structureReviewState, "pending");
+
   const pending = service.listHighLevelProposals();
   assert.equal(pending.total, 1);
   assert.equal(pending.items[0].type, "structure");
@@ -677,23 +688,20 @@ test("service uses pending structural nodes immediately and confirms them after 
   assert.equal(consoleDetail.evidence[0].content, "我今天去了科技馆，回来以后还去吃了晚饭。");
   assert.equal(consoleDetail.evidence[0].speaker, "User");
   assert.equal(consoleDetail.permissions.canAccept, true);
-  assert.equal(consoleDetail.proposal.result_memory_id, proposal.result_memory_id);
-  assert.equal(service.getMemory(proposal.result_memory_id).memory.metadata.structureReviewState, "pending");
-  assert.ok((await service.search("还记得科技馆和之后的晚饭吗", {
-    persistTrace: false,
-  })).graph.selectedMemoryIds.includes(proposal.result_memory_id));
+  assert.equal(consoleDetail.proposal.result_memory_id, episodeId);
   const accepted = service.resolveHighLevelProposal("structure", proposal.id, {
     action: "accept",
     actor: "human:test",
     reason: "同一次出行。",
   });
   assert.equal(accepted.resolution.status, "accepted");
-  assert.equal(accepted.resolution.memory.kind, "episode");
+  const confirmed = service.getMemory(episodeId).memory;
+  assert.equal(accepted.resolution.memory.id, episodeId);
+  assert.equal(confirmed.metadata.structureReviewState, "accepted");
+  assert.equal(confirmed.title, provisional.title);
+  assert.equal(confirmed.content, provisional.content);
   assert.deepEqual(accepted.maintenance.queued, []);
-  const recalled = await service.search("还记得科技馆和之后的晚饭吗", {
-    persistTrace: false,
-  });
-  assert.ok(recalled.graph.selectedMemoryIds.includes(accepted.resolution.memory.id));
+  assert.ok((await recall()).graph.selectedMemoryIds.includes(episodeId));
   assert.equal(service.listHighLevelProposals().total, 0);
   assert.equal(service.listHighLevelProposals({ reviewStates: ["accepted"] }).total, 1);
 });

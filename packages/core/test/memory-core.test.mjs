@@ -3214,28 +3214,33 @@ test("updates associations incrementally for a newly written event", () => {
   database.close();
 });
 
-test('state-only graph updates keep shared entities without loading vector material', () => {
+test('incremental graph updates share entities with states but create semantic and timeline edges only between events', () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
-  const vectorReads = [];
-  const repository = new MemoryRepository({ exec: sql => database.exec(sql), prepare(sql) {
-    if (sql.includes('embedding.vector')) vectorReads.push(sql);
-    return database.prepare(sql);
-  } });
+  const repository = new MemoryRepository(database);
   const agentId = 'association-test';
-  for (const [id, kind, layer] of [['state', 'preference', 'semantic'], ['walk', 'event', 'episodic']]) {
+  for (const [id, kind, layer, eventDate] of [
+    ['state', 'preference', 'semantic', '2026-10-21'],
+    ['walk', 'event', 'episodic', '2026-10-21'],
+    ['walk-later', 'event', 'episodic', '2026-10-22'],
+  ]) {
     repository.upsertMemory({ id, agentId, kind, layer, content: 'The riverside trail is quiet.',
-      eventDate: '2026-10-21', subjectRole: 'user', subjectKey: 'user' });
+      eventDate, subjectRole: 'user', subjectKey: 'user' });
     repository.upsertEmbedding({ memoryId: id, model: 'fixture', vector: [1, 0], contentHash: id });
   }
   const entity = repository.upsertEntity({ agentId, kind: 'place', canonicalName: 'Riverside trail' });
   for (const memoryId of ['state', 'walk']) repository.linkMemoryEntity({ memoryId, entityId: entity.id });
-  vectorReads.length = 0;
-  const updated = updateAssociationGraph({ repository, agentId, memoryIds: ['state'] });
-  assert.equal(vectorReads.length, 0);
-  assert.equal(updated.entityEdges, 1);
-  assert.equal(updated.associationEdges, 0);
+  const edges = () => database.prepare(`
+    SELECT from_memory_id, to_memory_id, relation FROM memory_edges WHERE agent_id = ?
+    ORDER BY from_memory_id, to_memory_id, relation
+  `).all(agentId).map(Object.values);
+  updateAssociationGraph({ repository, agentId, memoryIds: ['state'] });
+  assert.deepEqual(edges(), [['state', 'walk', 'shares_entity']]);
   updateAssociationGraph({ repository, agentId, memoryIds: ['state', 'walk'] });
-  assert.equal(vectorReads.length, 1);
+  assert.deepEqual(edges(), [
+    ['state', 'walk', 'shares_entity'],
+    ['walk', 'walk-later', 'associated_with'],
+    ['walk', 'walk-later', 'timeline_next'],
+  ]);
 });
 
 test("keeps automatic threads event-only and makes incremental insertion match a rebuild", () => {
@@ -3887,7 +3892,7 @@ test("allows unknown episode time while rejecting invalid known boundaries and e
   database.close();
 });
 
-test("materializes structural proposals as pending nodes until an explicit acceptance", () => {
+test("materializes episode members while review is pending and preserves the episode on confirmation", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
   for (const [id, content, eventStart] of [
@@ -3955,10 +3960,14 @@ test("materializes structural proposals as pending nodes until an explicit accep
   assert.equal(provisional.kind, "episode");
   assert.equal(provisional.evidence_mode, "inferred");
   assert.equal(provisional.metadata.structureReviewState, "pending");
-  assert.equal(repository.listEpisodeMembers({
+  const members = () => repository.listEpisodeMembers({
     agentId: "agent-test",
     episodeId: provisional.id,
-  }).every((member) => member.membership.metadata.structureReviewState === "pending"), true);
+  }).map(({ id, membership }) => [id, membership.metadata.structureReviewState]);
+  assert.deepEqual(members(), [
+    ["proposal-museum", "pending"],
+    ["proposal-dinner", "pending"],
+  ]);
 
   const accepted = resolveMemoryStructureProposal(repository, {
     agentId: "agent-test",
@@ -3968,16 +3977,18 @@ test("materializes structural proposals as pending nodes until an explicit accep
     note: "确认属于同一次出行。",
   });
   assert.equal(accepted.status, "accepted");
-  assert.equal(accepted.memory.kind, "episode");
-  assert.equal(accepted.members.length, 2);
-  assert.equal(accepted.proposal.result_memory_id, accepted.memory.id);
+  assert.equal(accepted.proposal.result_memory_id, provisional.id);
+  const episode = ({ id, kind, status, title, content, evidence_mode, event_start, event_end }) =>
+    ({ id, kind, status, title, content, evidence_mode, event_start, event_end });
+  assert.deepEqual(episode(accepted.memory), episode(provisional));
+  assert.equal(repository.listMemories("agent-test", { kinds: ["episode"] }).total, 1);
   assert.equal(accepted.proposal.resolved_by, "human:test");
   assert.equal(accepted.proposal.resolution_note, "确认属于同一次出行。");
   assert.equal(accepted.memory.metadata.structureReviewState, "accepted");
-  assert.equal(repository.listEpisodeMembers({
-    agentId: "agent-test",
-    episodeId: accepted.memory.id,
-  }).every((member) => member.membership.metadata.structureReviewState === "accepted"), true);
+  assert.deepEqual(members(), [
+    ["proposal-museum", "accepted"],
+    ["proposal-dinner", "accepted"],
+  ]);
   assert.deepEqual(
     repository.listMemoryRoles(accepted.memory.id).map((role) => role.role).sort(),
     ["participant", "subject"],

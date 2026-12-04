@@ -2885,25 +2885,6 @@ test("stores one-off daily evidence as an episodic event without promoting a sta
   database.close();
 });
 
-test("returns failed batches to pending so generation can be retried safely", async () => {
-  const { database, repository } = repositoryFixture();
-  appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event() });
-  await assert.rejects(
-    processPendingCompanionEvents({
-      repository,
-      agentId: AGENT_ID,
-      identity: IDENTITY,
-      generator: async () => { throw new Error("provider unavailable"); },
-    }),
-    /provider unavailable/u,
-  );
-  const pending = repository.listInputEvents(AGENT_ID, { statuses: ["pending"] });
-  assert.equal(pending.total, 1);
-  assert.match(pending.items[0].last_error, /provider unavailable/u);
-  assert.equal(repository.listInputBatches(AGENT_ID)[0].status, "failed");
-  database.close();
-});
-
 test("output exhaustion preserves raw evidence and enters review after one extraction attempt", async () => {
   const { database, repository } = repositoryFixture();
   appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event() });
@@ -3123,53 +3104,57 @@ test('extraction repair splits source-only drafts on the full model input budget
   assert.deepEqual(result.generation.output.memories.map(memory => memory.title), expected.map(memory => memory.title));
 });
 
-test("archives raw evidence and queues human review after three ordinary extraction failures", async () => {
+test("requeues ordinary extraction failures before archiving raw evidence for review on the third failure", async () => {
   const { database, repository } = repositoryFixture();
-  appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: event() });
+  const original = event();
+  const { events: [input] } = appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, events: original });
+  const unavailable = "provider unavailable";
+  const invalid = { message: "提取模型输出不符合结构化结果。", code: "MEMORY_GENERATION_INVALID_OUTPUT" };
   let attempts = 0;
   const generator = async () => {
     attempts += 1;
-    const error = new Error("提取模型输出不符合结构化结果。");
-    error.code = "MEMORY_GENERATION_INVALID_OUTPUT";
-    throw error;
+    if (attempts === 1) throw new Error(unavailable);
+    throw Object.assign(new Error(invalid.message), { code: invalid.code });
   };
 
-  for (const minute of [5, 6]) {
-    await assert.rejects(
-      processPendingCompanionEvents({
-        repository,
-        agentId: AGENT_ID,
-        identity: IDENTITY,
-        generator,
-        now: new Date(`2026-08-04T02:${String(minute).padStart(2, "0")}:00.000Z`),
-      }),
-      /提取模型输出不符合结构化结果/u,
-    );
-  }
-  const pending = repository.listInputEvents(AGENT_ID, { statuses: ["pending"] });
-  assert.equal(pending.total, 1);
-  assert.equal(pending.items[0].metadata.suzuMemoryProcessing.attemptCount, 2);
-  assert.equal(pending.items[0].metadata.suzuMemoryProcessing.failureHistory.length, 2);
-
-  const terminal = await processPendingCompanionEvents({
+  const run = minute => processPendingCompanionEvents({
     repository,
     agentId: AGENT_ID,
     identity: IDENTITY,
     generator,
-    now: new Date("2026-08-04T02:07:00.000Z"),
+    now: new Date(`2026-08-04T02:0${minute}:00.000Z`),
   });
+  await assert.rejects(run(5), error => error.message === unavailable && error.code === undefined);
+  const first = repository.getInputEvent(AGENT_ID, input.id);
+  assert.equal(first.status, "pending");
+  assert.equal(first.last_error, unavailable);
+  assert.deepEqual(repository.listInputBatches(AGENT_ID).map(batch => batch.status), ["failed"]);
+
+  await assert.rejects(run(6), invalid);
+  const history = ({ metadata }) => metadata.suzuMemoryProcessing.failureHistory
+    .map(({ attempt, errorCode, errorMessage }) => [attempt, errorCode, errorMessage]);
+  const previous = [[1, "", unavailable], [2, invalid.code, invalid.message]];
+  const second = repository.getInputEvent(AGENT_ID, input.id);
+  assert.equal(second.status, "pending");
+  assert.equal(second.metadata.suzuMemoryProcessing.attemptCount, 2);
+  assert.deepEqual(history(second), previous);
+
+  const terminal = await run(7);
   assert.equal(terminal.status, "processed");
   assert.equal(attempts, 3);
   assert.equal(terminal.generatedCandidates, 0);
-  assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ["archived"] }).total, 1);
+  const archived = repository.getInputEvent(AGENT_ID, input.id);
+  assert.equal(archived.status, "archived");
+  assert.deepEqual(history(archived), [...previous, [3, invalid.code, invalid.message]]);
   const review = repository.listMaintenanceTasks(AGENT_ID, {
     taskTypes: ["long-term-extraction"],
   })[0];
   assert.equal(review.status, "failed");
   assert.equal(review.review_state, "pending");
   assert.equal(review.attempt_count, 3);
-  assert.equal(review.result.failures[0].errorCode, "MEMORY_GENERATION_INVALID_OUTPUT");
-  assert.equal(repository.listMemories(AGENT_ID, { kinds: ["utterance"] }).total, 1);
+  assert.equal(review.result.failures[0].errorCode, invalid.code);
+  const utterances = repository.listMemories(AGENT_ID, { kinds: ["utterance"] });
+  assert.deepEqual(utterances.items.map(memory => memory.content), [original.content.text]);
   database.close();
 });
 
