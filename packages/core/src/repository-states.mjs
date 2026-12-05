@@ -558,9 +558,9 @@ export const stateMethods = {
       // State identity matching depends on earlier requests becoming visible.
       // One worker owns the whole ready group; other workers retain Agent order.
       if (this.database.prepare(`SELECT 1 FROM memory_state_analysis_requests WHERE agent_id = ?
-        AND lease_owner <> '' AND lease_expires_at > ? LIMIT 1`).get(agentId, claimedAt.toISOString())) return null;
+        AND status = 'pending' AND lease_owner <> '' AND lease_expires_at > ? LIMIT 1`).get(agentId, claimedAt.toISOString())) return null;
       this.database.prepare(`UPDATE memory_state_analysis_requests SET lease_owner = '', lease_expires_at = NULL
-        WHERE agent_id = ? AND lease_owner <> '' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`)
+        WHERE agent_id = ? AND lease_owner <> '' AND (status <> 'pending' OR lease_expires_at IS NULL OR lease_expires_at <= ?)`)
         .run(agentId, claimedAt.toISOString());
       const expires = new Date(claimedAt.getTime() + leaseSeconds * 1000).toISOString();
       const claim = this.database.prepare(`UPDATE memory_state_analysis_requests SET lease_owner = ?, lease_expires_at = ?
@@ -583,19 +583,22 @@ export const stateMethods = {
   assertStateAnalysisRequestLease({ agentId, requestId, workerId }) {
     const request = this.database.prepare(`SELECT status, lease_owner FROM memory_state_analysis_requests
       WHERE agent_id = ? AND id = ?`).get(agentId, requestId);
-    if (!request || request.status === 'cancelled' || request.lease_owner !== workerId) throw Object.assign(
+    const owns = request && request.status !== 'cancelled' && (request.lease_owner === workerId
+      || (request.lease_owner === '' && this.resolvedStateAnalysisLeaseOwner(agentId, requestId) === workerId));
+    if (!owns) throw Object.assign(
       new Error('State analysis request is no longer owned by this execution.'), { code: 'STATE_ANALYSIS_LEASE_LOST' });
   },
 
   releaseStateAnalysisRequest({ agentId, requestId, workerId }) {
-    return this.database.prepare(`UPDATE memory_state_analysis_requests SET lease_owner = '', lease_expires_at = NULL
-      WHERE agent_id = ? AND id = ? AND lease_owner = ?`).run(agentId, requestId, workerId).changes;
+    return this.runUnfencedLeaseCleanup(database =>
+      database.prepare(`UPDATE memory_state_analysis_requests SET lease_owner = '', lease_expires_at = NULL
+        WHERE agent_id = ? AND id = ? AND lease_owner = ?`).run(agentId, requestId, workerId).changes);
   },
 
   recoverStateAnalysisRequests(agentId, { force = false, recoveredAt = nowIso() } = {}) {
     if (!clean(agentId) || !validTimestamp(recoveredAt)) throw new Error('State analysis recovery requires an Agent and valid time.');
     const recovered = this.database.prepare(`UPDATE memory_state_analysis_requests SET lease_owner = '', lease_expires_at = NULL
-      WHERE agent_id = ? AND lease_owner <> '' AND (? = 1 OR lease_expires_at IS NULL OR lease_expires_at <= ?)`)
+      WHERE agent_id = ? AND lease_owner <> '' AND (? = 1 OR status <> 'pending' OR lease_expires_at IS NULL OR lease_expires_at <= ?)`)
       .run(agentId, Number(Boolean(force)), new Date(recoveredAt).toISOString()).changes;
     return { recovered };
   },
@@ -697,7 +700,8 @@ export const stateMethods = {
     delete completedMetadata.stateIdentityInputHash;
     this.database.prepare(`
       UPDATE memory_state_analysis_requests
-      SET status = ?, analysis_batch_id = ?, error_message = ?, metadata_json = ?, updated_at = ?
+      SET status = ?, analysis_batch_id = ?, error_message = ?, metadata_json = ?,
+          lease_owner = '', lease_expires_at = NULL, updated_at = ?
       WHERE agent_id = ? AND id = ? AND status = 'pending'
     `).run(
       normalizedStatus,
@@ -708,6 +712,9 @@ export const stateMethods = {
       normalizedAgentId,
       normalizedRequestId,
     );
+    if (normalizedStatus !== "cancelled" && current.lease_owner) {
+      this.recordResolvedStateAnalysisLease(normalizedAgentId, normalizedRequestId, current.lease_owner);
+    }
     return { ...this.getStateAnalysisRequest(normalizedAgentId, normalizedRequestId), wasUpdated: true };
   },
 
@@ -1562,7 +1569,7 @@ export const stateMethods = {
 
     const worldMemory = readStateAnalysisSemanticMemory(this, { agent_id: normalizedAgentId, metadata: proposalMetadata })
       || this.getStateEvidenceObservation(normalizedAgentId, selected.id).world;
-    if (!metadata?.semanticMemoryId && observations.filter(item => item.evidenceRole === 'selected' || item.evidenceRole === 'contributing')
+    if (!metadata?.semanticMemoryId && observations.filter(item => item.evidenceRole === 'selected' || draft?.evidenceObservationIds?.includes(item.id))
       .some(item => !memoryWorldsCompatible(worldMemory, this.getStateEvidenceObservation(normalizedAgentId, item.id).world, { allowRealSpaces: true }))) {
       throw new Error('Reported state contributing evidence crosses incompatible worlds.');
     }

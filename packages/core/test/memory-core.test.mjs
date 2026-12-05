@@ -518,6 +518,134 @@ test("keeps state discovery as an idempotent analysis request instead of a perso
   database.close();
 });
 
+test("resolving a claimed state analysis request clears its lease and stale non-pending leases never block new claims", () => {
+  const database = openMemoryDatabase(":memory:");
+  const repository = new MemoryRepository(database);
+  const now = "2026-07-01T02:00:00.000Z";
+  const future = "2026-07-01T02:15:00.000Z";
+  const source = repository.upsertSource({
+    agentId: "agent-test",
+    sourceKind: "conversation",
+    externalId: "state-lease-source",
+    content: "我习惯早上喝黑咖啡。",
+    occurredAt: now,
+  });
+  const utterance = repository.upsertMemory({
+    id: "state-lease-utterance",
+    agentId: "agent-test",
+    kind: "utterance",
+    layer: "evidence",
+    content: source.content,
+    subjectRole: "user",
+    subjectKey: "user",
+    evidenceMode: "explicit",
+    knownAt: now,
+  });
+  repository.linkSource(utterance.id, source.id, "verbatim", {
+    authority: "subject_firsthand",
+    sourceTrust: 1,
+    evidenceStrength: 1,
+    provenance: "test",
+  });
+  const createRequest = (index, key) => repository.recordStateAnalysisRequest({
+    agentId: "agent-test",
+    batchId: "lease-batch",
+    candidateIndex: index,
+    stateFamily: "preference",
+    subjectRole: "user",
+    subjectKey: "user",
+    canonicalKey: key,
+    targetLabel: key,
+    representationLayer: "reported",
+    evidenceMode: "explicit",
+    memoryIds: [utterance.id],
+    sourceIds: [source.id],
+    createdAt: now,
+  });
+
+  const terminalStatuses = ["completed", "cancelled", "failed", "blocked"];
+  for (const [index, status] of terminalStatuses.entries()) {
+    const req = createRequest(index, `preference:lease-${status}`);
+    const claimed = repository.claimStateAnalysisRequest({
+      agentId: "agent-test",
+      requestId: req.id,
+      workerId: `worker-${status}`,
+      leaseSeconds: 900,
+      now,
+    });
+    assert.equal(claimed.lease_owner, `worker-${status}`);
+    assert.ok(claimed.lease_expires_at);
+    const resolved = repository.resolveStateAnalysisRequest({
+      agentId: "agent-test",
+      requestId: req.id,
+      status,
+      resolvedAt: now,
+    });
+    assert.equal(resolved.status, status);
+    assert.equal(resolved.lease_owner, "");
+    assert.equal(resolved.lease_expires_at, null);
+  }
+
+  // Simulate a legacy non-pending row with a leftover unexpired lease.
+  const stale = createRequest(10, "preference:stale-cancelled");
+  repository.resolveStateAnalysisRequest({
+    agentId: "agent-test",
+    requestId: stale.id,
+    status: "cancelled",
+    resolvedAt: now,
+  });
+  database.prepare(`
+    UPDATE memory_state_analysis_requests
+    SET lease_owner = 'stale-worker', lease_expires_at = ?
+    WHERE id = ?
+  `).run(future, stale.id);
+
+  const pendingA = createRequest(11, "preference:pending-a");
+  const pendingB = createRequest(12, "preference:pending-b");
+  const claimedA = repository.claimStateAnalysisRequest({
+    agentId: "agent-test",
+    requestId: pendingA.id,
+    workerId: "worker-a",
+    leaseSeconds: 900,
+    now,
+  });
+  assert.ok(claimedA, "non-pending stale lease must not block pending claim");
+  assert.equal(claimedA.lease_owner, "worker-a");
+  const cleanedStale = repository.getStateAnalysisRequest("agent-test", stale.id);
+  assert.equal(cleanedStale.lease_owner, "");
+  assert.equal(cleanedStale.lease_expires_at, null);
+
+  // An active pending lease must still enforce single-worker exclusivity.
+  const blockedB = repository.claimStateAnalysisRequest({
+    agentId: "agent-test",
+    requestId: pendingB.id,
+    workerId: "worker-b",
+    leaseSeconds: 900,
+    now,
+  });
+  assert.equal(blockedB, null);
+
+  // Releasing one's own lease must still work after the event-source epoch advances,
+  // while leaving another worker's lease untouched.
+  const writer = new MemoryRepository(database);
+  writer.database.prepare(`INSERT INTO memory_meta(key, value) VALUES('event-source-epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`).run();
+  assert.equal(repository.releaseStateAnalysisRequest({
+    agentId: "agent-test",
+    requestId: pendingA.id,
+    workerId: "wrong-worker",
+  }), 0);
+  assert.equal(repository.getStateAnalysisRequest("agent-test", pendingA.id).lease_owner, "worker-a");
+  assert.equal(repository.releaseStateAnalysisRequest({
+    agentId: "agent-test",
+    requestId: pendingA.id,
+    workerId: "worker-a",
+  }), 1);
+  assert.equal(repository.getStateAnalysisRequest("agent-test", pendingA.id).lease_owner, "");
+  assert.equal(repository.getStateAnalysisRequest("agent-test", pendingA.id).lease_expires_at, null);
+  database.close();
+});
+
 test("validates structured analysis targets and keeps them immutable", () => {
   const identityTarget = {
     identityField: "occupation",

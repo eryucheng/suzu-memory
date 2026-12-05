@@ -1,6 +1,9 @@
 import { eventSourceError, normalizeEventSourceScope, sourceHash, sourceSnapshot } from './event-source-contract.mjs';
 
+const rawDatabases = new WeakMap();
+
 export function guardSourceEpoch(database, assertExecution, onWriteError, beforeEpochChange) {
+  const rawDatabase = rawDatabases.get(database) || database;
   const epoch = database.prepare("SELECT value FROM memory_meta WHERE key='event-source-epoch'");
   const current = () => Number(epoch.get()?.value || 0);
   let observed = current();
@@ -43,7 +46,8 @@ export function guardSourceEpoch(database, assertExecution, onWriteError, before
     beforeEpochChange();
     observed = next;
   };
-  return { database: guarded, assert, refresh, current,
+  rawDatabases.set(guarded, rawDatabase);
+  return { database: guarded, rawDatabase, assert, refresh, current,
     checkpoint: () => observed, restore: value => { observed = value; } };
 }
 
