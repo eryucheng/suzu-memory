@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="#记忆评测"><img src="https://img.shields.io/badge/LoCoMo-90.39%25-9365cb?style=for-the-badge" alt="LoCoMo 准确率 90.39%"></a>
+  <a href="#记忆评测"><img src="https://img.shields.io/badge/LoCoMo-92.53%25-9365cb?style=for-the-badge" alt="LoCoMo 准确率 92.53%"></a>
   <a href="#记忆评测"><img src="https://img.shields.io/badge/%E5%A4%A7%E8%82%A5%E9%B1%BC_v1-96.50%25-b07fd8?style=for-the-badge" alt="大肥鱼 v1 准确率 96.50%"></a>
   <a href="https://github.com/eryucheng/suzu-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eryucheng/suzu-memory/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=github" alt="CI 构建状态"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5-5FA04E?style=for-the-badge&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js ≥22.5"></a>
@@ -91,8 +91,15 @@
 
 | 基准 | 评测范围 | 答对 / 总题数 | 准确率 |
 | --- | --- | ---: | ---: |
-| [LoCoMo（勘误版）](benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,392 / 1,540 | **90.39%** |
+| [LoCoMo（勘误版 v2）](benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,425 / 1,540 | **92.53%** |
 | 大肥鱼 v1（`natural-timegrid-20261101-v2`） | 6 个人设 | 689 / 714 | **96.50%** |
+
+LoCoMo（勘误版 v2）在主干 `0eb57c2` 上完整实测，全程 0 执行失败、0 HTTP 报错（沿用 [`benchmarks/locomo/`](benchmarks/locomo/README.md) 现行 corrections v2 口径：`deepseek-v4-flash`，关闭思考，温度 `0`，每题最多检索 6 次，Mem0 二元 LLM 裁判）：
+
+| 类别 | 单跳 | 时间 | 多跳 | 开放域 | **合计** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 答对 / 总题数 | 809 / 841 | 304 / 321 | 241 / 282 | 71 / 96 | **1,425 / 1,540** |
+| 准确率 | 96.20% | 94.70% | 85.46% | 73.96% | **92.53%** |
 
 大肥鱼 v1 在主干 `0eb57c2` 上完整跑完 6 个人设，全程 0 报错：
 
