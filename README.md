@@ -7,6 +7,7 @@
 
 <p align="center">
   <a href="#记忆评测"><img src="https://img.shields.io/badge/LoCoMo-90.39%25-9365cb?style=for-the-badge" alt="LoCoMo 准确率 90.39%"></a>
+  <a href="#记忆评测"><img src="https://img.shields.io/badge/%E5%A4%A7%E8%82%A5%E9%B1%BC_v1-96.50%25-b07fd8?style=for-the-badge" alt="大肥鱼 v1 准确率 96.50%"></a>
   <a href="https://github.com/eryucheng/suzu-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eryucheng/suzu-memory/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=github" alt="CI 构建状态"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5-5FA04E?style=for-the-badge&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js ≥22.5"></a>
   <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/SQLite-local--first-8074C5?style=for-the-badge&amp;logo=sqlite&amp;logoColor=white" alt="SQLite · 本地优先"></a>
@@ -14,11 +15,13 @@
 </p>
 
 <p align="center">
+  <a href="#设计理念"><strong>设计理念</strong></a> ·
   <a href="#记忆评测"><strong>记忆评测</strong></a> ·
   <a href="#工作方式"><strong>工作方式</strong></a> ·
+  <a href="#系统架构与包结构"><strong>系统架构</strong></a> ·
   <a href="#设计细节"><strong>设计细节</strong></a> ·
-  <a href="#界面预览"><strong>界面预览</strong></a> ·
   <a href="#快速开始"><strong>快速开始</strong></a> ·
+  <a href="#数据库迁移与兼容性"><strong>迁移与兼容</strong></a> ·
   <a href="#接入资料"><strong>接入资料</strong></a>
 </p>
 
@@ -69,14 +72,34 @@
 </tr>
 </table>
 
+## 设计理念
+
+常见的向量记忆把对话切块、压成摘要再按语义相似度召回。Suzu Memory 以**原话为根**重新组织这件事：
+
+| | 常见的向量记忆 | Suzu Memory |
+| --- | --- | --- |
+| 存什么 | 摘要或文本切块 | 先存原话与出处，再派生事件、事实与人物认识，每一层都指回原话 |
+| 怎么找 | 以向量相似度为主 | 词法、BM25、实体、时间与关联多路并用，向量可选；不配置 Embedding 也能检索 |
+| 认识怎么变 | 新旧并存或直接覆盖 | 补充、纠正、取代都留下状态历史与正反证据 |
+| 谁说了什么 | 通常不区分 | 保留实际发言者、接收的 Agent、互动空间与时间，转述与本人表达分开 |
+| 谁决定怎么查 | 通常由宿主固定 Top-K | 宿主统一召回，或把检索做成工具交给模型，条数与字符上限始终有界 |
+| 数据在哪 | 取决于具体实现 | 本地 SQLite，按来源清理时原文、索引、向量与备份一起删除 |
+
 ## 记忆评测
 
-| 基准 | 评测范围 | 答对 / 总题数 | 准确率 | 评测日期 |
+| 基准 | 评测范围 | 答对 / 总题数 | 准确率 | 评测时间 / 版本 |
 | --- | --- | ---: | ---: | --- |
 | [LoCoMo（勘误版 v1）](benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,392 / 1,540 | **90.39%** | 2026-12-01 |
-| 大肥鱼 v1 | 6 组中文长对话 | 687 / 714 | **96.22%** | 2026-11-30 |
+| 大肥鱼 v1（`natural-timegrid-20261101-v2`） | 6 组中文长对话 | 689 / 714 | **96.50%** | 主干 `0eb57c2` |
 
 两轮均通过 Suzu Memory 检索，使用 `deepseek-v4-flash` 作答。LoCoMo 由作答模型拟查询词，每题检索至少一次、最多六次，执行失败按错计。大肥鱼按题目对应的历史时点建库，跑分器直接用题目原文检索一次，再把检索结果和最近六轮对话交给模型作答，按题库判据评分。
+
+大肥鱼 v1 在主干 `0eb57c2` 上完整跑完 6 个人设，全程 0 报错，是这套题库上的当前最高成绩：
+
+| 人设 | P01 | P12 | P14 | P16 | P17 | P20 | **合计** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 答对 / 总题数 | 86 / 88 | 75 / 79 | 78 / 82 | 117 / 123 | 166 / 172 | 167 / 170 | **689 / 714** |
+| 准确率 | 97.73% | 94.94% | 95.12% | 95.12% | 96.51% | 98.24% | **96.50%** |
 
 <details>
 <summary>LoCoMo 原题三组对照（2026-11-01）</summary>
@@ -129,6 +152,39 @@
 **记录经历** `appendEvents` → **后台整理** `runMaintenance` → **按需召回** `search`
 
 宿主写入对话与活动时，Suzu Memory 先把原话和来源存进本地数据库。后台按完整模型请求的 token 分批整理，生成事件、事实、人物认识及其关联，准备检索索引。默认分批目标为 24,000 token，单项无法再拆时可超过该目标，仍受显式硬上限约束。宿主或 Agent 查询时，引擎按统一的检索视图返回相关记忆和原话证据。写入、整理和查询的时机由宿主决定。
+
+## 系统架构与包结构
+
+项目是 npm workspaces 组成的 monorepo（`packages/*`，共 20 个包，包名统一为 `@suzu-memory/<目录名>`），纯 ESM，运行在 Node.js ≥22.5 内置的 `node:sqlite` 之上。
+
+| 层次 | 包 | 作用 |
+| --- | --- | --- |
+| 存储 | [`core`](packages/core) | SQLite 存储与迁移、记忆图、状态读取、来源范围与清理 |
+| 写入与整理 | [`ingestion`](packages/ingestion) | 事件协议、输入分批与归档 |
+| | [`extraction`](packages/extraction) | 抽取事件、事实与原话证据，处理格式修复 |
+| | [`analysis`](packages/analysis) | 人物认识与转述的专项分析 |
+| | [`structurer`](packages/structurer) | 主题结构与记忆巩固 |
+| | [`maintenance`](packages/maintenance) | 后台维护任务的调度与执行 |
+| | [`embedding-indexer`](packages/embedding-indexer) | 向量化与索引同步 |
+| 召回 | [`retriever`](packages/retriever) | 多路检索、时间排序与上下文组织 |
+| 服务与接入 | [`service`](packages/service) | 对外服务入口与检索工具 |
+| | [`host-adapter`](packages/host-adapter) | 聊天宿主适配器 |
+| | [`server`](packages/server) · [`console`](packages/console) | HTTP 服务与审核台 |
+| | [`sdk`](packages/sdk) · [`cli`](packages/cli) | 进程内与 HTTP 客户端、命令行 |
+| | [`visualization`](packages/visualization) | 记忆网络与三维布局 |
+| 基础设施 | [`config`](packages/config) · [`providers`](packages/providers) | 配置加载，以及兼容 OpenAI 接口的模型与向量服务 |
+| | [`usage-ledger`](packages/usage-ledger) | 费用流水与价格表 |
+| | [`runtime`](packages/runtime) | 数据目录与 Agent 身份解析 |
+| 评测 | [`evaluation`](packages/evaluation) | 题库运行器与离线评测工具 |
+
+包内提供四个命令行入口：
+
+| 命令 | 入口 | 用途 |
+| --- | --- | --- |
+| `suzu-memory` | [`packages/cli/bin/suzu-memory.mjs`](packages/cli/bin/suzu-memory.mjs) | 初始化、写入、维护、审核、检索、备份与恢复 |
+| `suzu-memory-server` | [`packages/server/bin/suzu-memory-server.mjs`](packages/server/bin/suzu-memory-server.mjs) | HTTP 服务与审核台 |
+| `suzu-memory-benchmark` | [`packages/evaluation/src/benchmark-cli.mjs`](packages/evaluation/src/benchmark-cli.mjs) | 题库运行器（LoCoMo、大肥鱼 v1 等） |
+| `suzu-memory-eval` | [`packages/evaluation/src/cli.mjs`](packages/evaluation/src/cli.mjs) | 对已有记忆库做离线召回评测 |
 
 ## 设计细节
 
@@ -207,7 +263,7 @@ Suzu Memory 用十二类认识组织人物材料，区分本人表达与基于�
 
 ### 整理不打扰对话
 
-- **攒够再整理**：对话先存在本地，正文累计到约 12000 字符或 100 条消息再分批整理，不必每轮都调用模型。
+- **攒够再整理**：对话先存在本地，正文累计到约 13,000 token 或 100 条完整消息再分批整理，不必每轮都调用模型。
 - **带着上下文抽取**：每批附带前一轮和后一轮作参考，参考内容不会被重复归档。会话压缩或结束时，用 `flush` 处理不足一批的尾部。
 - **不静默截断**：模型输出被截断时，自动把批次缩小一半再处理，进度在重启后仍然保留。单条放不进请求的超长消息保留原文，交给审核处理。
 
@@ -219,6 +275,7 @@ Suzu Memory 用十二类认识组织人物材料，区分本人表达与基于�
 - **删除是真的删除**：按来源范围清理时，原文、派生记忆、全文索引、向量和受管备份一起处理。清理分阶段持久化，进程中断后可以恢复；清理之后，旧任务的迟到结果无法再写回。
 - **只读模式**：只读服务以只读方式打开数据库，不建库、不迁移、不写入，适合复用已有记忆做查询或评测。
 - **模型输出要过校验**：每类模型任务都有固定的 schema 和领域解析器，格式不对的结果不会写入记忆。
+- **真实库回归**：状态分析的租约恢复、人物引用迁移和跨世界证据校验，都有基于真实 SQLite 的回归测试。
 - **费用可查**：模型与向量调用记入本地费用流水，可以按价格表估算费用。
 
 ## 界面预览
@@ -285,7 +342,24 @@ node examples/basic-host/basic-host.mjs --config ./suzu-memory.local.json
 
 示例写入一段虚构对话，执行记忆维护，再查询相关经历。输出包括导入、维护和检索结果，完整调用见[基础示例](examples/basic-host/basic-host.mjs)。
 
-### 接入题库评测
+### 使用命令行
+
+```sh
+node packages/cli/bin/suzu-memory.mjs init --agent-id suzu --data-root ./runtime/data
+node packages/cli/bin/suzu-memory.mjs search "上次聊到的旅行" --agent-id suzu --data-root ./runtime/data
+```
+
+`suzu-memory <command> --agent-id <id> [--data-root <path>]` 覆盖初始化、写入、维护、审核、检索、备份与恢复，`suzu-memory --help` 列出全部命令。
+
+### 运行测试
+
+```sh
+npm run check:syntax   # 语法检查
+npm test               # 全部 workspace 的测试，CI 使用同样的命令
+npm run test:core      # 仅存储与迁移；另有 test:retrieval、test:evaluation
+```
+
+### 运行题库评测
 
 提供统一的题库运行器，复用原配置建库、按历史时点只读答题，支持并发、断点续跑、三组对照和实时进度窗口。记忆组默认必须检索后作答。题库转换格式与评分器接入见[评测接口](docs/benchmark.md)。
 
@@ -329,6 +403,16 @@ node packages/server/bin/suzu-memory-server.mjs --config ./suzu-memory.local.jso
 
 默认打开 <http://127.0.0.1:37779/console/>。如果配置了服务 API Key，在页面的“连接设置”中填写。审核台随系统的深浅主题切换。
 
+## 数据库迁移与兼容性
+
+记忆库是单个 SQLite 文件，当前 schema 为 **v74**。打开时自动执行增量迁移，不需要手动操作。
+
+- **基线**：v1–v51 的历史迁移已压成一份基线 [`schema-baseline-v51.sql`](packages/core/src/schema-baseline-v51.sql)，新库直接从 v51 起步，增量迁移覆盖 **v52–v74**（[`schema-migrations-v52-74.mjs`](packages/core/src/schema-migrations-v52-74.mjs)）。
+- **可升级范围**：v51 至 v74 的库都能直接升级，包含 Suzu Lives 正式版 v0.6.3（schema v51）与 v0.6.4（schema v55）写出的库。
+- **更早的库**：低于 v51 的库会在打开时以 `MEMORY_SCHEMA_TOO_OLD` 报错并保持原样。按报错提示，先备份整个目录（含 `-wal` / `-shm`），用支持该版本的历史 Memory 引擎把副本升级到 v51，再用当前版本打开。
+- **更新的库**：高于 v74 的库以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，需要使用更新的引擎。
+- **只读预览**：只读服务不迁移、不写入，旧版本库保持原状，适合查询与评测。
+
 ## 接入资料
 
 - **宿主接入**：[基础示例](examples/basic-host/basic-host.mjs)演示完整调用，[聊天宿主示例](examples/chat-host/chat-turn.mjs)演示轮次适配。
@@ -339,33 +423,8 @@ node packages/server/bin/suzu-memory-server.mjs --config ./suzu-memory.local.jso
 - **检索工具**：[检索会话](packages/service/src/search-session.mjs)提供 `suzu_memory_search` 工具定义，以及单次回答内的调用上限、记忆去重与编号引用。
 - **服务能力**：[服务入口](packages/service/src/index.mjs)提供事件追加、维护、检索、审核、备份与恢复。
 - **界面接入**：[审核台页面](packages/console/web/index.html)用于查看候选与运行状态，[可视化数据接口](packages/visualization/src/brain-layout.mjs)提供结构化网络、人物归属和三维布局。
-
-<details>
-<summary><strong>项目结构</strong></summary>
-
-<br>
-
-| 包 | 作用 |
-| --- | --- |
-| [`core`](packages/core) | SQLite 存储与迁移、记忆图、状态读取、来源范围与清理 |
-| [`ingestion`](packages/ingestion) | 事件协议、输入分批与归档 |
-| [`extraction`](packages/extraction) | 抽取事件、事实与原话证据，处理格式修复 |
-| [`analysis`](packages/analysis) | 人物认识与转述的专项分析 |
-| [`structurer`](packages/structurer) | 主题结构与记忆巩固 |
-| [`maintenance`](packages/maintenance) | 后台维护任务的调度与执行 |
-| [`embedding-indexer`](packages/embedding-indexer) | 向量化与索引同步 |
-| [`retriever`](packages/retriever) | 多路检索、时间排序与上下文组织 |
-| [`service`](packages/service) | 对外服务入口与检索工具 |
-| [`host-adapter`](packages/host-adapter) | 聊天宿主适配器 |
-| [`config`](packages/config) · [`providers`](packages/providers) | 配置加载，以及兼容 OpenAI 接口的模型与向量服务 |
-| [`server`](packages/server) · [`console`](packages/console) | HTTP 服务与审核台 |
-| [`sdk`](packages/sdk) · [`cli`](packages/cli) | 进程内与 HTTP 客户端、命令行 |
-| [`visualization`](packages/visualization) | 记忆网络与三维布局 |
-| [`usage-ledger`](packages/usage-ledger) | 费用流水与价格表 |
-| [`runtime`](packages/runtime) | 数据目录与 Agent 身份解析 |
-| [`evaluation`](packages/evaluation) | 评测工具 |
-
-</details>
+- **数据库迁移**：[迁移基线](packages/core/src/schema-baseline-v51.sql)与[增量迁移](packages/core/src/schema-migrations-v52-74.mjs)。
+- **LoCoMo 评测**：[题库勘误](benchmarks/locomo/README.md)与 [2026-11-01 完整报告](benchmarks/locomo/2026-11-01/README.md)。
 
 ---
 
