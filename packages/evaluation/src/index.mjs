@@ -148,47 +148,6 @@ export {
 } from "./reward-credit-benchmark-cli.mjs";
 
 export {
-  ZH4O_CONTRACT_VERSION,
-  ZH4O_SOURCE_URL,
-  loadZh4oDataset,
-  validateZh4oDataset,
-  zh4oAgentId,
-  zh4oDatasetSha256,
-} from "./zh4o-contract.mjs";
-
-export {
-  ZH4O_OFFICIAL_SOURCE_FORMAT_VERSION,
-  ZH4O_OFFICIAL_SOURCE_LAYOUT,
-  ZH4O_OFFICIAL_SOURCE_REPOSITORY,
-  buildZh4oDatasetFromMoomSource,
-  writeZh4oDatasetFromMoomSource,
-} from "./zh4o-source.mjs";
-
-export {
-  memoryZh4oSourceUsage,
-  runMemoryZh4oSourceCli,
-} from "./zh4o-source-cli.mjs";
-
-export {
-  ZH4O_ANSWER_SCHEMA,
-  ZH4O_ANSWER_SCHEMA_NAME,
-  ZH4O_EVENT_FORMAT_VERSION,
-  ZH4O_SYSTEM_PROTOCOL_VERSION,
-  assertZh4oEventsHaveNoGoldLabels,
-  buildZh4oAnswerRequest,
-  buildZh4oRetrievalQuery,
-  buildZh4oRetrievedContext,
-  createZh4oEventPlan,
-  runZh4oMemorySystemBenchmark,
-} from "./zh4o-system.mjs";
-
-export {
-  memoryZh4oSystemUsage,
-  runMemoryZh4oSystemCli,
-} from "./zh4o-system-cli.mjs";
-export { aggregateZh4oReports } from "./zh4o-summary.mjs";
-
-export {
   RHELM_CHUNKING_VERSION,
   RHELM_CONTRACT_VERSION,
   RHELM_MEMORY_FORMAT_VERSION,
