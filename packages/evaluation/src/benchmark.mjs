@@ -7,13 +7,13 @@ import { loadMemoryConfig, normalizeMemoryConfig, createMemoryServiceFromConfig,
 import { createChatHostMemoryAdapter } from '@suzu-memory/host-adapter';
 import { createMemorySearchSession } from '@suzu-memory/service';
 import { answerWithMemoryTools } from './memory-tool-answer.mjs';
-import { questionFailure, memoryPreparationDiagnostics, finalInputBatches, runQuestionOperation,
-  flushBenchmarkOrganization } from './zh4o-execution.mjs';
 import { MEMORY_BENCHMARK_VERSION, normalizeMemoryBenchmarkDataset, benchmarkInteger, gradeExactBenchmarkAnswer } from './benchmark-contract.mjs';
 import { createBenchmarkCompletion } from './benchmark-completion.mjs';
 import { readMemoryBenchmarkPreparation } from './benchmark-progress.mjs';
 import { digest, readJson, writeJson, createBenchmarkLimiter, mapBenchmarkConcurrent,
-  benchmarkImplementationHash, benchmarkRedactor, summarizeMemoryBenchmark } from './benchmark-support.mjs';
+  benchmarkImplementationHash, benchmarkRedactor, summarizeMemoryBenchmark,
+  questionFailure, memoryPreparationDiagnostics, finalInputBatches, runQuestionOperation,
+  flushBenchmarkOrganization } from './benchmark-support.mjs';
 
 export { MEMORY_BENCHMARK_VERSION, normalizeMemoryBenchmarkDataset, loadMemoryBenchmarkDataset,
   gradeExactBenchmarkAnswer } from './benchmark-contract.mjs';

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { questionFailure, runQuestionOperation, mergeUsageSummaries, memoryPreparationDiagnostics, summarizeMemoryPreparation } from '../src/zh4o-execution.mjs';
-import { summarizeZh4oRows } from '../src/zh4o-system.mjs';
+import { questionFailure, runQuestionOperation, memoryPreparationDiagnostics } from '../src/benchmark-support.mjs';
 
 test('question classification separates transient transport failures, fatal credentials and deterministic assertions', () => {
   for (const error of [
@@ -19,7 +18,7 @@ test('question classification separates transient transport failures, fatal cred
     assert.equal(questionFailure(error).retryable, false);
   }
   for (const error of [Object.assign(new Error('expected no HTTP 503 failures'), { code: 'ERR_ASSERTION' }),
-    Object.assign(new Error('invalid choice'), { code: 'ZH4O_INVALID_CHOICE' }), new Error('invalid response shape')]) {
+    Object.assign(new Error('search required'), { code: 'MEMORY_SEARCH_REQUIRED' }), new Error('invalid response shape')]) {
     assert.equal(questionFailure(error).retryable, false);
     assert.equal(questionFailure(error).infrastructure, false);
   }
@@ -47,43 +46,6 @@ test('retry budgets account for provider attempts instead of nesting three-by-th
   assert.equal(calls, 3);
 });
 
-test('strict accuracy includes failed questions and excludes sample preparation failures', () => {
-  const summary = summarizeZh4oRows([
-    { status: 'completed', scoringEligible: true, answerFormat: 'choice', category: 1, correct: true },
-    { status: 'failed', scoringEligible: true, answerFormat: 'choice', category: 1 },
-    { status: 'completed', scoringEligible: true, answerFormat: 'choice', category: 2, correct: false },
-    { status: 'failed', scoringEligible: true, answerFormat: 'non-choice-gold', category: 2 },
-    { status: 'excluded', scoringEligible: false, answerFormat: 'choice', category: 1 },
-  ]);
-  assert.equal(summary.eligibleQuestions, 4);
-  assert.equal(summary.failures, 2);
-  assert.equal(summary.failureRate, 1 / 2);
-  assert.equal(summary.officialDatasetAccuracy, 1 / 4);
-  assert.equal(summary.validChoiceQuestions, 3);
-  assert.equal(summary.exactChoiceAccuracy, 1 / 3);
-  assert.equal(summary.completedChoiceAccuracy, 1 / 2);
-  assert.equal(summary.byCategory[1].exactChoiceAccuracy, 1 / 2);
-  assert.equal(summary.excluded, 1);
-});
-
-test('resumed usage preserves prior costs, failures and provider attribution', () => {
-  const previous = { requests: 5, failedRequests: 1, byPhase: { memory: 3, answer: 2 }, bySchema: { answer: 2 },
-    models: ['old-model'], providers: ['provider'], usage: { prompt_tokens: 20 }, estimatedCostCny: 1.25 };
-  const current = { requests: 2, failedRequests: 0, byPhase: { answer: 2 }, bySchema: { answer: 2 },
-    models: ['new-model'], providers: ['provider'], usage: { prompt_tokens: 10, completion_tokens: 2 }, estimatedCostCny: 0.5 };
-  const merged = mergeUsageSummaries(previous, current);
-  assert.equal(merged.requests, 7);
-  assert.equal(merged.failedRequests, 1);
-  assert.equal(merged.byPhase.memory, 3);
-  assert.equal(merged.byPhase.answer, 4);
-  assert.equal(merged.bySchema.answer, 4);
-  assert.equal(merged.estimatedCostCny, 1.75);
-  assert.deepEqual(merged.models, ['old-model', 'new-model']);
-  assert.equal(merged.usage.prompt_tokens, 30);
-  assert.equal(previous.requests, 5);
-  assert.equal(mergeUsageSummaries({ ...previous, estimatedCostCny: null }, current).estimatedCostCny, null);
-});
-
 test('memory quality diagnostics retain counts without classifying quarantine, raw fallback or stalled work as outages', () => {
   const diagnostics = memoryPreparationDiagnostics({
     passes: [{ status: 'completed-with-failures', failures: [{ error: { code: 'INVALID_RESPONSE', message: 'invalid model response' } }],
@@ -94,7 +56,6 @@ test('memory quality diagnostics retain counts without classifying quarantine, r
   assert.deepEqual(diagnostics, { quarantinedMessages: 1, archiveOnlyBatches: 1, failedMaintenancePasses: 1,
     unresolvedExtractionCandidates: 2, incompleteExtractionBatches: 1,
     pendingWork: 2, failedWork: 3, missingInputEvents: 1, infrastructureFailures: [], blockingInputFailures: [] });
-  assert.equal(summarizeMemoryPreparation([{ memoryDiagnostics: diagnostics }, { memoryDiagnostics: diagnostics }]).quarantinedMessages, 2);
 });
 
 for (const error of [

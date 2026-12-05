@@ -1,5 +1,5 @@
 import { openAiCompatibleChatEndpoint } from '@suzu-memory/providers';
-import { runQuestionOperation } from './zh4o-execution.mjs';
+import { runQuestionOperation } from './benchmark-support.mjs';
 
 /** Ordinary answers and function tools use the same normalized generation connection as ingestion. */
 export function createBenchmarkCompletion(config, { environment = process.env, fetchImpl = globalThis.fetch } = {}) {
