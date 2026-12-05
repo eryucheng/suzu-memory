@@ -40,6 +40,7 @@ const transactionsByConnection = new WeakMap();
 
 export class MemoryRepository {
   #connectionTransaction;
+  #rawDatabase;
 
   constructor(database, { timeZone = DEFAULT_MEMORY_TIME_ZONE } = {}) {
     // SQLite can unwind all savepoints, including those opened by other
@@ -87,6 +88,7 @@ export class MemoryRepository {
       const epoch = this.sourceEpoch;
       if (!epochs.has(epoch)) epochs.set(epoch, epoch.checkpoint());
     });
+    this.#rawDatabase = this.sourceEpoch.rawDatabase;
     this.database = this.sourceEpoch.database;
     transactionsByConnection.set(this.database, transaction);
     this.transactionDepth = 0;
@@ -102,6 +104,21 @@ export class MemoryRepository {
     if (failure) throw failure.error;
   }
 
+  runUnfencedLeaseCleanup(callback) {
+    this.#assertTransactionUsable();
+    return callback(this.#rawDatabase);
+  }
+
+  recordResolvedStateAnalysisLease(agentId, requestId, workerId) {
+    const frame = this.#connectionTransaction.frame;
+    if (!frame || !workerId) return;
+    (frame.resolvedLeases ??= new Map()).set(`${agentId}\0${requestId}`, workerId);
+  }
+
+  resolvedStateAnalysisLeaseOwner(agentId, requestId) {
+    return this.#connectionTransaction.frame?.resolvedLeases?.get(`${agentId}\0${requestId}`) || "";
+  }
+
   // The legacy savepoint option remains accepted; the connection's existing
   // transaction (or a repository parent frame) determines ownership.
   transaction(callback, { rollbackWhen = null } = {}) {
@@ -113,7 +130,7 @@ export class MemoryRepository {
     const savepointDepth = parentFrame?.depth ?? 0;
     const savepoint = parentFrame || sqliteTransactionActive(this.database) ? `memory_nested_${savepointDepth}` : null;
     this.database.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
-    const frame = { depth: savepointDepth + 1, epochs: null };
+    const frame = { depth: savepointDepth + 1, epochs: null, resolvedLeases: null };
     transaction.frame = frame;
     this.transactionDepth = depth + 1;
     this.personProjectionChanges = null;
@@ -158,6 +175,10 @@ export class MemoryRepository {
           const epochs = parentFrame.epochs ??= new Map();
           for (const [epoch, observed] of frame.epochs) if (!epochs.has(epoch)) epochs.set(epoch, observed);
         }
+      }
+      if (frame.resolvedLeases && completed && parentFrame) {
+        const leases = parentFrame.resolvedLeases ??= new Map();
+        for (const [key, owner] of frame.resolvedLeases) leases.set(key, owner);
       }
       this.personProjectionChanges = parentChanges;
       this.transactionDepth = depth;

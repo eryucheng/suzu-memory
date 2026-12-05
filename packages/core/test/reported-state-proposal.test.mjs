@@ -1923,3 +1923,98 @@ for (const action of ['accept', 'dismiss']) test(`a fictional goal completion an
   assert.equal(repository.getMemory(fictional.id).status, action === 'accept' ? 'superseded' : 'active');
   assert.deepEqual([repository.getMemory(fictional.id).reality, repository.getMemory(fictional.id).world_id], ['fictional', 'story']);
 });
+
+test('recordReportedStateProposal rejects cross-world contributing evidence before persisting a pending proposal', t => {
+  const { database, repository } = setup(); t.after(() => database.close());
+  const key = 'user:preference:coffee-worlds';
+  const realObs = addReportedBeliefObservation(repository, {
+    id: 'obs-real-coffee',
+    stateFamily: 'preference',
+    canonicalKey: key,
+    signal: 'explicit_preference',
+    sourceContent: 'I love coffee in real life.',
+    content: 'I love coffee in real life.',
+    occurredAt: '2026-08-01T08:00:00.000Z',
+    world: { reality: 'real', worldId: 'relationship', worldFrame: 'relational' },
+  });
+  const fictionalObs = addReportedBeliefObservation(repository, {
+    id: 'obs-fictional-coffee',
+    stateFamily: 'preference',
+    canonicalKey: key,
+    signal: 'explicit_preference',
+    sourceContent: 'In my novel I also love coffee.',
+    content: 'In my novel I also love coffee.',
+    occurredAt: '2026-08-02T08:00:00.000Z',
+    world: { reality: 'fictional', worldId: 'novel-1', worldFrame: 'fictional' },
+  });
+  const realSpaceObs = addReportedBeliefObservation(repository, {
+    id: 'obs-real-cafe-coffee',
+    stateFamily: 'preference',
+    canonicalKey: key,
+    signal: 'explicit_preference',
+    sourceContent: 'At the cafe today I ordered black coffee.',
+    content: 'At the cafe today I ordered black coffee.',
+    occurredAt: '2026-08-03T08:00:00.000Z',
+    world: { reality: 'real', worldId: 'cafe', worldFrame: 'physical' },
+  });
+
+  const makeDraft = contributing => ({
+    kind: 'preference',
+    stateFamily: 'preference',
+    representationLayer: 'reported',
+    subjectRole: 'user',
+    subjectKey: 'user',
+    canonicalKey: key,
+    evidenceMode: 'explicit',
+    temporalState: 'current',
+    statePhase: 'active',
+    validFrom: '2026-08-01T08:00:00.000Z',
+    preferenceClaim: {
+      objectLabel: 'coffee',
+      polarity: 'positive',
+      expressionType: 'prefers',
+      scope: { kind: 'global', label: 'coffee', context: '' },
+    },
+    evidenceObservationIds: contributing.map(obs => obs.id),
+    evidenceMemoryIds: contributing.map(obs => obs.memory_id),
+    evidenceSourceIds: contributing.flatMap(obs => obs.sourceIds),
+  });
+
+  assert.throws(
+    () => repository.recordReportedStateProposal({
+      agentId: 'agent-test',
+      stateFamily: 'preference',
+      subjectRole: 'user',
+      subjectKey: 'user',
+      canonicalKey: key,
+      action: 'create',
+      targetScopeKey: 'root',
+      reviewVersion: 'world-check-v1',
+      inputHash: 'cross-world-contributing',
+      selectedObservationId: realObs.id,
+      consideredObservationIds: [realObs.id, fictionalObs.id],
+      proposedState: makeDraft([realObs, fictionalObs]),
+    }),
+    /Reported state contributing evidence crosses incompatible worlds\./u,
+  );
+  assert.deepEqual(repository.listReportedStateProposals('agent-test'), []);
+
+  // Compatible real-world contributing evidence plus a non-contributing considered observation is accepted and materializes cleanly.
+  const proposal = repository.recordReportedStateProposal({
+    agentId: 'agent-test',
+    stateFamily: 'preference',
+    subjectRole: 'user',
+    subjectKey: 'user',
+    canonicalKey: key,
+    action: 'create',
+    targetScopeKey: 'root',
+    reviewVersion: 'world-check-v1',
+    inputHash: 'compatible-real-spaces',
+    selectedObservationId: realObs.id,
+    consideredObservationIds: [realObs.id, realSpaceObs.id, fictionalObs.id],
+    proposedState: makeDraft([realObs, realSpaceObs]),
+  });
+  assert.equal(proposal.wasInserted, true);
+  const materialized = materializeReportedStateProposal(repository, { agentId: 'agent-test', proposalId: proposal.id });
+  assert.equal(materialized.memory.status, 'active');
+});

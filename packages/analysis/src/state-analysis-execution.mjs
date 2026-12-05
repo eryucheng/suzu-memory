@@ -125,14 +125,9 @@ export async function withStateAnalysisExecutions(options, requestIds, callback,
       return runClaimed({ ...options, requestId }, workerId, resume);
     });
   } finally {
-    // Source cancellation leaves recovery to its fence; a replacement worker's
-    // lease must survive late cleanup by this worker.
-    try {
-      assertEventSourceExecutionCurrent();
-      for (const requestId of requestIds) repository.releaseStateAnalysisRequest({ agentId, requestId, workerId });
-    } catch (error) {
-      if (!['AbortError', 'TimeoutError'].includes(error.name) && !String(error.code || '').startsWith('EVENT_SOURCE_')) throw error;
-    }
+    // Release only leases still owned by this execution's workerId so a
+    // replacement worker's lease survives late cleanup even after cancellation.
+    for (const requestId of requestIds) repository.releaseStateAnalysisRequest({ agentId, requestId, workerId });
   }
 }
 

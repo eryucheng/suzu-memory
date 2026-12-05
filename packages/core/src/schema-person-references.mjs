@@ -166,7 +166,7 @@ function storedCandidates(repository, memory) {
   const batch = metadata.extractionBatchId;
   const repositoryDecisions = batch ? repository.database.prepare(`SELECT candidate_json, resolved_candidate_json, source_ids_json, created_at
     FROM memory_ingestion_decisions WHERE agent_id=? AND batch_id=? AND (memory_id=? OR provisional_memory_id=?)`)
-    .all(agentId, batch, id).map(row => ({ candidate: JSON.parse(row.candidate_json),
+    .all(agentId, batch, id, id).map(row => ({ candidate: JSON.parse(row.candidate_json),
       resolvedCandidate: JSON.parse(row.resolved_candidate_json || '{}'), sourceIds: JSON.parse(row.source_ids_json), created_at: row.created_at })) : [];
   const stateOwner = metadata.reportedStateProposalId && repository.getReportedStateProposal(agentId, metadata.reportedStateProposalId);
   const requestId = metadata.stateAnalysisRequestId || stateOwner?.metadata?.stateAnalysisRequestId;

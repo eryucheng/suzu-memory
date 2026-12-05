@@ -336,3 +336,66 @@ test('rebinds typed spans, facts and people FTS without collisions in an importe
     assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { database.close(); }
 });
+
+test('v67 migration backfills person spans for provisional memories linked only via provisional_memory_id', t => {
+  const filename = path.join(temporary(t), 'v66-provisional-person-spans.db');
+  const legacy = createDatabaseAt(filename, 66);
+  let holder;
+  try {
+    const repository = new MemoryRepository(legacy);
+    holder = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'reader', displayName: '读者' }).entity;
+    const source = repository.upsertSource({
+      agentId,
+      sourceKind: 'conversation',
+      externalId: 'prov-src-1',
+      content: '我去了京都。',
+    });
+    archiveWords(repository, source);
+    const provisional = repository.upsertMemory({
+      id: 'provisional-person-event',
+      agentId,
+      kind: 'event',
+      layer: 'provisional',
+      title: 'P1 行程',
+      content: 'P1 去了京都。',
+      metadata: { extractionBatchId: 'prov-batch-1' },
+    });
+    repository.linkSource(provisional.id, source.id, 'evidence');
+    repository.recordIngestionDecision({
+      agentId,
+      batchId: 'prov-batch-1',
+      candidateIndex: 0,
+      decision: 'review',
+      resultStatus: 'pending_review',
+      candidate: {
+        title: 'P1 行程',
+        content: 'P1 去了京都。',
+        metadata: {
+          actorIdentity: {
+            participants: [{ ref: 'P1', actorRole: 'user', actorKey: 'reader', entityId: holder.id }],
+          },
+        },
+      },
+      provisionalMemoryId: provisional.id,
+      sourceIds: [source.id],
+      sourceRefs: ['m1'],
+    });
+  } finally { legacy.close(); }
+
+  const upgraded = openMemoryDatabase(filename);
+  try {
+    assert.equal(databaseInfo(upgraded).schemaVersion, SCHEMA_VERSION);
+    assert.equal(upgraded.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.deepEqual(upgraded.prepare('PRAGMA foreign_key_check').all(), []);
+    const repository = new MemoryRepository(upgraded);
+    assert.deepEqual(repository.readMemoryPersonText('provisional-person-event', 'title').personSpans, [
+      { start_utf16: 0, end_utf16: 2, entity_id: holder.id },
+    ]);
+    assert.deepEqual(repository.readMemoryPersonText('provisional-person-event', 'content').personSpans, [
+      { start_utf16: 0, end_utf16: 2, entity_id: holder.id },
+    ]);
+    const stats = JSON.parse(upgraded.prepare("SELECT value FROM memory_meta WHERE key='person-migration-v67'").get().value);
+    assert.equal(stats.spans, 2);
+    assert.equal(stats.unboundByReason.missingEvidence || 0, 0);
+  } finally { upgraded.close(); }
+});
