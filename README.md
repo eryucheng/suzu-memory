@@ -92,7 +92,7 @@
 | 基准 | 评测范围 | 答对 / 总题数 | 准确率 |
 | --- | --- | ---: | ---: |
 | [LoCoMo（勘误版）](benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,425 / 1,540 | **92.53%** |
-| 大肥鱼 v1（`natural-timegrid-20261101-v2`） | 6 个人设 | 689 / 714 | **96.50%** |
+| [大肥鱼 v1](https://github.com/Ornn8/chat-memory-benchmark)（`natural-timegrid-20261101-v2`） | 6 个人设 | 689 / 714 | **96.50%** |
 
 LoCoMo（勘误版）分项成绩（评测口径见 [`benchmarks/locomo/`](benchmarks/locomo/README.md)：`deepseek-v4-flash`，关闭思考，温度 `0`，每题最多检索 6 次，Mem0 二元 LLM 裁判）：
 
