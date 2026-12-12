@@ -1,7 +1,7 @@
 import { entityLabelKey } from './entity-identity.mjs';
 import { personRoleLabels, expandPersonFacts } from './person-facts.mjs';
-import { createPersonFactView } from './person-view.mjs';
-import { personWorldKey } from './person-storage.mjs';
+import { createPersonFactView, listObservedPersonNames } from './person-view.mjs';
+import { personEntity, personWorldKey } from './person-storage.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { memoryWorldScope } from './ontology.mjs';
 import { normalizedSearchDocument } from './search-index.mjs';
@@ -106,21 +106,36 @@ export function syncPersonSearchEntries(repository, ids) {
       && fact.direction === 'holder_to_counterpart' && fact.polarity === 'affirmed');
     for (const fact of roles) entities.add(fact.holder_entity_id);
     const { people } = createPersonFactView(repository, agentId, entities, options);
+    const clusterEntityIds = new Set(entities);
+    for (const person of people.values()) for (const memberId of person.memberIds) clusterEntityIds.add(memberId);
+    const candidateEntities = [...clusterEntityIds]
+      .filter(id => !people.get(id) || people.get(id).role === '人物')
+      .map(id => personEntity(repository, agentId, id, group[0])).filter(Boolean);
+    const witnessedByEntity = new Map();
+    for (const { entityId, label } of listObservedPersonNames(repository, agentId, candidateEntities, { world: group[0], sourceView: null, includeRoles: true })) {
+      const list = witnessedByEntity.get(entityId) || [];
+      list.push(label);
+      witnessedByEntity.set(entityId, list);
+    }
     const byPerson = Map.groupBy(roles, fact => people.get(fact.counterpart_entity_id)?.representative);
     for (const row of group) {
       const terms = new Map();
       const add = label => { if (label) terms.set(entityLabelKey(label), label); };
       for (const id of linked.get(row.id)) {
         const person = people.get(id);
-        if (!person) continue;
-        add(person.name);
-        for (const alias of person.aliases) add(alias);
-        for (const fact of byPerson.get(person.representative) || []) {
-          const holder = people.get(fact.holder_entity_id);
-          for (const label of personRoleLabels(fact.role_code)) {
-            add(label);
-            if (holder?.name) add(`${holder.name}的${label}`);
+        if (person) {
+          add(person.name);
+          for (const alias of person.aliases) add(alias);
+          for (const fact of byPerson.get(person.representative) || []) {
+            const holder = people.get(fact.holder_entity_id);
+            for (const label of personRoleLabels(fact.role_code)) {
+              add(label);
+              if (holder?.name) add(`${holder.name}的${label}`);
+            }
           }
+        }
+        for (const memberId of person?.memberIds || [id]) {
+          for (const label of witnessedByEntity.get(memberId) || []) add(label);
         }
       }
       const text = [...terms.values()].sort().join('\n');

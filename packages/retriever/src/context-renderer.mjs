@@ -1,9 +1,11 @@
 import { isStructuredStateMemory as structuredStateNode, legacyGoalCalendarDate, modelTimestampLabel,
   MEMORY_EXPLANATORY_RELATIONS, createPersonTextAccessor, createPersonModelCodec, createPersonFactView,
-  joinPersonText, normalizePersonText, memoryPersonText, personTextEntityIds, personWorldKey,
+  joinPersonText, normalizePersonText, memoryPersonText, personTextEntityIds, personWorldKey, readReportedStateDraft,
   renderPersonText, mergePersonModelTables, visiblePersonRoleLabels, personModelRoleLabel } from '@suzu-memory/core';
 import { createHash } from 'node:crypto';
-import { memoryCalendarRange, memoryRecordedCalendarDate } from './temporal-ranking.mjs';
+import { isCompanionUtterance } from './candidate-selection.mjs';
+import { attachClusterFields, createMountedRecordLayout, groupEpisodeChildren } from './episode-mounting.mjs';
+import { memoryCalendarRange, memoryExpectedCalendarExtent, memoryRecordedCalendarDate } from './temporal-ranking.mjs';
 const clean = value => String(value ?? '').trim();
 const recallWording = {
   zh: {
@@ -17,10 +19,14 @@ const recallWording = {
     evidenceSeparator: '、', about: name => '关于' + name, namedLabel: (label, name) => label + '（关于' + name + '）',
     selfReport: name => name + '自述', date: '日期', superseded: '已取代（旧版本）', disputed: '存在争议',
     range: '事件期间', month: '事件月份', year: '事件年份', week: '事件周', dates: '事件日期范围',
-    eventDate: '事件日期', eventTime: '事件时间', sourceDate: '来源发言日', knownAt: '获知时间', recordedAt: '记录时间',
+    eventDate: '事件日期', eventTime: '事件时间', expectedDate: '预计日期', sourceDate: '来源发言日', knownAt: '获知时间', recordedAt: '记录时间',
     stateDate: '状态记录日期', stateFrom: '状态生效时间', endedAt: '结束时间', status: '状态',
     exception: '适用范围：局部例外', evidence: '相关原话：', missing: '未找到与这条记忆直接关联的原话证据。',
     laterReport: '后续补充',
+    precedingContext: '相邻上文',
+    followingContext: '相邻下文',
+    episodeChild: '隶属子事件',
+    companionUtterance: '助手当时猜测/建议（非用户确认事实）',
     record: '记忆编号', relation: MEMORY_EXPLANATORY_RELATIONS,
   },
   en: {
@@ -34,10 +40,14 @@ const recallWording = {
     evidenceSeparator: ', ', about: name => 'About ' + name, namedLabel: (label, name) => label + ' about ' + name,
     selfReport: name => name ? 'Self-report by ' + name : 'Self-report', date: 'Date', superseded: 'Superseded', disputed: 'Disputed',
     range: 'Event duration', month: 'Event month', year: 'Event year', week: 'Event week', dates: 'Possible event dates',
-    eventDate: 'Event date', eventTime: 'Event time', sourceDate: 'Source message date', knownAt: 'Reported at', recordedAt: 'Recorded at',
+    eventDate: 'Event date', eventTime: 'Event time', expectedDate: 'Expected date', sourceDate: 'Source message date', knownAt: 'Reported at', recordedAt: 'Recorded at',
     stateDate: 'State recorded on', stateFrom: 'State effective from', endedAt: 'Ended at', status: 'Status',
     exception: 'Scope: local exception', evidence: 'Related quotations:', missing: 'No directly linked quotation found.',
     laterReport: 'Later update',
+    precedingContext: 'Preceding context',
+    followingContext: 'Following context',
+    episodeChild: 'Sub-event',
+    companionUtterance: "Assistant's prior guess/suggestion (not a user-confirmed fact)",
     record: 'Memory reference', relation: { causes: 'Cause', reason_for: 'Reason for the decision', condition_for: 'Condition' },
   },
 };
@@ -110,13 +120,17 @@ function realityLabel(node, copy) {
   return label ? '[' + label + '] ' : '';
 }
 
+function companionUtteranceLabel(node, copy) {
+  return isCompanionUtterance(node) ? '[' + copy.companionUtterance + '] ' : '';
+}
+
 function formatUtterance(node, options) {
   const copy = wording(options.language);
   const speaker = node.metadata?.speaker || options.actorNames?.get(node.subject_key)
     || (node.subject_role === 'agent' ? copy.speaker.agent : copy.speaker.other);
   const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime
     : timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
-  return `${realityLabel(node, copy)}[${time}] ${speaker}${copy.colon}${boundedText(node.content, options.maximumMessageChars ?? options.maximumContextChars)}`;
+  return `${realityLabel(node, copy)}[${time}] ${companionUtteranceLabel(node, copy)}${speaker}${copy.colon}${boundedText(node.content, options.maximumMessageChars ?? options.maximumContextChars)}`;
 }
 
 function calendarRangeLabel(node, timeZone, copy) {
@@ -128,31 +142,62 @@ function calendarRangeLabel(node, timeZone, copy) {
   return (range.precision === 'week' ? copy.week : copy.dates) + copy.colon + range.startDate + copy.to + range.endDate;
 }
 
+function expectedCalendarLabel(node, timeZone, copy) {
+  const expected = memoryExpectedCalendarExtent(node, timeZone);
+  if (!expected) return '';
+  if (expected.precision) {
+    const text = expected.precision === 'month' ? expected.startDate.slice(0, 7)
+      : expected.precision === 'year' ? expected.startDate.slice(0, 4)
+      : expected.startDate + copy.to + expected.endDate;
+    return copy.expectedDate + copy.colon + text;
+  }
+  return copy.expectedDate + copy.colon + expected.startDate;
+}
+
 function eventCalendarLabel(node, options, copy) {
   if (node.metadata?.sourceTimeKnown === false) return '';
   const range = calendarRangeLabel(node, options.timeZone, copy);
-  if (node.kind === 'episode' && range) return range;
-  if (node.event_date) return copy.eventDate + copy.colon + node.event_date;
-  if (node.event_start) {
+  const expected = expectedCalendarLabel(node, options.timeZone, copy);
+  if (node.kind === 'episode' && range) return [range, expected].filter(Boolean).join(copy.separator);
+  let base = '';
+  if (node.event_date) base = copy.eventDate + copy.colon + node.event_date;
+  else if (node.event_start) {
     const timestamp = value => timestampLabel(value, options.timeZone, options.language);
-    return copy.eventTime + copy.colon + timestamp(node.event_start) + (node.event_end ? copy.to + timestamp(node.event_end) : '');
+    base = copy.eventTime + copy.colon + timestamp(node.event_start) + (node.event_end ? copy.to + timestamp(node.event_end) : '');
+  } else {
+    base = range;
   }
-  return range;
+  return [base, expected].filter(Boolean).join(copy.separator);
 }
 
 function formatEvidenceMemory(node, options) {
   if (node.kind === "utterance") return formatUtterance(node, options);
   const copy = wording(options.language);
   const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime : calendarRangeLabel(node, options.timeZone, copy)
-    || node.event_date || timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
+    || node.event_date || expectedCalendarLabel(node, options.timeZone, copy)
+    || timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
   return `[${time}] ${formatStatement(node, options, options.maximumMessageChars ?? options.maximumContextChars)}`;
 }
 
-function stateEvidenceNature(node, copy) {
+function isUserReportedState(node, options) {
+  const authorities = options?.sourceAuthoritiesByMemoryId?.get(node.id) || [];
+  if (authorities.includes('subject_firsthand')) return false;
+  const draft = readReportedStateDraft(node);
+  if (Object.values(draft).some(value => value && typeof value === 'object'
+    && (value.holderStatementStatus === 'user-reported' || value.holderViewStatus === 'user-reported'))) {
+    return true;
+  }
+  return authorities.includes('participant_firsthand');
+}
+
+function stateEvidenceNature(node, options, copy) {
   if (!node || ["not_applicable", "unspecified", ""].includes(clean(node.state_family))) {
     return "";
   }
   const layer = clean(node.representation_layer);
+  if (layer === 'reported' && isUserReportedState(node, options)) {
+    return copy.authorities.participant_firsthand;
+  }
   return ['reported', 'inferred', 'established'].includes(layer) ? copy[layer] : '';
 }
 
@@ -199,7 +244,7 @@ function formatStatement(node, options, maximum) {
   const escapedName = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
   const namesSubject = name && new RegExp(`(?<![\\p{Script=Latin}\\p{N}_])${escapedName}(?![\\p{Script=Latin}\\p{N}_])`, 'u').test(content);
   const subject = namesSubject ? '' : name;
-  const nature = copy.kinds[node.kind] || stateEvidenceNature(node, copy) || sourceEvidenceNature(node, options, copy);
+  const nature = copy.kinds[node.kind] || stateEvidenceNature(node, options, copy) || sourceEvidenceNature(node, options, copy);
   const label = nature === copy.reported && node.kind !== 'event' ? copy.selfReport(subject)
     : nature ? subject ? copy.namedLabel(nature, subject) : nature : subject ? copy.about(subject) : '';
   const prefix = realityLabel(node, copy) + (label ? label + copy.colon : '');
@@ -227,7 +272,10 @@ export function formatPrimary(primary, evidence, options, {
       const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime : timestamp(node.event_start || node.recorded_at);
       const who = options.speakerEntity?.(node);
       const label = who ? { text: speaker, personSpans: [{ start_utf16: 0, end_utf16: speaker.length, entity_id: who }] } : speaker;
-      return joinPersonText([realityLabel(node, copy) + '[' + time + '] ', label, copy.colon, boundedText(node.content, Infinity)]);
+      return joinPersonText([
+        realityLabel(node, copy) + '[' + time + '] ' + companionUtteranceLabel(node, copy),
+        label, copy.colon, boundedText(node.content, Infinity),
+      ]);
     }
     return joinBoundedSections(
       messages.map((node) => formatEvidenceMemory(node, options)),
@@ -285,7 +333,20 @@ export const recallRecordLabel = (memoryId, language) => {
   return copy.record + copy.colon + memoryId + '\n';
 };
 
-export function createRecallPersonProjection(repository, agentId, { sourceView, at, speakerEntityId, references, language } = {}) {
+const USER_ROLE_LABELS = new Set(['用户', 'user']);
+const isUserRoleLabel = value => USER_ROLE_LABELS.has(clean(value).toLowerCase());
+
+function formatPrimaryUserLabel(person, resolved, language) {
+  const roleLabel = personModelRoleLabel('用户', language);
+  const alias = !person.ambiguous
+    ? (person.aliases || []).map(clean).find(item => item && !isUserRoleLabel(item))
+    : '';
+  const name = clean(resolved && !isUserRoleLabel(resolved) ? resolved : alias);
+  if (!name || isUserRoleLabel(name)) return roleLabel;
+  return language === 'en' ? `${roleLabel} (${name})` : `${roleLabel}（${name}）`;
+}
+
+export function createRecallPersonProjection(repository, agentId, { sourceView, at, speakerEntityId, references, language, bindUserRole = true } = {}) {
   return pages => {
     const groups = Map.groupBy(pages, ({ record }) => personWorldKey(record.world || {}));
     const material = [...groups].map(([id, parts]) => ({ id, world: parts[0].record.world,
@@ -297,7 +358,8 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
       const { people, relationships } = mergePersonModelTables(codecs);
       const table = Object.keys(people).length ? '\n\n' + JSON.stringify({ people, relationships }) : '';
       return { texts: pages.map(({ record, value }) => codec.forGroup(personWorldKey(record.world || {})).encodeText(value)),
-        table, people, relationships, references: codec.references };
+        table, people, relationships, references: codec.references,
+        personMemoryIds: [...new Set(codecs.flatMap(group => group.evidence.map(([id]) => id)))] };
     }
     const views = new Map(material.map(({ id, world, texts }) => {
       const ids = texts.flatMap(personTextEntityIds);
@@ -310,7 +372,11 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
       return renderPersonText(value, (id, literal) => {
         const person = people.get(id);
         if (!person) return literal;
-        return person.name || roles.get(person.representative) || person.observedName || personModelRoleLabel(person.role, language);
+        const resolved = person.name || roles.get(person.representative) || person.observedName;
+        if (bindUserRole && person.role === '用户') return formatPrimaryUserLabel(person, resolved, language);
+        if (resolved) return resolved;
+        if (person.role === '人物' && clean(literal) && literal !== person.role) return literal;
+        return personModelRoleLabel(person.role, language);
       });
     }), table: '' };
   };
@@ -318,8 +384,17 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
 
 const literalProjection = pages => ({ texts: pages.map(part => part.value.text), table: '' });
 
+// Offsets refer to the unprojected document, before person references change the text length.
+export function deliveredSources(record, end = record.document?.text.length) {
+  const ranges = record.document?.sourceRanges;
+  if (!ranges) return record.evidenceSources;
+  return [...new Set(ranges.filter(range => range.start < end && range.end > (record.textOffset || 0))
+    .map(range => range.source))];
+}
+
 export function fitRecallRecords(sections, maximum, project = literalProjection, language, unfoldedSections) {
   const available = Math.max(0, Math.trunc(Number(maximum) || 0));
+  const layout = createMountedRecordLayout(wording(language).episodeChild);
   const parts = sections.map(record => {
     const label = recallRecordLabel(record.memoryId, language);
     const raw = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
@@ -341,14 +416,20 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
       return { record: part.record, value: part.accessor.slice(part.offset - part.base, end - part.base), end };
     });
     const projection = project(pages);
+    const seenRoots = new Set();
+    const mountedFlags = [];
     const records = pages.map(({ record, end }, index) => {
       const part = selected[index];
       const nextOffset = end < part.sourceLength ? end : null;
       const { maximumBodyChars, ...fields } = record;
-      return { ...fields, ...(record.document && { document: record.document }), sourceTextLength: part.sourceLength, nextOffset,
-        text: part.label + projection.texts[index] + (nextOffset === null ? '' : '…') };
+      const body = projection.texts[index] + (nextOffset === null ? '' : '…');
+      const { text, mounted } = layout.formatRecordText(record, part.label, body, seenRoots);
+      mountedFlags.push(mounted);
+      const evidenceSources = deliveredSources(record, end);
+      return { ...fields, ...(evidenceSources && { evidenceSources }),
+        ...(record.document && { document: record.document }), sourceTextLength: part.sourceLength, nextOffset, text };
     });
-    return { ...projection, text: records.map(record => record.text).join('\n\n') + projection.table, records };
+    return { ...projection, text: layout.joinRecords(records, selected, mountedFlags) + projection.table, records };
   }
 
   const capped = parts.map(part => {
@@ -356,9 +437,7 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
     const cap = part.endings.findIndex(end => end + part.base - part.offset > maximum);
     return cap < 0 ? part.endings.length : Math.max(1, cap);
   });
-  const required = parts.reduce((length, part, index) =>
-    length + part.label.length + part.endings[capped[index] - 1] + part.base - part.offset
-      + Number(part.endings[capped[index] - 1] + part.base < part.sourceLength), Math.max(0, parts.length - 1) * 2);
+  const required = layout.measureRequiredChars(parts, capped);
   if (required <= available) {
     const wanted = render(parts, capped);
     const truncated = wanted.records.some(record => record.nextOffset !== null);
@@ -381,11 +460,14 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
     fitted = minimum;
   }
   if (selected.length) {
-    let low = 0, high = available - fitted.text.length + 1;
+    const caps = capped.slice(0, selected.length);
+    const capacities = caps.map(cap => cap - 1);
+    const maxExtra = capacities.reduce((total, capacity) => total + capacity, 0);
+    const ellipses = fitted.records.filter(record => record.nextOffset !== null).length;
+    let low = 0, high = Math.min(maxExtra, available - fitted.text.length + ellipses) + 1;
     while (low < high - 1) {
       const middle = Math.floor((low + high) / 2);
-      const caps = capped.slice(0, selected.length);
-      const counts = allocateTextLengths(caps.map(cap => cap - 1), middle).map(extra => 1 + extra);
+      const counts = allocateTextLengths(capacities, middle).map(extra => 1 + extra);
       const trial = render(selected, counts);
       if (trial.text.length <= available) { low = middle; fitted = trial; }
       else high = middle;
@@ -394,22 +476,99 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
   return { ...fitted, requiredTextChars: Math.max(required, fitted.text.length + 1), sectionTruncationApplied: true };
 }
 
-function recallRecord(node, primary, explanations, options, headers = []) {
+const UTTERANCE_CONTEXT_NEIGHBORS_MAX_CHARS = 2_000;
+
+function boundedPersonText(value, maximum) {
+  const normalized = normalizePersonText(value);
+  const limit = Math.max(1, Math.trunc(Number(maximum) || 1));
+  if (normalized.text.length <= limit) return normalized;
+  if (limit === 1) return normalizePersonText('…');
+  const sliced = createPersonTextAccessor(normalized).page(0, limit - 1);
+  if (!sliced.text.length) return normalizePersonText('…');
+  return joinPersonText([sliced, '…']);
+}
+
+function formatUtteranceNeighbors(utteranceNeighbors, options, { precedingContext, followingContext, colon, messageLimit }) {
+  const beforeNodes = Array.isArray(utteranceNeighbors?.before) ? utteranceNeighbors.before : [];
+  const afterNodes = Array.isArray(utteranceNeighbors?.after) ? utteranceNeighbors.after : [];
+  if (!beforeNodes.length && !afterNodes.length) {
+    return { beforeParts: [], afterParts: [], neighborIds: [] };
+  }
+  const items = [
+    ...beforeNodes.map(neighbor => ({ node: neighbor, label: precedingContext })),
+    ...afterNodes.map(neighbor => ({ node: neighbor, label: followingContext })),
+  ];
+  let parts = items.map(({ node, label }) => {
+    const raw = joinPersonText([label + colon, fullBody(node, options)]);
+    return messageLimit !== null ? boundedPersonText(raw, messageLimit) : raw;
+  });
+  const separatorChars = Math.max(0, parts.length - 1);
+  const totalChars = parts.reduce((sum, part) => sum + part.text.length, 0) + separatorChars;
+  if (totalChars > UTTERANCE_CONTEXT_NEIGHBORS_MAX_CHARS) {
+    const available = Math.max(parts.length, UTTERANCE_CONTEXT_NEIGHBORS_MAX_CHARS - separatorChars);
+    const limits = allocateTextLengths(parts.map(part => part.text.length), available);
+    parts = parts.map((part, index) => boundedPersonText(part, limits[index]));
+  }
+  const beforeCount = beforeNodes.length;
+  return {
+    beforeParts: parts.slice(0, beforeCount),
+    afterParts: parts.slice(beforeCount),
+    neighborIds: items.map(({ node }) => node.id),
+  };
+}
+
+function sameUtteranceNeighbors(left, right) {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  const key = entry => [
+    ...(entry.before || []).map(item => item.id),
+    '|',
+    ...(entry.after || []).map(item => item.id),
+  ].join('\u001f');
+  return key(left) === key(right);
+}
+
+function recallRecord(node, primary, explanations, options, headers = [], utteranceNeighbors = null) {
   const report = options.laterReports?.get(node.id);
-  const { laterReport, colon } = wording(options.language);
+  const { laterReport, precedingContext, followingContext, colon } = wording(options.language);
+  const messageLimit = node.kind === 'utterance' && Number.isFinite(options.maximumMessageChars) && options.maximumMessageChars > 0
+    ? Math.trunc(options.maximumMessageChars) : null;
+  const { beforeParts, afterParts, neighborIds } = formatUtteranceNeighbors(
+    utteranceNeighbors,
+    { ...options, showRecallDate: true, scopedException: false },
+    { precedingContext, followingContext, colon, messageLimit },
+  );
+  const primaryPart = neighborIds.length && messageLimit !== null
+    ? boundedPersonText(primary, messageLimit)
+    : primary;
   const later = report ? [joinPersonText([laterReport + colon,
     fullBody(report, { ...options, showRecallDate: true, scopedException: false })])] : [];
-  const document = joinPersonText([...headers, primary, ...later, ...explanations], '\n');
+  const primarySource = { kind: 'primary', memoryId: node.id };
+  const neighbor = (text, index) => ({ text, source: { kind: 'neighbor', memoryId: neighborIds[index] } });
+  const parts = [
+    ...headers.map(text => ({ text, source: primarySource })),
+    ...beforeParts.map(neighbor),
+    { text: primaryPart, source: primarySource },
+    ...afterParts.map((text, index) => neighbor(text, beforeParts.length + index)),
+    ...later.map(text => ({ text, source: { kind: 'later-report', memoryId: report.id } })),
+    ...explanations,
+  ];
+  const document = joinPersonText(parts.map(part => part.text), '\n');
   const textVersion = createHash('sha256').update(JSON.stringify(document)).digest('hex');
+  let cursor = 0;
+  document.sourceRanges = parts.map(({ text: value, source }) => {
+    const start = cursor;
+    cursor += value.text.length + 1;
+    return { start, end: cursor - 1, source };
+  });
   const position = options.recordOffsets?.[node.id];
   const requestedOffset = position?.textVersion === textVersion ? position.offset : 0;
   const offset = createPersonTextAccessor(document).boundaries.includes(requestedOffset) ? requestedOffset : 0;
-  const messageLimit = node.kind === 'utterance' && Number.isFinite(options.maximumMessageChars) && options.maximumMessageChars > 0
-    ? Math.trunc(options.maximumMessageChars) : null;
   return { memoryId: node.id, kind: node.kind, textVersion, textOffset: offset, sourceTextLength: document.text.length,
     document, world: { reality: node.reality, worldId: node.world_id, worldFrame: node.world_frame },
     ...(report && { laterReportMemoryId: report.id }),
-    ...(messageLimit !== null && { maximumBodyChars: messageLimit }) };
+    ...(neighborIds.length && { contextNeighborMemoryIds: neighborIds }),
+    ...(messageLimit !== null && !neighborIds.length && { maximumBodyChars: messageLimit }) };
 }
 
 const fullBody = (node, options) => formatPrimary(node, [], { ...options, typed: true,
@@ -422,13 +581,17 @@ export function formatRecallCandidate(node, options) {
   return fitted.text.slice(label.length);
 }
 
-export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, folded, unfoldedNodes }, options) {
+export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, episodeParentByChildId,
+  utteranceContextNeighborsById, folded, unfoldedNodes, unfoldedEpisodeParentByChildId,
+  unfoldedUtteranceContextNeighborsById }, options) {
   const copy = wording(options.language);
   const maximum = Math.max(1, Math.trunc(Number(options.maximumContextChars) || 1));
   const intro = [options.heading, options.guidance].map(clean).filter(Boolean).join('\n');
   const prefix = intro ? intro + '\n\n' : '';
   const available = Math.max(0, maximum - prefix.length);
   const explanations = Map.groupBy(relations, relation => relation.toMemoryId);
+  const explanationSource = relation => ({ kind: 'explanation', memoryId: relation.fromMemoryId,
+    sourceIds: relation.evidenceSourceIds });
   const formatExplanation = relation => {
     const scope = { text: relation.scope || '', personSpans: relation.personSpans?.scope };
     const rationale = { text: relation.rationale, personSpans: relation.personSpans?.rationale };
@@ -459,15 +622,43 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, 
     }
     return [...unique.values()];
   }
-  const recordFor = (node, header = []) => {
+  const recordFor = (node, header = [], utteranceNeighbors = null) => {
     const primary = fullBody(node, { ...options, scopedException: scopedExceptionIds?.has(node.id) });
-    return recallRecord(node, primary, (explanations.get(node.id) || []).map(formatExplanation), options, header);
+    const notes = (explanations.get(node.id) || []).map(relation => ({ text: formatExplanation(relation),
+      source: explanationSource(relation) }));
+    return recallRecord(node, primary, notes, options, header, utteranceNeighbors);
   };
-  const unfoldedSections = unfoldedNodes?.map(node => recordFor(node));
-  const unfoldedById = unfoldedSections && new Map(unfoldedSections.map(record => [record.memoryId, record]));
-  const sections = nodes.map(node => {
+  const skipGrouping = Object.keys(options.recordOffsets || {}).length > 0;
+  const unfoldedGrouped = unfoldedNodes
+    ? groupEpisodeChildren(unfoldedNodes, unfoldedEpisodeParentByChildId, skipGrouping)
+    : null;
+  const unfoldedSections = unfoldedGrouped?.orderedNodes.map(node => attachClusterFields(
+    recordFor(node, [], unfoldedUtteranceContextNeighborsById?.get(node.id)),
+    node.id, unfoldedGrouped.mountedParentIds, unfoldedGrouped.parentIdByChildId,
+  ));
+  const unfoldedBaseById = unfoldedSections && new Map(unfoldedSections.map(record => {
+    const { clusterRootId, parentEpisodeId, ...base } = record;
+    return [record.memoryId, base];
+  }));
+  const grouped = groupEpisodeChildren(nodes, episodeParentByChildId, skipGrouping);
+  const sections = grouped.orderedNodes.map(node => {
     const header = headers(node);
-    return (header.length === 0 && unfoldedById?.get(node.id)) || recordFor(node, header);
+    const utteranceNeighbors = utteranceContextNeighborsById?.get(node.id);
+    const unfoldedNeighbors = unfoldedUtteranceContextNeighborsById?.get(node.id);
+    const base = (header.length === 0
+      && sameUtteranceNeighbors(utteranceNeighbors, unfoldedNeighbors)
+      && unfoldedBaseById?.get(node.id))
+      || recordFor(node, header, utteranceNeighbors);
+    // A folded record is delivered whole or replaced by the unfolded layout.
+    const origins = lifted?.get(node.id);
+    if (origins) {
+      const extra = origins.flatMap(({ node }) => [{ kind: 'folded', memoryId: node.id },
+        ...(explanations.get(node.id) || []).map(explanationSource)]);
+      const document = { ...base.document, sourceRanges: [...base.document.sourceRanges,
+        ...extra.map(source => ({ start: 0, end: base.document.text.length, source }))] };
+      return attachClusterFields({ ...base, document }, node.id, grouped.mountedParentIds, grouped.parentIdByChildId);
+    }
+    return attachClusterFields(base, node.id, grouped.mountedParentIds, grouped.parentIdByChildId);
   });
   if (options.deferRecordRendering) return { text: '', records: sections, context: '',
     ...(unfoldedSections && { unfoldedRecords: unfoldedSections }),

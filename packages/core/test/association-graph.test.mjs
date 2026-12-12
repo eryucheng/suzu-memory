@@ -114,3 +114,53 @@ test('a warmed incremental graph applies the degree limit to dirty components ou
   assert.equal(update(1).prunedAssociationEdges, 1);
   assert.deepEqual(edges(), ['b']);
 });
+
+test('shared-entity adjacency partitions by world so interleaved cross-world memories do not break same-world chains', t => {
+  const database = openMemoryDatabase();
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const options = { minimumAssociationSimilarity: 2, minimumTimelineSimilarity: 2 };
+  const user = repository.upsertEntity({ id: 'shared-user', agentId, kind: 'person', canonicalName: '用户' });
+  const specs = [
+    ['real-1', 1, { reality: 'real', worldId: 'primary', worldFrame: 'physical' }],
+    ['fictional-1', 2, { reality: 'fictional', worldId: 'novel', worldFrame: 'fictional' }],
+    ['real-2', 3, { reality: 'real', worldId: 'primary', worldFrame: 'physical' }],
+    ['hypothetical-1', 4, { reality: 'hypothetical', worldId: 'what-if', worldFrame: 'hypothetical' }],
+    ['fictional-2', 5, { reality: 'fictional', worldId: 'novel', worldFrame: 'fictional' }],
+    ['real-3', 6, { reality: 'real', worldId: 'primary', worldFrame: 'physical' }],
+  ];
+  for (const [id, day, world] of specs) {
+    event(repository, id, day, world);
+    repository.linkMemoryEntity({ memoryId: id, entityId: user.id, role: 'subject' });
+  }
+  const readShares = () => database.prepare(`
+    SELECT from_memory_id, to_memory_id FROM memory_edges
+    WHERE agent_id = ? AND provenance = ? AND relation = 'shares_entity'
+    ORDER BY from_memory_id, to_memory_id
+  `).all(agentId, provenance).map(row => [row.from_memory_id, row.to_memory_id]);
+
+  rebuildAssociationGraph({ repository, agentId, options });
+  assert.deepEqual(readShares(), [
+    ['fictional-1', 'fictional-2'],
+    ['real-1', 'real-2'],
+    ['real-2', 'real-3'],
+  ]);
+
+  // Interleave another hypothetical memory before adding real-4 and verify incremental update matches rebuild.
+  event(repository, 'hypothetical-2', 7, { reality: 'hypothetical', worldId: 'what-if', worldFrame: 'hypothetical' });
+  event(repository, 'real-4', 8, { reality: 'real', worldId: 'primary', worldFrame: 'physical' });
+  for (const id of ['hypothetical-2', 'real-4']) {
+    repository.linkMemoryEntity({ memoryId: id, entityId: user.id, role: 'subject' });
+  }
+  updateAssociationGraph({ repository, agentId, memoryIds: ['hypothetical-2', 'real-4'], options });
+  const incremental = readShares();
+  assert.deepEqual(incremental, [
+    ['fictional-1', 'fictional-2'],
+    ['hypothetical-1', 'hypothetical-2'],
+    ['real-1', 'real-2'],
+    ['real-2', 'real-3'],
+    ['real-3', 'real-4'],
+  ]);
+  rebuildAssociationGraph({ repository, agentId, options });
+  assert.deepEqual(readShares(), incremental);
+});

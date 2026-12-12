@@ -17,7 +17,7 @@ export const STATE_FAMILY_POLICY = Object.freeze({
   disposition: { claim: 'dispositionClaim', kind: 'belief_state', times: current },
   affective_association: { claim: 'affectiveClaim', kind: 'belief_state', times: current, end: 'retire' },
   capability: { claim: 'capabilityClaim', kind: 'fact', times: current, end: 'retire' },
-  self_concept: { claim: 'selfUnderstanding', kind: 'belief_state', times: current },
+  self_concept: { claim: 'selfUnderstanding', kind: 'belief_state', times: current, end: 'retire' },
   value: { claim: 'valueClaim', kind: 'belief_state', times: current },
 });
 

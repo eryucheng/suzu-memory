@@ -16,16 +16,17 @@ export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['relation', 'fromMemoryId', 'toMemoryId', 'evidenceSourceIds', 'confidence', 'rationale'],
+        required: ['relation', 'fromMemoryId', 'toMemoryId', 'confidence', 'rationale'],
         properties: {
           relation: { type: 'string', enum: Object.keys(MEMORY_EXPLANATORY_RELATIONS),
             description: 'causes 表示引发的变化，reason_for 表示行动或决定的理由，condition_for 表示适用条件。' },
           fromMemoryId: { type: 'string', minLength: 1, description: '原因、理由或条件对应的记忆 ID。' },
           toMemoryId: { type: 'string', minLength: 1, description: '受它影响的行动、决定或状态对应的记忆 ID。' },
-          evidenceSourceIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', minLength: 1 } },
+          evidenceSourceIds: { type: ['array', 'null'], uniqueItems: true, items: { type: 'string', minLength: 1 },
+            description: '两端各有唯一来源时省略；任一端有多个来源时填实际支持该影响的来源 ID。' },
           confidence: { type: 'number', minimum: 0, maximum: 1 },
-          rationale: { type: 'string', minLength: 1, description: '说明 fromMemoryId 的原因如何影响 toMemoryId 的具体事项，保留解释者及原话的确定程度。' },
-          scope: { type: ['string', 'null'], description: '原话表达的适用时间、对象或场景，未说明时填空字符串。' },
+          rationale: { type: 'string', minLength: 1, description: '用一句简短说明写明 fromMemoryId 如何影响 toMemoryId，保留解释者及确定程度，不复述全文。' },
+          scope: { type: ['string', 'null'], description: '原话明确限定适用时间、对象或场景时填写，未限定时省略。' },
         },
       },
     },
@@ -36,18 +37,14 @@ const englishDescriptions = {
   relation: 'Use causes for a resulting change, reason_for for a motive or reason for a decision, and condition_for for a condition that must hold.',
   fromMemoryId: 'Memory ID of the cause, reason, or condition.',
   toMemoryId: 'Memory ID of the action, decision, or state it influences.',
-  rationale: 'Explain the specific influence from fromMemoryId to toMemoryId, preserving who gave the explanation and how certain it was.',
-  scope: 'Time, object, or situation stated in the source that limits the relation. Use an empty string when unstated.',
+  evidenceSourceIds: 'Omit when each endpoint has only one source; when either endpoint has multiple sources, list the source IDs supporting the influence.',
+  rationale: 'One brief sentence stating how fromMemoryId influenced toMemoryId, keeping attribution and certainty; do not repeat the full quote.',
+  scope: 'State the time, object, or situation limiting the relation when explicit in the source; omit otherwise.',
 };
 
 export function relationOutputSchema(maximumProposals, { excerpted = false, language } = {}) {
   const english = language === 'en';
   const template = language ? structuredClone(MEMORY_RELATION_OUTPUT_SCHEMA) : MEMORY_RELATION_OUTPUT_SCHEMA;
-  if (language) {
-    const item = template.properties.proposals.items;
-    item.properties.scope.type = 'string';
-    item.required.push('scope');
-  }
   if (english) for (const [key, description] of Object.entries(englishDescriptions)) {
     template.properties.proposals.items.properties[key].description = description;
   }
@@ -58,7 +55,7 @@ export function relationOutputSchema(maximumProposals, { excerpted = false, lang
   if (!excerpted) return schema;
   return { ...schema, required: [...schema.required, 'needsFullEvidence'],
     properties: { ...schema.properties, needsFullEvidence: { type: 'boolean', description: english
-      ? 'Set true when the full original text is needed to decide.' : '需要完整原话才能判断时为 true。' } } };
+      ? 'Set true when the full original text is needed to decide; otherwise false.' : '需要完整原话才能判断时设为 true，否则设为 false。' } } };
 }
 
 export function buildRelationGenerationInput(snapshot, { excerpted = false } = {}) {

@@ -8,4 +8,5 @@ export * from "./state-analysis-request-service.mjs";
 export * from "./state-preference-recovery.mjs";
 export * from './event-continuity.mjs';
 export * from './state-judgment-contract.mjs';
+export * from './identity-name-review.mjs';
 export * from './preference-proof.mjs';

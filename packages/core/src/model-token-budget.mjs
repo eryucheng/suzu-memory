@@ -5,7 +5,7 @@ import { Tokenizer } from '@huggingface/tokenizers';
 export const MODEL_TOKEN_BUDGETS = Object.freeze({
   request: Object.freeze({ maximumRequestTokens: 24_000, maximumReservedOutputTokens: 8_192, templateTokens: 512 }),
   organization: Object.freeze({ maximumRequestTokens: 24_000, maximumReservedOutputTokens: 6_144, templateTokens: 512 }),
-  archive: Object.freeze({ coreTokens: 13_000, contextTokens: 3_000 }),
+  archive: Object.freeze({ coreTokens: 8_000, contextTokens: 3_000 }),
 });
 
 const resource = name => new URL(`../resources/deepseek-v41/${name}`, import.meta.url);
@@ -148,40 +148,91 @@ export function modelRequestFailureKind(error) {
   return '';
 }
 
-/** Advance independent requests in order. Each adapter writes its own
- * results before returning unresolved work. Refresh may defer items that
- * depend on the current packet until its results have settled. */
-export async function runModelRequestBatches(items, { prepare, budget, send, onFailure, refresh = work => work }) {
-  const pending = [{ depth: 0, items, reason: 'initial' }];
-  let sent = false;
+/** Advance independent requests in order on a single flat queue. On output
+ * truncation, committed progress returns remaining items to the queue head to
+ * repack with queued work, guarded by monotone anti-loop defenses. */
+export async function runModelRequestBatches(items, { prepare, budget, send, onFailure, refresh = work => work, itemKey } = {}) {
+  const pending = items.length ? [{ items: [...items], depth: 0, reason: 'initial', isolated: false }] : [];
+  const stalls = new Map();
+  const stallKey = item => (itemKey ? itemKey(item) : item);
+  let sent = false, activeWindowCap = Infinity, consecutiveTruncations = 0;
+
+  const pushFlat = (list, { depth = 0, reason = 'request-budget' } = {}) => {
+    if (!list.length) return;
+    const merged = pending[0] && !pending[0].isolated ? pending.shift().items : [];
+    pending.unshift({ items: [...list, ...merged], depth, reason, isolated: false });
+  };
+  const restore = (entry, remainder, deferred, tail, { reset = true, depth = 0, reason = 'request-budget' } = {}) => {
+    if (!entry.isolated) {
+      if (reset) { activeWindowCap = Infinity; consecutiveTruncations = 0; }
+      pushFlat([...remainder, ...deferred, ...tail], { depth, reason });
+      return;
+    }
+    if (deferred.length) pending.unshift({ ...entry, items: deferred });
+    if (remainder.length) pending.unshift({ ...entry, items: remainder, reason: 'request-budget' });
+  };
+
   while (pending.length) {
-    const { depth, items: current, reason } = pending.shift();
+    const entry = pending.shift();
+    const limit = !entry.isolated && Number.isFinite(activeWindowCap) ? Math.max(1, activeWindowCap) : entry.items.length;
+    const current = entry.items.slice(0, limit), tail = entry.items.slice(limit);
+
     const refreshed = await refresh(current, sent);
     const siblings = Array.isArray(refreshed) ? refreshed : refreshed.items;
-    if (refreshed.deferred?.length) pending.unshift({ depth, reason, items: refreshed.deferred });
-    if (!siblings.length) continue;
-    const packet = fitModelRequestBatch(siblings, prepare, budget);
-    const remainder = siblings.slice(packet.items.length);
-    if (remainder.length) pending.unshift({ items: remainder, depth, reason: 'request-budget' });
-    if (packet.budgetFailure) {
-      await onFailure(packet.items, packet.budgetFailure);
+    const deferred = !Array.isArray(refreshed) && refreshed.deferred?.length ? refreshed.deferred : [];
+    if (!siblings.length) {
+      if (!entry.isolated && !deferred.length) activeWindowCap = Infinity;
+      restore(entry, [], deferred, tail, { reset: false, depth: entry.depth, reason: entry.reason });
       continue;
     }
+
+    const packet = fitModelRequestBatch(siblings, prepare, budget);
+    const remainder = siblings.slice(packet.items.length);
+    if (packet.budgetFailure) { restore(entry, remainder, deferred, tail); await onFailure(packet.items, packet.budgetFailure); continue; }
+
     let outcome;
     sent = true;
-    try { outcome = await send(packet, depth, { reason, budgetSplit: Boolean(remainder.length) }); }
-    catch (error) { outcome = { remaining: packet.items, error }; }
-    if (!outcome?.remaining?.length) continue;
+    try { outcome = await send(packet, entry.depth, { reason: entry.reason, budgetSplit: Boolean(remainder.length) }); }
+    catch (error) { outcome = { committed: 0, remaining: packet.items, error }; }
+    if (!outcome?.remaining?.length) { restore(entry, remainder, deferred, tail); continue; }
+
     const { remaining, error, retryIndividually } = outcome;
     const kind = modelRequestFailureKind(error);
-    const children = kind === 'input' || kind === 'output' || (kind === 'malformed' && depth === 0)
-      ? splitModelRequestItems(remaining) : [];
-    const retryGroups = retryIndividually && depth === 0 ? remaining.map(item => [item])
-      : children.length ? children : kind === 'output' && remaining.length < packet.items.length ? [remaining] : [];
-    if (retryGroups.length) pending.unshift(...retryGroups.map(items => ({
-      items, depth: depth + 1, reason: outcome.reason || error?.code || 'invalid-result',
-    })));
-    else await onFailure(remaining, error);
+    const committedCount = outcome.committed === undefined ? Math.max(0, packet.items.length - remaining.length)
+      : Array.isArray(outcome.committed) ? outcome.committed.length : Math.max(0, Number(outcome.committed) || 0);
+
+    if (kind === 'output') {
+      const progressed = committedCount > 0 && remaining.length < packet.items.length;
+      if (!progressed && packet.items.length === 1) { restore(entry, remainder, deferred, tail); await onFailure(remaining, error); continue; }
+      const head = remaining[0];
+      const headStalls = (stalls.get(stallKey(head)) || 0) + 1;
+      stalls.set(stallKey(head), headStalls);
+      const nextReason = outcome.reason || error?.code || 'output-truncated';
+      if (entry.isolated && (pending[0]?.isolated || deferred.length || remainder.length || !progressed)) {
+        restore(entry, remainder, deferred, tail);
+        const nextGroups = headStalls > 2 ? [[head], ...(remaining.length > 1 ? [remaining.slice(1)] : [])]
+          : !progressed ? splitModelRequestItems(remaining) : [remaining];
+        if (nextGroups.length) pending.unshift(...nextGroups.map(group => ({ items: group, depth: entry.depth + 1, reason: nextReason, isolated: true })));
+        else await onFailure(remaining, error);
+        continue;
+      }
+      consecutiveTruncations += 1;
+      activeWindowCap = headStalls > 2 ? 1
+        : !progressed ? Math.max(1, Math.floor(packet.items.length / 2))
+        : consecutiveTruncations >= 2 ? Math.max(1, Math.min(packet.items.length - 1, Math.ceil(committedCount * 1.25)))
+        : Infinity;
+      pushFlat([...remaining, ...remainder, ...deferred, ...tail], { depth: entry.depth + 1, reason: nextReason });
+      continue;
+    }
+
+    restore(entry, remainder, deferred, tail);
+    const isolatedDepth = entry.isolated ? entry.depth : 0;
+    const retryGroups = retryIndividually && isolatedDepth === 0 ? remaining.map(item => [item])
+      : (kind === 'input' || (kind === 'malformed' && isolatedDepth === 0) ? splitModelRequestItems(remaining) : []);
+    if (retryGroups.length) {
+      const nextReason = outcome.reason || error?.code || 'invalid-result';
+      pending.unshift(...retryGroups.map(group => ({ items: group, depth: isolatedDepth + 1, reason: nextReason, isolated: true })));
+    } else await onFailure(remaining, error);
   }
 }
 

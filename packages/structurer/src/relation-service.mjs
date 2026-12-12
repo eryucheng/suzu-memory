@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 import { proposeMemoryRelation, readOrganizationInput, selectOrganizationInput, assertOrganizationInputCurrent,
   organizationInputIsCurrent, OrganizationInputChangedError, OrganizationCandidateError } from "@suzu-memory/core";
 import { organizationRejection } from './rejection.mjs';
@@ -17,6 +16,7 @@ import {
 } from "./relation-prompt.mjs";
 import { buildRelationSnapshot } from "./relation-snapshot.mjs";
 import { DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit } from './prompt.mjs';
+import { recordUsage } from './service.mjs';
 import { measureModelInputTokens } from '@suzu-memory/core';
 import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText } from './generation-input.mjs';
 import { organizationLanguage, organizationPromptResource, sharedOrganizationMaterialInstruction } from './organization-language.mjs';
@@ -38,37 +38,11 @@ function stableBatchId(agentId, memoryIds) {
   return `relation-batch-${hash}`;
 }
 
-async function recordUsage({ generation, usageLedgerPath, agentId, batchId, warnings }) {
-  if (!clean(usageLedgerPath) || !generation?.model) return false;
-  const usage = generation.usage && typeof generation.usage === "object" ? generation.usage : {};
-  if (!Object.keys(usage).length) return false;
-  try {
-    await appendUsageEvent(path.resolve(usageLedgerPath), {
-      agentId,
-      provider: generation.metadata?.provider || "",
-      model: generation.model,
-      source: "memory-structurer",
-      feature: "memory-relation-proposal",
-      requestId: generation.requestId || "",
-      usage,
-      metadata: {
-        batchId,
-        durationMs: Number(generation.durationMs || 0),
-        ...generation.metadata,
-      },
-    });
-    return true;
-  } catch (error) {
-    warnings.push(`费用流水写入失败：${error.message}`);
-    return false;
-  }
-}
-
 export function prepareRelationGeneration({
   repository, agentId, batchId, memoryIds,
   snapshotOptions = {}, systemPromptPath = DEFAULT_PROMPT_PATH, generator, maximumProposals = DEFAULT_MAXIMUM_PROPOSALS,
   maximumRequestCharacters, promptLanguage,
-  useSourceExcerpts = true, deferEvidenceChoice = false, sharedNewFirst = false,
+  useSourceExcerpts = true, deferEvidenceChoice = false, historicalPrefix = false, sharedNewFirst = false, historicalOrder,
 }) {
   const limit = maximumProposals === null ? null : proposalCountLimit(maximumProposals);
   if (limit === 0) return { snapshot: null, request: null, reason: 'proposal-budget-zero' };
@@ -88,21 +62,23 @@ export function prepareRelationGeneration({
   promptLanguage ??= organizationLanguage(snapshot.memories, snapshot.retrospectiveContext);
   const english = promptLanguage === 'en';
   const systemPrompt = systemPromptPath === DEFAULT_PROMPT_PATH ? defaultPrompt(promptLanguage) : fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim();
-  const excerptInstruction = english ? 'Sources marked excerpt contain partial quotations. Set needsFullEvidence when the full quotation is needed.'
-    : 'excerpt 标记的来源是原话摘录。需要完整原话时填写 needsFullEvidence。';
+  const excerptInstruction = english
+    ? 'Sources marked excerpt contain partial quotations. Set needsFullEvidence to true if the full quotation is needed, otherwise false.'
+    : 'excerpt 标记的来源是原话摘录。需要完整原话才能判断时将 needsFullEvidence 设为 true，否则设为 false。';
   const selectionInstruction = english ? 'Select endpoints from selectionScope.relations. One endpoint must be in currentMemoryIds. The other may be in historicalMemoryIds, or in currentMemoryIds when includeCurrentPairs is true.'
     : '从 selectionScope.relations 选择两端。至少一端在 currentMemoryIds，另一端可选 historicalMemoryIds。includeCurrentPairs 为 true 时也可连接两条本批记忆。';
+  const useHistoricalPrefix = Boolean((historicalPrefix || sharedNewFirst) && snapshot.retrospectiveContext);
   const buildRequest = excerpted => withGenerationReferences({
     input: buildRelationGenerationInput(snapshot, { excerpted }),
-    buildPersonModel: (rows, sourceRows, language) => createMemoryPersonModel(repository, agentId, rows, { sourceRows, language }),
-    systemPrompt: [...(sharedNewFirst ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []), systemPrompt,
+    buildPersonModel: (rows, sourceRows, language, options) => createMemoryPersonModel(repository, agentId, rows, { sourceRows, language, ...options }),
+    systemPrompt: [...(useHistoricalPrefix ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []), systemPrompt,
       ...(excerpted ? [excerptInstruction] : []), selectionInstruction].join('\n\n'),
     promptLanguage, schema: relationOutputSchema(limit, { excerpted }),
     modelSchema: relationOutputSchema(limit, { excerpted, language: promptLanguage }),
     schemaName: "memory-relation-proposals-v2",
     timeZone: repository.timeZone,
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),
-  }, { historicalPrefix: sharedNewFirst, sharedNewFirst });
+  }, { historicalPrefix: useHistoricalPrefix, sharedNewFirst, historicalOrder });
   const fullRequest = buildRequest(false);
   const inputVersion = readOrganizationInput(repository, agentId, snapshot.memories.map(memory => memory.id));
   if (useSourceExcerpts && snapshot.sourceExcerpts?.size) {
@@ -162,18 +138,18 @@ export async function proposeRelationsForBatch({
     let result;
     try { result = await provider(input); }
     catch (error) {
-      await recordUsage({ generation: error, usageLedgerPath, agentId: normalizedAgentId, batchId: normalizedBatchId, warnings });
+      await recordUsage({ generation: error, usageLedgerPath, agentId: normalizedAgentId, batchId: normalizedBatchId, warnings, feature: "memory-relation-proposal" });
       throw error;
     }
     const recorded = await recordUsage({ generation: result, usageLedgerPath,
-      agentId: normalizedAgentId, batchId: normalizedBatchId, warnings });
+      agentId: normalizedAgentId, batchId: normalizedBatchId, warnings, feature: "memory-relation-proposal" });
     usageRecorded ||= recorded;
     return result;
   };
   let activeRequest = request;
   let generation = await generate(generator, activeRequest);
   let parsed = parseRelationGeneration(resolveModelOutput(activeRequest, generation), { maximumProposals });
-  if (fullRequest && parsed.needsFullEvidence !== false) {
+  if (fullRequest && parsed.needsFullEvidence === true) {
     try {
       // Budget the evidence actually requested. A larger fallback can be split by
       // the consolidation owner without repeating its completed structure work.

@@ -9,6 +9,7 @@ import { refreshMemoryDisputes } from './memory-disputes.mjs';
 import { withEmbeddingInputMutation } from './embedding-invalidation.mjs';
 import { recoverPreferenceAfterPromotionLoss, retireErasedPreferencePromotions, retainErasedPromotionWithdrawals } from './state-promotion-policy.mjs';
 import { ownsPersonFacts, personFactEvidence, projectPersonFacts } from './person-facts.mjs';
+import { worldActorIdentity } from './person-storage.mjs';
 import { retainIndependentPersonReports, rewriteRetainedPersonReports } from './person-erasure.mjs';
 
 const quote = value => `"${value.replaceAll('"', '""')}"`;
@@ -273,6 +274,10 @@ export function cleanEventSourceDatabase(repository, { agentId, id }) {
       const bindings = database.prepare('SELECT actor_key FROM actor_entity_bindings WHERE entity_id=?').all(entityId);
       if (bindings.some(binding => !/^(?:entity:|unresolved-person-)/u.test(binding.actor_key))) continue;
       const entity = database.prepare('SELECT * FROM entities WHERE id=? AND agent_id=?').get(entityId, agentId);
+      if (!entity) continue;
+      const metadata = parse(entity.metadata_json);
+      const worldActor = worldActorIdentity({ ...entity, metadata });
+      if (worldActor && !/^(?:entity:|unresolved-person-)/u.test(worldActor.key)) continue;
       const linked = repository.listEntityMemoryReferences({ agentId, entityIds: [entityId],
         statuses: ['active','superseded','disputed','archived'] });
       const survivingFactStates = repository.personStorageEnabled() ? database.prepare(`SELECT source_memory_id FROM person_fact_index
@@ -291,16 +296,23 @@ export function cleanEventSourceDatabase(repository, { agentId, id }) {
       const supportedAliases = parse(entity.aliases_json, []).filter(supported);
       const canonicalName = supported(entity.canonical_name) ? entity.canonical_name : supportedAliases[0] || entity.id;
       const aliases = supportedAliases.filter(alias => entityNameKey(alias) !== entityNameKey(canonicalName));
-      const world = parse(entity.metadata_json).world;
+      const nextAliasesJson = JSON.stringify(aliases);
+      const conceptChanged = entity.kind === 'concept' && (entity.canonical_name !== canonicalName
+        || JSON.stringify(parse(entity.aliases_json, [])) !== nextAliasesJson);
+      const world = metadata.world;
       database.prepare('UPDATE entities SET canonical_name=?,aliases_json=?,metadata_json=? WHERE id=? AND agent_id=?')
-        .run(canonicalName, JSON.stringify(aliases),
-          JSON.stringify((linked.length || survivingFactStates.length) && world ? { world } : {}), entityId, agentId);
+        .run(canonicalName, nextAliasesJson,
+          JSON.stringify((linked.length || survivingFactStates.length) && world
+            ? { world, ...(worldActor ? { actorRole: worldActor.role, actorKey: worldActor.key } : {}) } : {}), entityId, agentId);
       if (bindings.length) database.prepare("UPDATE actor_entity_bindings SET display_name=?,metadata_json='{}' WHERE entity_id=?")
         .run(canonicalName, entityId);
       database.prepare('DELETE FROM entity_names WHERE entity_id=?').run(entityId);
       const names = entityNameKeys({ canonicalName, aliases });
       const indexName = database.prepare('INSERT INTO entity_names(entity_id,agent_id,kind,name_key) VALUES (?,?,?,?)');
       for (const name of names) indexName.run(entityId, agentId, entity.kind, name);
+      if (conceptChanged) {
+        for (const memoryId of new Set(linked.map(row => row.memoryId))) repository.syncSearch(memoryId);
+      }
       if (repository.personStorageEnabled()) repository.queuePersonProjection({ agentId, entityId });
     }
     refreshMemoryDisputes(repository, agentId);

@@ -283,7 +283,16 @@ test('ordinary evidence slots retain independent matches instead of adding adjac
     assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['violin', 'clarinet']), query);
     assert.match(result.context, /I play violin\. 我会拉小提琴。/u);
     assert.match(result.context, /I play clarinet\. 我会吹单簧管。/u);
-    assert.doesNotMatch(result.context, /Wonderful|太棒了/u);
+    const clarinetRecord = result.records.find(record => record.memoryId === 'clarinet');
+    if (query === 'What can Caroline play?') {
+      assert.equal(clarinetRecord?.contextNeighborMemoryIds, undefined);
+      assert.doesNotMatch(result.context, /Wonderful|太棒了/u);
+    } else {
+      // Without direct lexical/BM25/entity overlap, the vector-only utterance
+      // still keeps both top-level evidence slots while attaching its followed_by neighbor inline.
+      assert.deepEqual(clarinetRecord?.contextNeighborMemoryIds, ['small-talk']);
+      assert.match(result.context, /相邻下文：.*Wonderful! 太棒了！/u);
+    }
   }
 });
 

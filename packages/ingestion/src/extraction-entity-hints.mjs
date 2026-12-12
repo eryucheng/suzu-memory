@@ -1,5 +1,5 @@
 import { entityLabelKey, entityLabelOccurs, entityNameKey, executionEventSourceView, isCurrentDisputeAnchor,
-  memoryWorldScope, memoryWorldsCompatible, reportedStateEvidenceAvailable, unavailableStructureSummaryIds } from '@suzu-memory/core';
+  listObservedPersonNames, memoryWorldScope, memoryWorldsCompatible, reportedStateEvidenceAvailable, unavailableStructureSummaryIds } from '@suzu-memory/core';
 
 const narrativeRealities = new Set(['fictional', 'dream', 'hypothetical', 'roleplay']);
 
@@ -39,15 +39,16 @@ export function createExtractionEntityHintReader(repository, agentId) {
     SELECT 1 FROM sources WHERE lifecycle<>'active' OR erased<>0)`);
   const knownEntities = new Map(), matchingIds = new Map(), eligibleMemories = new Map(), witnesses = new Map();
   let view, unavailableSummaries;
+  const currentView = () => (view === undefined ? (view = executionEventSourceView(repository, agentId)) : view);
   function eligible(id) {
     if (!eligibleMemories.has(id)) {
-      if (view === undefined) view = executionEventSourceView(repository, agentId);
+      const activeView = currentView();
       const memory = repository.getMemory(id);
       if (['topic', 'episode'].includes(memory?.kind)) unavailableSummaries ??= unavailableStructureSummaryIds(repository, agentId);
       const usable = (memory?.status === 'active' || memory?.state_family === 'relationship' && isCurrentDisputeAnchor(memory))
         && memory.kind !== 'utterance' && memory.layer !== 'provisional' && !memory.metadata.provisional
         && !memory.metadata.stateAnalysisDraft && !memory.metadata.eventSourceErased && !unavailableSummaries?.has(id)
-        && (view ? view.allows(memory) : liveSources.get(id));
+        && (activeView ? activeView.allows(memory) : liveSources.get(id));
       eligibleMemories.set(id, usable ? memory : null);
     }
     return eligibleMemories.get(id);
@@ -66,6 +67,22 @@ export function createExtractionEntityHintReader(repository, agentId) {
       if (!memoryWorldsCompatible(world, entity.metadata?.world || {}, { allowRealSpaces: true })) continue;
       facts.push({ id: memory.id, reality: realityOf(memory), person: { entityId: entity.id, world, memoryIds: [memory.id] } });
       break;
+    }
+    if (person && !facts.length) {
+      const observed = listObservedPersonNames(repository, agentId, [entity], {
+        names: [label],
+        world: entity.metadata?.world,
+        sourceView: currentView(),
+        includeRoles: false,
+        includeUtterances: false,
+      });
+      for (const { memory } of observed) {
+        if (!eligible(memory.id)) continue;
+        const world = memoryWorldScope(memory);
+        if (!memoryWorldsCompatible(world, entity.metadata?.world || {}, { allowRealSpaces: true })) continue;
+        facts.push({ id: memory.id, reality: realityOf(memory), person: { entityId: entity.id, world, memoryIds: [memory.id] } });
+        break;
+      }
     }
     // Older linked entities can supply story context without a typed person span.
     if (!facts.length && (!entity.metadata?.world || memoryWorldScope(entity.metadata.world).reality !== 'real')) {

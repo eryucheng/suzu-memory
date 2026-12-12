@@ -6,7 +6,7 @@
 
 ```js
 const chunkPolicy = {
-  maximumCoreTokens: 13000,
+  maximumCoreTokens: 8000,
   maximumCoreMessages: 100,
   maximumContextTokens: 3000,
   flush: false,
@@ -17,7 +17,7 @@ const chunkPolicy = {
 };
 ```
 
-默认预算由 `@suzu-memory/core` 的 `MODEL_TOKEN_BUDGETS` 提供。首抽默认正文目标为 13,000 token，前后参考各最多 3,000 token。实际提示词、Schema、正文、参考与预留输出合计以 24,000 token 为默认分批目标。显式设置 `maximumRequestTokens` 会设定硬上限。生成器可用 `contextTokenLimit` 或 `maximumContextTokens` 声明硬上限，实际硬上限取已声明值中的最小值。输出预留上限为 8,192 token，并受模型配置的输出上限约束。直接领取正文可以用 `defaults.ingestion.maximumBatchTokens`、请求 `maximumContentTokens` 或 CLI `--max-content-tokens` 指定目标。完整请求仍按预算选择实际发出的批次。构造和计量共用实际发送的系统提示词、正文和工具。受预算约束的请求用该请求预留值设置 provider 的 `max_tokens`。
+默认预算由 `@suzu-memory/core` 的 `MODEL_TOKEN_BUDGETS` 提供。首抽默认正文目标为 8,000 token，前后参考各最多 3,000 token。实际提示词、Schema、正文、参考与预留输出合计以 24,000 token 为默认分批目标。显式设置 `maximumRequestTokens` 会设定硬上限。生成器可用 `contextTokenLimit` 或 `maximumContextTokens` 声明硬上限，实际硬上限取已声明值中的最小值。输出预留上限为 8,192 token，并受模型配置的输出上限约束。直接领取正文可以用 `defaults.ingestion.maximumBatchTokens`、请求 `maximumContentTokens` 或 CLI `--max-content-tokens` 指定目标。完整请求仍按预算选择实际发出的批次。构造和计量共用实际发送的系统提示词、正文和工具。受预算约束的请求用该请求预留值设置 provider 的 `max_tokens`。
 
 正文 token 与完整消息条数均不足时返回 `waiting/content-length`。任一达到目标后，优先在预算内的完整回复边界分批，等待后续一轮完成，作为只读参考。`maximumCoreMessages` 按重组后的完整消息计数，存储片段不单独计数。前文取最近一个已完成回复轮。参考事件不加入核心认领 ID，因此不会重复归档。
 
@@ -37,7 +37,7 @@ const chunkPolicy = {
 
 ## 聊天宿主适配器
 
-`createChatHostMemoryAdapter({ memory, hostId, identity })` 使用相同的分批规则。`defaults.ingestion` 下的 `maximumCoreTokens`、`maximumCoreMessages` 和 `maximumContextTokens` 分别默认为 13,000、100 和 3,000。`maximumRequestTokens` 可选，用于显式设置硬上限。宿主在内容足量后调用 `onIdle`，`onSessionEnd` 会处理尾批。返回的 `progress` 包含待处理输入、维护任务、状态请求、整合任务及失败数量。
+`createChatHostMemoryAdapter({ memory, hostId, identity })` 使用相同的分批规则。`defaults.ingestion` 下的 `maximumCoreTokens`、`maximumCoreMessages` 和 `maximumContextTokens` 分别默认为 8,000、100 和 3,000。`maximumRequestTokens` 可选，用于显式设置硬上限。宿主在内容足量后调用 `onIdle`，`onSessionEnd` 会处理尾批。返回的 `progress` 包含待处理输入、维护任务、状态请求、整合任务及失败数量。
 
 `afterReply` 可以只提供一侧消息，另一侧不会被补造。`beforeReply({ ..., recall: { enabled: true, readOnly: true } })` 返回正式记忆上下文，同时跳过反馈观察、召回轨迹持久化、召回激活及会话头更新，适合独立查询或测评。
 

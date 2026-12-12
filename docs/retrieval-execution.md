@@ -17,10 +17,18 @@
 | `workerIdleTimeoutMs` | 空闲线程保留 5 分钟；可设置 0 至 1800000 毫秒 |
 | `deferNodeBodies` | 大库开启延迟正文读取；`false` 使用完整节点读取，便于对照验证 |
 | `maximumContextMemories` | 普通召回最多输出 5 条内容，记忆与原话共用；补入的相邻原话也计入 |
+| `minimumDistilledMemories` | 默认按 `maximumContextMemories` 自适应为提炼记忆保底（3 槽起生效，Top-8 默认保底 6 槽）；显式传入非负整数时覆盖 |
+| `maximumRawEvidenceMemories` | 默认按 `maximumContextMemories` 自适应限制原始 `utterance` 与 `state-evidence-*` 占槽上限（Top-8 默认 `≤ 2` 槽，9–10 槽默认 `≤ 3` 槽）；纯原始库自动回退不限 |
+| `rawEvidenceScoreMultiplier` | 对非助手原始证据（用户 `utterance`、`state-evidence-*`、`preference-evidence-*`）乘以 `0.8` 降权（可设 `0`–`1`，设 `1` 关闭）；续聊锚点与精确原话强词法命中免降权 |
+| `companionUtteranceScoreMultiplier` | 对助手原始 `utterance` 乘以 `0.65` 降权（可设 `0`–`1`，设 `1` 关闭降权；未显式指定时取与 `rawEvidenceScoreMultiplier` 的较小值），并在展示中显式标注为助手当时猜测/建议（非用户确认事实） |
+| `neighborBoostedUtteranceScoreMultiplier` | 对本体无词法/BM25/独立实体命中、仅凭向量及 `followed_by` 邻居得分的 `utterance` 叠乘 `0.75` 降权（可设 `0`–`1`，设 `1` 关闭）；入选后自动双向补齐未入选的相邻上文与相邻下文 |
+| `sameEntitySiblingCosineThreshold` | 无共享 `source_id` 同实体语义兄弟的余弦相似度判定阈值，默认 `0.84`（范围 `0.5`–`1`）；无向量时退回剥离实体名后的纯主题词法重叠判定 |
 | `maximumChainDepth` | 关联展开默认最多 3 跳 |
 | `plasticity` | 默认关闭。显式启用并提供适用策略时，才读取学习后的记忆可达性和关系效用 |
 
-普通召回复用候选的综合相关性排序，不为摘要、状态记录或原话分别预留名额；没有足够合格候选时不补满。命中原话后，可以沿 `followed_by` 补入同一段短问答，重复记录按 ID 去重。所有选中内容共同受 `maximumContextMemories` 和 `maximumContextChars` 限制；候选列表的 `maximumReturnedCandidates` 独立控制返回的候选数量。
+普通召回在综合相关性与去重排序中为提炼记忆保留保底名额，并限制原始 `utterance` 与 `state-evidence-*` 的最大占槽数（Top-8 默认提炼记忆保底 6 槽、原始证据 `≤ 2` 槽；候选池无提炼记忆时自动回退允许原始证据填满预算）；没有足够合格候选时不补满。同一轮次（按 `memoryWindow.unitId` / `host.turnId` / `source_id` 归一）命中或等待入选提炼记忆时，不再重复占槽塞入该轮原始原话或 `state-evidence-*` 副本；同一轮次未命中提炼记忆时，重复 `state-evidence-*` 与同轮原话最多占一槽。非助手原始证据默认按 `rawEvidenceScoreMultiplier`（`0.8`）统一降权（续聊锚点与精确原话强词法命中免降权）；助手原始 `utterance` 默认按 `0.65` 降权，并在渲染时显式标注为助手当时猜测/建议（非用户确认事实）。对本体无词法/BM25/独立实体命中、仅靠向量与 `followed_by` 邻居得分的 `utterance`，叠乘 `neighborBoostedUtteranceScoreMultiplier`（`0.75`）降权；入选后在单条记录内按时间顺序双向补齐未入选的相邻上文与相邻下文（单向最多 2 条、附带邻居总字符上限 2,000，并纳入来源溯源）。命中原话后，在配额与去重允许范围内可沿 `followed_by` 补入同一段短问答，重复记录按 ID 去重。所有选中内容共同受 `maximumContextMemories` 和 `maximumContextChars` 限制；候选列表的 `maximumReturnedCandidates` 独立控制返回的候选数量。
+
+排序阶段同时对同一 `part_of_episode` 叙事簇（父 `episode` 与其子记忆）以及同非宿主实体高度语义相似的零散兄弟节点执行边际衰减（第 1 槽不降权，谁更贴题谁拿首槽；第 2 槽乘 `0.55`、第 3 槽乘 `0.25`、第 4 槽起按 `max(0.05, 0.25 / 2^(n-2))` 递增让路），仅把多余槽位让给同实体其他主题，不硬删事实。最终输出同时包含同一叙事簇的父 `episode` 与已入选子记忆时，渲染层将已选子记忆以树形隶属格式挂载在父摘要之下，绝不拉入未入选子记忆或突破总预算；父记录未同页展示时自动退化为顶层格式。
 
 时间线、因果、联想、当前状态及状态纠正、关系、来源依据和反证各自使用对应的证据选择规则。带明确日期窗口和主题的查询保留完整问题，同时在窗口内检索主题，结果进入同一视图。续查通过服务的 `anchors` 使用已有记忆 ID。旧请求携带的 `anchorSelection` 字段会被忽略。
 
@@ -30,7 +38,7 @@
 
 ## 索引维护
 
-当前数据库版本为 schema 62。`memory_fts_rows` 按记忆 ID 追踪全文索引的 rowid，更新时据此删除旧索引。迁移回填已有索引，新库随正常写入维护。直接使用 SQL 改正文会使词法归一化字段失效，预筛会保留该节点。缺少映射表的旧只读库沿用全量评分。此次升级保留现有向量和学习表。
+当前数据库版本为 schema v75。自 schema 62 起，`memory_fts_rows` 按记忆 ID 追踪全文索引的 rowid，更新时据此删除旧索引。迁移回填已有索引，新库随正常写入维护。直接使用 SQL 改正文会使词法归一化字段失效，预筛会保留该节点。缺少映射表的旧只读库沿用全量评分。此次升级保留现有向量和学习表。
 
 问句在节点评分循环外准备，节点复用同一组词项。SQL 预筛包含所有可能词法匹配以及其他检索路线的候选，未建索引和待确认候选也保留。
 

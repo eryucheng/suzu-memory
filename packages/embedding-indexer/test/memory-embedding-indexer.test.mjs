@@ -1021,3 +1021,100 @@ test("stales retrieval context after source memory changes and then reindexes wi
   assert.match(provider.calls.at(-1)[0], /用户周日去了科技馆/u);
   database.close();
 });
+
+test("persists decoded retrieval contexts when person placeholders expand past 600/40 chars or shrink below 8 chars", async t => {
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+
+  const shortUser = repository.ensureActorEntity({
+    agentId: "agent-test",
+    actorRole: "user",
+    actorKey: "lin",
+    displayName: "林晚",
+  }).entity;
+  const assistant = repository.ensureActorEntity({
+    agentId: "agent-test",
+    actorRole: "agent",
+    actorKey: "assistant",
+    displayName: "Suzu",
+  }).entity;
+
+  repository.upsertMemory({
+    id: "short-person-mem",
+    agentId: "agent-test",
+    kind: "fact",
+    layer: "semantic",
+    title: "咖啡",
+    content: { text: "用户喜欢咖啡。", personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: shortUser.id }] },
+    subjectRole: "user",
+    subjectKey: "lin",
+    reality: "real",
+  });
+  repository.upsertMemory({
+    id: "long-person-mem",
+    agentId: "agent-test",
+    kind: "fact",
+    layer: "semantic",
+    title: "Violin",
+    content: {
+      text: "assistant discussed violin repertoire.",
+      personSpans: [{ start_utf16: 0, end_utf16: "assistant".length, entity_id: assistant.id }],
+    },
+    subjectRole: "agent",
+    subjectKey: "assistant",
+    reality: "real",
+  });
+
+  // Encoded proposal strictly fits schema (<= 600 / <= 40), while decoding ⟦P1⟧ (4 chars)
+  // into its English role label expands context past 600 chars and queryTerm past 40 chars.
+  const encodedLongContext = `${"⟦P1⟧ ".repeat(10)}${"notes on classical violin recitals ".repeat(15)}notes on classical bio.`;
+  assert.ok(encodedLongContext.length >= 8 && encodedLongContext.length <= 600);
+  const encodedLongTerm = "⟦P1⟧ ⟦P1⟧ classical violin notes archive";
+  assert.equal(encodedLongTerm.length, 40);
+
+  const proposer = async (request) => {
+    const payload = JSON.parse(request.input);
+    const isShort = payload.source.title === "咖啡";
+    return {
+      model: "fake-context-model",
+      requestId: isShort ? "req-short" : "req-long",
+      usage: {},
+      output: isShort
+        ? { context: "⟦P1⟧喜欢咖啡", queryTerms: ["⟦P1⟧咖啡"] }
+        : { context: encodedLongContext, queryTerms: [encodedLongTerm] },
+    };
+  };
+  const critic = async () => ({
+    model: "fake-critic-model",
+    requestId: "req-critic",
+    usage: {},
+    output: { approved: true, issues: [] },
+  });
+
+  const report = await generateMemoryRetrievalContexts({
+    repository,
+    agentId: "agent-test",
+    proposer,
+    critic,
+    memoryIds: ["short-person-mem", "long-person-mem"],
+    shortContentThresholdChars: 120,
+  });
+  assert.equal(report.status, "ready");
+  assert.equal(report.failed, 0);
+  assert.equal(report.added, 2);
+
+  const shortContext = repository.getCurrentMemoryRetrievalContext("short-person-mem");
+  assert.equal(shortContext.context_text, "用户喜欢咖啡");
+  assert.ok(shortContext.context_text.length < 8);
+  assert.deepEqual(shortContext.metadata.personSpans.context, [
+    { start_utf16: 0, end_utf16: 2, entity_id: shortUser.id },
+  ]);
+
+  const longContext = repository.getCurrentMemoryRetrievalContext("long-person-mem");
+  assert.ok(longContext.context_text.length > 600);
+  assert.ok(longContext.queryTerms[0].length > 40);
+  assert.equal(longContext.metadata.personSpans.context.length, 10);
+  assert.equal(longContext.metadata.personSpans.queryTerms[0].length, 2);
+  assert.ok(longContext.metadata.personSpans.context.every((span) => span.entity_id === assistant.id));
+  assert.ok(longContext.metadata.personSpans.queryTerms[0].every((span) => span.entity_id === assistant.id));
+});

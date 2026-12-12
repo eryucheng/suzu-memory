@@ -1,10 +1,139 @@
-import { DEFAULT_MEMORY_TIME_ZONE, deriveEpisodeBoundary, memoryWorldsCompatible, OrganizationCandidateError } from '@suzu-memory/core';
+import { DEFAULT_MEMORY_TIME_ZONE, MEMORY_ACTOR_ROLES, SUBJECT_ROLES, deriveEpisodeBoundary, memoryWorldsCompatible, OrganizationCandidateError } from '@suzu-memory/core';
+
+const INDIVIDUAL_SUBJECT_ROLES = new Set(['user', 'agent', 'other']);
 
 function clean(value) {
   return String(value ?? "").trim();
 }
 
 export { deriveEpisodeBoundary };
+
+export function deriveStructureSubjectAndActors(members, explicit = {}) {
+  let subjectRole = clean(explicit.subjectRole);
+  let subjectKey = clean(explicit.subjectKey);
+  if (!subjectRole) {
+    const validSubjects = new Map();
+    for (const member of members) {
+      const role = clean(member?.subjectRole);
+      const key = clean(member?.subjectKey);
+      if (!role || role === 'unknown' || !SUBJECT_ROLES.includes(role)) continue;
+      if (role !== 'world' && !key) continue;
+      const normalizedKey = role === 'world' ? '' : key;
+      validSubjects.set(`${role}\u001f${normalizedKey}`, { subjectRole: role, subjectKey: normalizedKey });
+    }
+    const uniqueSubjects = [...validSubjects.values()];
+    if (!uniqueSubjects.length) {
+      subjectRole = 'unknown';
+      subjectKey = '';
+    } else if (uniqueSubjects.length === 1) {
+      ({ subjectRole, subjectKey } = uniqueSubjects[0]);
+    } else {
+      const individuals = new Map();
+      const addIndividual = (actorRole, actorKey) => {
+        if (!INDIVIDUAL_SUBJECT_ROLES.has(actorRole) || !actorKey) return;
+        individuals.set(`${actorRole}\u001f${actorKey}`, { actorRole, actorKey });
+      };
+      for (const subject of uniqueSubjects) {
+        addIndividual(subject.subjectRole, subject.subjectKey);
+      }
+      for (const member of members) {
+        if (clean(member?.subjectRole) === 'shared') {
+          for (const actor of Array.isArray(member.actorRoles) ? member.actorRoles : []) {
+            addIndividual(clean(actor?.actorRole ?? actor?.actor_role), clean(actor?.actorKey ?? actor?.actor_key));
+          }
+        }
+      }
+      const individualList = [...individuals.values()];
+      if (individualList.length >= 2) {
+        const encoded = individualList
+          .map(actor => `${actor.actorRole}:${encodeURIComponent(actor.actorKey)}`)
+          .sort();
+        subjectRole = 'shared';
+        subjectKey = `shared:${encoded.join('|')}`;
+      } else if (individualList.length === 1) {
+        subjectRole = individualList[0].actorRole;
+        subjectKey = individualList[0].actorKey;
+      } else {
+        subjectRole = 'world';
+        subjectKey = '';
+      }
+    }
+  }
+
+  let actorRoles;
+  if (Array.isArray(explicit.actorRoles)) {
+    actorRoles = explicit.actorRoles;
+  } else {
+    const byKey = new Map();
+    const upsert = (role, actorRole, actorKey, isPrimary, confidence) => {
+      if (!MEMORY_ACTOR_ROLES.includes(role) || !SUBJECT_ROLES.includes(actorRole)) return;
+      if (!['world', 'unknown'].includes(actorRole) && !actorKey) return;
+      const normalizedKey = ['world', 'unknown'].includes(actorRole) ? '' : actorKey;
+      const numericConfidence = Number.isFinite(Number(confidence)) ? Math.min(1, Math.max(0, Number(confidence))) : 1;
+      const mapKey = `${role}\u001f${actorRole}\u001f${normalizedKey}`;
+      const existing = byKey.get(mapKey);
+      if (existing) {
+        existing.isPrimary = existing.isPrimary || Boolean(isPrimary);
+        existing.confidence = Math.max(existing.confidence, numericConfidence);
+      } else {
+        byKey.set(mapKey, {
+          role,
+          actorRole,
+          actorKey: normalizedKey,
+          isPrimary: Boolean(isPrimary),
+          confidence: numericConfidence,
+        });
+      }
+    };
+
+    for (const member of members) {
+      for (const actor of Array.isArray(member?.actorRoles) ? member.actorRoles : []) {
+        let role = clean(actor?.role);
+        const actorRole = clean(actor?.actorRole ?? actor?.actor_role);
+        const actorKey = clean(actor?.actorKey ?? actor?.actor_key);
+        let isPrimary = Boolean(actor?.isPrimary ?? actor?.is_primary);
+        if (role === 'subject' && isPrimary && (actorRole !== subjectRole || actorKey !== subjectKey)) {
+          role = 'participant';
+          isPrimary = false;
+        }
+        upsert(role, actorRole, actorKey, isPrimary, actor?.confidence ?? 1);
+      }
+    }
+
+    if (INDIVIDUAL_SUBJECT_ROLES.has(subjectRole) && subjectKey) {
+      const hasPrimarySubject = [...byKey.values()].some(
+        actor => actor.role === 'subject' && actor.isPrimary && actor.actorRole === subjectRole && actor.actorKey === subjectKey,
+      );
+      if (!hasPrimarySubject) {
+        upsert('subject', subjectRole, subjectKey, true, 1);
+      }
+    }
+
+    const existingIndividuals = new Set(
+      [...byKey.values()]
+        .filter(actor => INDIVIDUAL_SUBJECT_ROLES.has(actor.actorRole) && actor.actorKey)
+        .map(actor => `${actor.actorRole}\u001f${actor.actorKey}`),
+    );
+    for (const member of members) {
+      const mRole = clean(member?.subjectRole);
+      const mKey = clean(member?.subjectKey);
+      if (!INDIVIDUAL_SUBJECT_ROLES.has(mRole) || !mKey) continue;
+      if (mRole === subjectRole && mKey === subjectKey) continue;
+      if (!existingIndividuals.has(`${mRole}\u001f${mKey}`)) {
+        upsert('participant', mRole, mKey, false, member?.confidence ?? 1);
+        existingIndividuals.add(`${mRole}\u001f${mKey}`);
+      }
+    }
+
+    actorRoles = [...byKey.values()].sort((left, right) => (
+      left.role.localeCompare(right.role)
+      || left.actorRole.localeCompare(right.actorRole)
+      || left.actorKey.localeCompare(right.actorKey)
+    ));
+  }
+
+  return { subjectRole, subjectKey, actorRoles };
+}
 
 export function canProposeStructure(snapshot) {
   const memories = snapshot.currentMemories;
@@ -76,9 +205,11 @@ export function enforceStructureCandidatePolicy(candidate, snapshot, {
     throw new OrganizationCandidateError("Create proposal requires at least two current memories.");
   }
   const members = memberIds.map((id) => currentById.get(id));
+  const attribution = deriveStructureSubjectAndActors(members, candidate);
   if (kind === "episode") {
     return enforceRetrospectiveParticipation({
       ...candidate,
+      ...attribution,
       memberIds,
       ...deriveEpisodeBoundary(members, timeZone),
     });
@@ -86,6 +217,7 @@ export function enforceStructureCandidatePolicy(candidate, snapshot, {
   if (kind === "topic") {
     return enforceRetrospectiveParticipation({
       ...candidate,
+      ...attribution,
       memberIds,
       eventDate: null,
       eventStart: null,

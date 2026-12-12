@@ -8,6 +8,7 @@ import {
   appendUsageEvent,
   calculateCost,
   readUsageEvents,
+  resolvePriceRevision,
 } from "../src/index.mjs";
 
 test("calculates DeepSeek default price from normalized usage", () => {
@@ -123,4 +124,56 @@ test("DeepSeek standard and partial cache usage retain every input token in cost
     assert.equal(result.units.inputCachedTokens, cached, label);
     assert.ok(Math.abs(result.amountCny - amount) < 0.000001, label);
   }
+});
+
+test("resolvePriceRevision and calculateCost honor custom revisions for custom catalog models", () => {
+  const customCatalog = {
+    schemaVersion: 1,
+    updatedAt: "2026-08-01T00:00:00.000Z",
+    models: {
+      "acme-custom-chat": {
+        label: "Acme Custom Chat",
+        provider: "acme",
+        currency: "CNY",
+        sourceUrl: "https://acme.example/pricing",
+        rateDefinitions: {
+          inputUncachedTokens: { label: "Input", per: 1_000_000 },
+          outputTextTokens: { label: "Output", per: 1_000_000 },
+        },
+        revisions: [
+          {
+            id: "default:acme:2026-01-01",
+            label: "Default price",
+            effectiveFrom: "2026-01-01T00:00:00.000Z",
+            rates: { inputUncachedTokens: 2, outputTextTokens: 6 },
+          },
+        ],
+      },
+    },
+  };
+  const customRevisions = [
+    {
+      modelId: "acme-custom-chat",
+      effectiveFrom: "2026-08-15T00:00:00.000Z",
+      rates: { inputUncachedTokens: 5, outputTextTokens: 15 },
+    },
+  ];
+  const resolved = resolvePriceRevision({
+    catalog: customCatalog,
+    customRevisions,
+    model: "acme-custom-chat",
+    timestamp: "2026-08-20T00:00:00.000Z",
+  });
+  assert.equal(resolved.origin, "custom");
+  assert.deepEqual(resolved.rates, { inputUncachedTokens: 5, outputTextTokens: 15 });
+
+  const cost = calculateCost({
+    catalog: customCatalog,
+    customRevisions,
+    model: "acme-custom-chat",
+    timestamp: "2026-08-20T00:00:00.000Z",
+    usage: { inputUncachedTokens: 1_000_000, outputTextTokens: 1_000_000 },
+  });
+  assert.equal(cost.status, "estimated");
+  assert.ok(Math.abs(cost.amountCny - 20) < 0.000001);
 });

@@ -2,6 +2,7 @@ import http from "node:http";
 
 import { getMemoryConsoleAsset } from "@suzu-memory/console";
 import { createMemoryService } from "@suzu-memory/service";
+import { handleHighLevelProposalRoute } from "./high-level-proposal-routes.mjs";
 
 const MINIMUM_BODY_BYTES = 1024;
 const DEFAULT_BODY_BYTES = 1024 * 1024;
@@ -220,25 +221,6 @@ function runtimeSessionPath(pathname) {
   } : null;
 }
 
-function highLevelProposalPath(pathname, suffix = "") {
-  const pattern = suffix
-    ? new RegExp(`^/v1/high-level-proposals/([^/]+)/([^/]+)/${suffix}$`, "u")
-    : /^\/v1\/high-level-proposals\/([^/]+)\/([^/]+)$/u;
-  const match = pathname.match(pattern);
-  return match ? {
-    type: decodeURIComponent(match[1]),
-    id: decodeURIComponent(match[2]),
-  } : null;
-}
-
-function reviewConsoleProposalPath(pathname) {
-  const match = pathname.match(/^\/v1\/review-console\/proposals\/([^/]+)\/([^/]+)$/u);
-  return match ? {
-    type: decodeURIComponent(match[1]),
-    id: decodeURIComponent(match[2]),
-  } : null;
-}
-
 function isLoopback(host) {
   return ["127.0.0.1", "::1", "localhost"].includes(clean(host).toLowerCase());
 }
@@ -405,92 +387,20 @@ export function createMemoryHttpServer({
         }));
         return;
       }
-      if (method === "GET" && url.pathname === "/v1/high-level-proposals") {
-        success(response, memory.listHighLevelProposals({
-          types: url.searchParams.has("type")
-            ? list(url.searchParams.get("type"))
-            : undefined,
-          reviewStates: url.searchParams.has("state")
-            ? list(url.searchParams.get("state"))
-            : ["pending"],
-          limit: integer(url.searchParams.get("limit"), 100, 500),
-        }));
-        return;
-      }
-      if (method === "GET" && url.pathname === "/v1/review-console") {
-        success(response, memory.reviewConsoleOverview({
-          types: url.searchParams.has("type")
-            ? list(url.searchParams.get("type"))
-            : undefined,
-          reviewStates: url.searchParams.has("state")
-            ? list(url.searchParams.get("state"))
-            : ["pending"],
-          limit: integer(url.searchParams.get("limit"), 100, 500),
-          now: url.searchParams.get("now") || undefined,
-        }));
-        return;
-      }
-      const reviewConsoleProposal = reviewConsoleProposalPath(url.pathname);
-      if (method === "GET" && reviewConsoleProposal) {
-        const data = memory.getReviewConsoleProposal(
-          reviewConsoleProposal.type,
-          reviewConsoleProposal.id,
-        );
-        if (!data) failure(response, 404, "PROPOSAL_NOT_FOUND", "Review proposal was not found.");
-        else success(response, data);
-        return;
-      }
-      const highLevelResolution = highLevelProposalPath(url.pathname, "resolve");
-      if (method === "POST" && highLevelResolution) {
-        const body = await readJson(request, bodyLimit);
-        success(response, memory.resolveHighLevelProposal(
-          highLevelResolution.type,
-          highLevelResolution.id,
-          {
-            action: body.action,
-            actor: body.actor,
-            reason: body.reason,
-          },
-        ));
-        return;
-      }
-      const highLevelRevocation = highLevelProposalPath(url.pathname, "revoke");
-      if (method === "POST" && highLevelRevocation) {
-        const { type, id } = highLevelRevocation;
-        if (type === "reported-state" || type === 'structure' || type === 'state-promotion') {
-          const detail = memory.getReviewConsoleProposal(type, id);
-          if (!detail?.permissions?.canRevoke) {
-            failure(response, 400, "UNSUPPORTED_REVOCATION", `This ${type} proposal has no result it can withdraw.`);
-            return;
-          }
-          const body = await readJson(request, bodyLimit);
-          if (type === 'state-promotion' && !clean(body.reason)) {
-            failure(response, 400, "INVALID_BODY", "Revoking a state promotion requires a reason.");
-            return;
-          }
-          success(response, memory.resolveHighLevelProposal(type, id, {
-            action: type === 'state-promotion' ? 'revoke' : 'dismiss',
-            actor: body.actor,
-            reason: body.reason,
-          }));
-          return;
-        }
-        if (type !== "relation") {
-          failure(response, 400, "UNSUPPORTED_REVOCATION", "This proposal type does not support withdrawal.");
-          return;
-        }
-        const body = await readJson(request, bodyLimit);
-        success(response, memory.revokeHighLevelRelation(id, {
-          actor: body.actor,
-          reason: body.reason,
-        }));
-        return;
-      }
-      const highLevelProposal = highLevelProposalPath(url.pathname);
-      if (method === "GET" && highLevelProposal) {
-        const data = memory.getHighLevelProposal(highLevelProposal.type, highLevelProposal.id);
-        if (!data) failure(response, 404, "PROPOSAL_NOT_FOUND", "High-level proposal was not found.");
-        else success(response, data);
+      if (await handleHighLevelProposalRoute({
+        method,
+        url,
+        request,
+        response,
+        memory,
+        bodyLimit,
+        clean,
+        list,
+        integer,
+        readJson,
+        success,
+        failure,
+      })) {
         return;
       }
       if (method === "GET" && url.pathname === "/v1/memories") {
@@ -538,12 +448,18 @@ export function createMemoryHttpServer({
       }
       if (method === "POST" && url.pathname === "/v1/search") {
         const body = await readJson(request, bodyLimit);
+        if (body.personEntityIds !== undefined && (!Array.isArray(body.personEntityIds)
+          || body.personEntityIds.some((id) => typeof id !== "string" || !clean(id)))) {
+          failure(response, 400, "INVALID_PERSON_ENTITY_IDS", "personEntityIds must be an array of non-empty strings.");
+          return;
+        }
         success(response, await memory.search(body.query, {
           signal,
           ...(body.sourceScope === undefined ? {} : { sourceScope: body.sourceScope }),
           now: body.now,
           time: body.time,
           anchors: body.anchors,
+          ...(body.personEntityIds === undefined ? {} : { personEntityIds: body.personEntityIds.map(clean) }),
           queryPerspective: body.queryPerspective,
           world: body.world,
           allowCrossWorld: body.allowCrossWorld,

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { databaseInfo, MemoryRepository, openMemoryDatabase, SCHEMA_VERSION, sqliteFilePath } from '../src/index.mjs';
+import { databaseInfo, MemoryRepository, memoryRetrievalContextSourceHash, openMemoryDatabase, SCHEMA_VERSION, sqliteFilePath } from '../src/index.mjs';
 import { createDatabaseAt, ledgerDDL } from './schema-fixture.mjs';
 
 function databasePath(t) {
@@ -138,7 +138,7 @@ for (const scenario of ['foreign', 'empty ledger with objects', 'gap', 'wrong ob
     const database = ['gap', 'missing structure'].includes(scenario) ? openMemoryDatabase(file) : raw(file);
     if (scenario === 'foreign') database.exec('CREATE TABLE other_product (id TEXT)');
     if (scenario === 'empty ledger with objects') database.exec(ledgerDDL + 'CREATE TABLE other_product (id TEXT)');
-    if (scenario === 'wrong object') database.exec('CREATE VIEW schema_migrations AS SELECT 74 AS version');
+    if (scenario === 'wrong object') database.exec(`CREATE VIEW schema_migrations AS SELECT ${SCHEMA_VERSION} AS version`);
     if (scenario === 'gap') database.exec('DELETE FROM schema_migrations WHERE version=59');
     if (scenario === 'missing structure') database.exec('DROP INDEX memory_nodes_utterance_time');
     database.close();
@@ -151,10 +151,10 @@ for (const scenario of ['foreign', 'empty ledger with objects', 'gap', 'wrong ob
 }
 
 for (const [state, sql, code, found] of [
-  ['future ledger', "INSERT INTO schema_migrations VALUES (75, 'future-step', '2026-12-09T00:00:00Z')",
-    'MEMORY_SCHEMA_TOO_NEW', 75],
-  ['missing ledger row', 'DELETE FROM schema_migrations WHERE version=72', 'MEMORY_SCHEMA_UNRECOGNIZED', 74],
-  ['missing index', 'DROP INDEX memory_nodes_utterance_time', 'MEMORY_SCHEMA_UNRECOGNIZED', 74],
+  ['future ledger', `INSERT INTO schema_migrations VALUES (${SCHEMA_VERSION + 1}, 'future-step', '2026-12-09T00:00:00Z')`,
+    'MEMORY_SCHEMA_TOO_NEW', SCHEMA_VERSION + 1],
+  ['missing ledger row', 'DELETE FROM schema_migrations WHERE version=72', 'MEMORY_SCHEMA_UNRECOGNIZED', SCHEMA_VERSION],
+  ['missing index', 'DROP INDEX memory_nodes_utterance_time', 'MEMORY_SCHEMA_UNRECOGNIZED', SCHEMA_VERSION],
 ]) test(`an uncheckpointed ${state} is rejected without altering the source WAL or SHM`, t => {
   const file = databasePath(t);
   openMemoryDatabase(file).close();
@@ -306,21 +306,21 @@ test('v50 and v75 databases with a hot rollback journal are rejected without alt
     for (const suffix of ['', '-journal']) fs.chmodSync(crashed50 + suffix, 0o600);
   }
 
-  const source75 = databasePath(t);
-  const future = openMemoryDatabase(source75);
-  future.exec("INSERT INTO schema_migrations VALUES (75, 'future-step', '2026-12-09T00:00:00Z')");
+  const sourceFuture = databasePath(t);
+  const future = openMemoryDatabase(sourceFuture);
+  future.exec(`INSERT INTO schema_migrations VALUES (${SCHEMA_VERSION + 1}, 'future-step', '2026-12-09T00:00:00Z')`);
   future.close();
-  const crashed75 = databasePath(t);
-  createHotJournalSnapshot(source75, crashed75, writer => {
+  const crashedFuture = databasePath(t);
+  createHotJournalSnapshot(sourceFuture, crashedFuture, writer => {
     writer.prepare("INSERT INTO memory_meta (key, value) VALUES ('uncommitted-spill', ?)").run(spill);
-    writer.exec('DELETE FROM schema_migrations WHERE version=75');
+    writer.exec(`DELETE FROM schema_migrations WHERE version=${SCHEMA_VERSION + 1}`);
   });
-  const before75 = files(crashed75);
+  const beforeFuture = files(crashedFuture);
   for (const readOnly of [false, true]) {
-    assert.throws(() => openMemoryDatabase(crashed75, { readOnly }), {
-      code: 'MEMORY_SCHEMA_TOO_NEW', found: 75, minSupported: 51, expected: SCHEMA_VERSION,
+    assert.throws(() => openMemoryDatabase(crashedFuture, { readOnly }), {
+      code: 'MEMORY_SCHEMA_TOO_NEW', found: SCHEMA_VERSION + 1, minSupported: 51, expected: SCHEMA_VERSION,
     });
-    assert.deepEqual(files(crashed75), before75);
+    assert.deepEqual(files(crashedFuture), beforeFuture);
   }
 });
 
@@ -344,5 +344,92 @@ test('an active DELETE-mode writer holding a rollback journal does not trigger M
   } finally {
     try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
     writer.close();
+  }
+});
+
+test('v75 -> v76 relaxes memory_retrieval_contexts length constraint while preserving rows, indexes and triggers', t => {
+  const file = databasePath(t);
+  const v75 = createDatabaseAt(file, 75);
+  const oldRepo = new MemoryRepository(v75);
+  const agentId = 'upgrade-agent';
+  const existingMem = oldRepo.upsertMemory({
+    id: 'v75-existing',
+    agentId,
+    kind: 'fact',
+    layer: 'semantic',
+    content: '林晚喜欢在雨天喝热茶。',
+  });
+  const shortMem = oldRepo.upsertMemory({
+    id: 'v75-short',
+    agentId,
+    kind: 'fact',
+    layer: 'semantic',
+    content: '林晚喜欢咖啡。',
+  });
+  const longMem = oldRepo.upsertMemory({
+    id: 'v75-long',
+    agentId,
+    kind: 'fact',
+    layer: 'semantic',
+    content: 'Long-named collaborator studies violin repertoire.',
+  });
+  const existingCtx = oldRepo.upsertMemoryRetrievalContext({
+    agentId,
+    memoryId: existingMem.id,
+    policyVersion: 'retrieval-context-v1',
+    sourceHash: memoryRetrievalContextSourceHash(existingMem),
+    contextText: '这条记忆说明林晚雨天喜欢喝热茶。',
+    queryTerms: ['雨天', '热茶'],
+    promptVersion: 'retrieval-context-v1',
+  });
+  assert.equal(existingCtx.wasInserted, true);
+  v75.close();
+
+  const upgraded = openMemoryDatabase(file);
+  try {
+    assert.equal(databaseInfo(upgraded).schemaVersion, SCHEMA_VERSION);
+
+    const schemaSql = upgraded.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='memory_retrieval_contexts'").get().sql;
+    assert.match(schemaSql, /BETWEEN 1 AND 2000/iu);
+    const objects = upgraded.prepare(
+      "SELECT type, name FROM sqlite_schema WHERE tbl_name='memory_retrieval_contexts' AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name",
+    ).all();
+    assert.deepEqual(objects.map(row => `${row.type}:${row.name}`), [
+      'index:memory_retrieval_contexts_id_agent',
+      'index:memory_retrieval_contexts_memory',
+      'trigger:memory_retrieval_contexts_erased_insert',
+      'trigger:memory_retrieval_contexts_erased_update',
+    ]);
+
+    const repo = new MemoryRepository(upgraded);
+    assert.equal(repo.getCurrentMemoryRetrievalContext(existingMem.id)?.context_text, '这条记忆说明林晚雨天喜欢喝热茶。');
+
+    const shortSaved = repo.upsertMemoryRetrievalContext({
+      agentId,
+      memoryId: shortMem.id,
+      policyVersion: 'retrieval-context-v1',
+      sourceHash: memoryRetrievalContextSourceHash(shortMem),
+      contextText: '林晚喜欢咖啡',
+      queryTerms: ['林晚咖啡'],
+      promptVersion: 'retrieval-context-v1',
+    });
+    assert.equal(shortSaved.wasInserted, true);
+    assert.equal(shortSaved.context_text, '林晚喜欢咖啡');
+
+    const longText = `Detailed context ${'about classical violin studies '.repeat(25)}end.`;
+    assert.ok(longText.length > 600 && longText.length <= 1200);
+    const longSaved = repo.upsertMemoryRetrievalContext({
+      agentId,
+      memoryId: longMem.id,
+      policyVersion: 'retrieval-context-v1',
+      sourceHash: memoryRetrievalContextSourceHash(longMem),
+      contextText: longText,
+      queryTerms: ['Dr. Maximilian Alexander von Humboldt-Schwarzenberg violin repertoire'],
+      promptVersion: 'retrieval-context-v1',
+    });
+    assert.equal(longSaved.wasInserted, true);
+    assert.equal(longSaved.context_text, longText);
+  } finally {
+    if (upgraded.isOpen) upgraded.close();
   }
 });

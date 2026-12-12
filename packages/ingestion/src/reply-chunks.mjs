@@ -137,6 +137,14 @@ export async function planReplyChunk({ pending, previous = [], resolveReply = co
 export async function selectReplyChunk({ repository, agentId, policy, measure, requestBudget }) {
   const scope = { hostId: policy.hostId, sessionId: policy.sessionId, sourceOrder: !policy.hostId };
   const page = repository.listInputEvents(agentId, { ...scope, statuses: ['pending'], limit: 500 });
+  if (page.items.length) {
+    const preceding = repository.listInputEvents(agentId, {
+      ...scope, statuses: ['processing'], beforeSourceEvent: page.items[0], limit: 1,
+    });
+    if (preceding.items.length) {
+      return { status: 'waiting', reason: 'processing-preceding-events', eventsProcessed: 0 };
+    }
+  }
   const retryTaskId = page.items[0]?.metadata?.suzuMemoryProcessing?.retryRequestedBy;
   const otherWork = retryTaskId ? page.items.findIndex(row => row.metadata?.suzuMemoryProcessing?.retryRequestedBy !== retryTaskId) : -1;
   const pending = otherWork === -1 ? page.items : page.items.slice(0, otherWork);

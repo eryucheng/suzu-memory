@@ -180,10 +180,24 @@ export function decodePersonText(wire, entityFor, labelFor = () => '人物', dec
           cursor = end + 1;
           continue;
         }
-        const entity = declaration ? declaration.entityId : isPersonReference(reference) && entityFor(reference);
+        if (declaration) {
+          const label = declaration.name;
+          if (typeof label !== 'string' || !label.trim()) throw new TypeError('Person references require nonempty readable labels.');
+          const start = text.length;
+          text += label;
+          if (declaration.entityId != null) {
+            if (typeof declaration.entityId !== 'string' || !declaration.entityId) {
+              throw new RangeError('Unassigned person reference: ' + reference);
+            }
+            personSpans.push({ start_utf16: start, end_utf16: text.length, entity_id: declaration.entityId });
+          }
+          cursor = end + 1;
+          continue;
+        }
+        const entity = isPersonReference(reference) && entityFor(reference);
         if (typeof entity !== 'string' || !entity) throw new RangeError('Unassigned person reference: ' + reference);
         const start = text.length;
-        const label = declaration ? declaration.name : labelFor(entity);
+        const label = labelFor(entity);
         if (typeof label !== 'string' || !label.trim()) throw new TypeError('Person references require nonempty readable labels.');
         text += label;
         personSpans.push({ start_utf16: start, end_utf16: text.length, entity_id: entity });

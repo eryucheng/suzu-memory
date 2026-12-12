@@ -1,7 +1,5 @@
-import { commonMemoryWorld, memoryWorldScope, readStateAnalysisSemanticMemory } from '@suzu-memory/core';
-import { createHash } from "node:crypto";
-
-import { proposePreferenceState } from "@suzu-memory/core";
+import { canonicalHash, commonMemoryWorld, memoryWorldScope, proposePreferenceState,
+  readStateAnalysisSemanticMemory } from '@suzu-memory/core';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -164,20 +162,6 @@ const INFERRED_PREFERENCE_LEVELS = new Set([
   "stable_preference",
   "no_conclusion",
 ]);
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]),
-  );
-}
-
-function canonicalHash(value) {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalValue(value)))
-    .digest("hex");
-}
 
 function assertCanonicalReviewStillCurrent(repository, review) {
   const snapshot = review.snapshot;

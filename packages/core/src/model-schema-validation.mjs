@@ -2,6 +2,20 @@ import { isDeepStrictEqual } from 'node:util';
 
 const invalid = message => Object.assign(new Error(message), { code: 'MEMORY_TASK_SCHEMA_INVALID' });
 
+function schemaDeclaresType(schema) {
+  if (!schema || typeof schema !== 'object') return false;
+  if (Object.hasOwn(schema.properties || {}, 'type')) return true;
+  if (Array.isArray(schema.required) && schema.required.includes('type')) return true;
+  return Array.isArray(schema.anyOf) && schema.anyOf.some(schemaDeclaresType);
+}
+
+export function stripJsonObjectTypeEcho(output, request) {
+  if (!output || typeof output !== 'object' || Array.isArray(output) || output.type !== 'json_object') return output;
+  if (schemaDeclaresType(request?.modelSchema) || schemaDeclaresType(request?.schema)) return output;
+  const { type: ignored, ...rest } = output;
+  return rest;
+}
+
 // Check the JSON Schema keywords used by the model requests.
 export function validateWireShape(schema, value, path = 'output') {
   const fail = () => { throw invalid(`Memory task output violates its declared schema at ${path}.`); };

@@ -212,3 +212,58 @@ test('checks agreement among structured fields in the configured time zone', () 
     assert.ok(!output.eventDate && !output.eventStart && !output.eventEnd);
   }
 });
+
+test('completed events with future arrival dates preserve expectedDate across normalization and archive while historical future dates clear', t => {
+  const sentAt = '2026-09-05T04:00:00Z';
+  const built = buildLongTermExtractionInput({
+    messages: [message('今天寄出了合同文件，快递后天送达前台。', { timestamp: sentAt })],
+    timeZone: 'Asia/Shanghai',
+  });
+  const completedFuture = extractWithTime(built, { ref: 'M0001', offset: '2day' }, ['M0001'], 'completed');
+  assert.equal(completedFuture.eventDate, '');
+  assert.equal(completedFuture.expectedDate, '2026-09-07');
+  assert.equal(completedFuture.eventTimeSourceRef, 'M0001');
+
+  const historicalFuture = extractWithTime(built, { ref: 'M0001', offset: '2day' }, ['M0001'], 'historical');
+  assert.equal(historicalFuture.eventDate, '');
+  assert.equal(historicalFuture.expectedDate, undefined);
+
+  // Split extraction: completed action on action date + planned open_loop on future delivery date
+  const actionEvent = extractWithTime(built, { ref: 'M0001', offset: '0day' }, ['M0001'], 'completed');
+  const [{ sourceRefs: _s, ...loopDraft }] = extractionModelFixture([candidate('合同文件预计 2026-09-07 送达前台待签收。', {
+    kind: 'open_loop', stateFamily: 'goal', stateLabel: '签收合同文件快递', canonicalKey: 'receive-contract-parcel', temporalState: 'planned',
+  })]);
+  const arrivalLoop = normalizeGeneratedLongTermExtraction({
+    memories: [{ ...loopDraft, evidence: ['M0001'], time: { ref: 'M0001', offset: '2day' } }],
+  }, built).memories[0];
+  assert.equal(actionEvent.eventDate, '2026-09-05');
+  assert.equal(arrivalLoop.eventDate, '2026-09-07');
+
+  // Two-stage archive preserves expectedDate idempotently, and direct archive converts completed future date to expectedDate.
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const directFuture = candidate('今天寄出了合同文件，快递预计后天送达前台。', {
+    temporalState: 'completed', eventDate: '2026-09-07', eventTimeSourceRef: 'M0001',
+  });
+  const archived = archiveLongTermEvidence({
+    repository, agentId: 'expected-date-agent', messages: built.messages,
+    generatedMemories: [completedFuture, directFuture], batchId: 'expected-batch',
+    recordedAt: sentAt, timeZone: 'Asia/Shanghai',
+  });
+  assert.equal(archived.memoriesStored, 2);
+  for (const item of archived.candidateResults) {
+    const saved = repository.getMemory(item.memoryId);
+    assert.equal(saved.event_date, null);
+    assert.equal(saved.metadata.expectedDate, '2026-09-07');
+    assert.ok(saved.metadata.eventTimeSourceId);
+  }
+
+  // Both zh and en extraction requests expose open_loop and planned in the structured model contract.
+  for (const text of ['今天寄出了合同文件，快递预计后天送达前台。', 'Mailed the contract today, arriving in two days.']) {
+    const { request } = buildLongTermExtractionRequest({ messages: [message(text, { timestamp: sentAt })], timeZone: 'Asia/Shanghai' });
+    const memoryProperties = request.modelSchema.properties.memories.items.properties;
+    assert.ok(memoryProperties.category.enum.includes('open_loop'));
+    assert.ok(memoryProperties.temporalState.enum.includes('planned'));
+  }
+});

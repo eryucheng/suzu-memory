@@ -94,7 +94,7 @@ export function buildRelationSnapshot({
       worldId: memory.world_id,
       worldFrame: memory.world_frame,
       temporalState: memory.temporal_state,
-      ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange', 'knownAt'], sources),
+      ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange', 'expectedDate', 'expectedTimeRange', 'knownAt'], sources),
       ...(includesContinuity
         ? { ...(memory.metadata?.eventIdentityKey ? { canonicalKey: memory.metadata.eventIdentityKey } : {}),
           ...(memory.evidence_mode === 'manual' ? { evidenceMode: 'manual' } : {}) } : {}),

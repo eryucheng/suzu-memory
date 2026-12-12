@@ -10,6 +10,7 @@ const SIMPLE_TARGET_FAMILIES = new Set([
   "self_concept",
   "condition",
 ]);
+const OPTIONAL_TARGET_FAMILIES = new Set(["belief"]);
 export const STATE_IDENTITY_FIELDS = Object.freeze([
   "name", "alias", "birth_date", "birth_year", "age", "gender", "pronouns",
   "occupation", "employer", "education", "residence", "hometown", "nationality",
@@ -62,7 +63,7 @@ export function normalizeStateAnalysisTargetSpec(stateFamily, value, { allowEmpt
   }
   const source = sourceObject(value);
   if (Object.keys(source).length === 0) {
-    if (allowEmpty || SIMPLE_TARGET_FAMILIES.has(family)) return {};
+    if (allowEmpty || SIMPLE_TARGET_FAMILIES.has(family) || OPTIONAL_TARGET_FAMILIES.has(family)) return {};
     return invalid(family);
   }
   if (SIMPLE_TARGET_FAMILIES.has(family)) return invalid(family);
@@ -121,6 +122,14 @@ export function normalizeStateAnalysisTargetSpec(stateFamily, value, { allowEmpt
 export function isStateAnalysisTargetComplete(stateFamily, value) {
   const family = clean(stateFamily);
   if (SIMPLE_TARGET_FAMILIES.has(family)) return true;
+  if (OPTIONAL_TARGET_FAMILIES.has(family)) {
+    try {
+      normalizeStateAnalysisTargetSpec(family, value, { allowEmpty: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   try {
     return Object.keys(normalizeStateAnalysisTargetSpec(family, value, { allowEmpty: false })).length > 0;
   } catch {

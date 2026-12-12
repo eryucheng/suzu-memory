@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMaterials,
-  memoryWorldsCompatible, timestampInTimeZone, personModelTextInstruction,
+  memoryWorldScope, memoryWorldsCompatible, timestampInTimeZone, personModelTextInstruction,
   createPersonModelCodec, mergePersonModelTables, personModelTable, boundActorEntity, memoryPersonText, personEntity,
-  storedPersonText } from '@suzu-memory/core';
+  storedPersonText, truncatedModelReceipt } from '@suzu-memory/core';
 import { detectExtractionLanguage, extractionContextLanguage, extractionOutputLanguage } from '@suzu-memory/extraction';
 import { appendUsageEvent } from '@suzu-memory/usage-ledger';
 import { GENERAL_STATE_JUDGMENT_LANE, STATE_JUDGMENT_SCHEMA_NAME, isGeneralStateJudgmentFamily,
@@ -14,6 +14,7 @@ import { analysisEvidenceOutputLanguage, STATE_ANALYSIS_TIME_ZONE } from './sour
 import { stateTargetsCompatible } from './state-memory-candidates.mjs';
 import { stateJudgmentLayer } from './state-family-policy.mjs';
 import { stateAnalysisBudgetError } from './request-budget.mjs';
+import { finalizeBatchJudgments } from './identity-name-review.mjs';
 
 const resource = name => readFileSync(new URL('../resources/'+name, import.meta.url), 'utf8').trim();
 const common = resource('state-judgment-system-prompt.md');
@@ -52,8 +53,13 @@ const stateJudgmentLane = family => isGeneralStateJudgmentFamily(family) ? GENER
 
 export function stateJudgmentBatchKey(job) {
   const { request, snapshot } = job;
-  return JSON.stringify([request.batch_id, stateJudgmentLane(request.state_family),
-    snapshot.world, job.language, snapshot[STATE_ANALYSIS_TIME_ZONE]]);
+  return JSON.stringify([
+    stateJudgmentLane(request.state_family),
+    stateJudgmentLayer(request),
+    memoryWorldScope(snapshot.world),
+    job.language,
+    snapshot[STATE_ANALYSIS_TIME_ZONE],
+  ]);
 }
 
 function stateJudgmentIsolationKey({ request, snapshot }) {
@@ -65,10 +71,13 @@ function stateJudgmentIsolationKey({ request, snapshot }) {
 export function isStateJudgmentPredecessor(job, previous) {
   const current = job.request;
   const prior = previous.request;
-  return stateJudgmentBatchKey(job) === stateJudgmentBatchKey(previous)
+  return !current.metadata?.stateJudgmentRecovery
+    && !current.metadata?.eventGoalEvidence
+    && stateJudgmentBatchKey(job) === stateJudgmentBatchKey(previous)
     && stateJudgmentIsolationKey(job) === stateJudgmentIsolationKey(previous)
     && stateJudgmentLayer(current) === stateJudgmentLayer(prior)
-    && known(previous) <= known(job) && stateTargetsCompatible(current, prior.targetSpec);
+    && known(previous) <= known(job)
+    && stateTargetsCompatible(current, prior.targetSpec);
 }
 
 function statePersonMaterial(job, id) {
@@ -174,7 +183,7 @@ function buildBatch(jobs, lane) {
         ...((actorRoles || roles) && { actorRoles: (actorRoles || roles).map((item, i) => actors[i]
           ? { role: item.role, person: encode(actors[i]) } : item) }) };
     };
-    const sourceIds = new Map(snapshot.sourceRecords.map(({ id, speakerIdentity, ...source }) => {
+    const sourceIds = new Map(snapshot.sourceRecords.map(({ id, speakerIdentity, spaceKind, ...source }) => {
       const speaker = encode(personMaterial.sources.get(id));
       return [id, reference(pools.source, 's', id, localTimes(speaker ? { ...source, speaker } : source, zone))];
     }));
@@ -221,8 +230,15 @@ function buildBatch(jobs, lane) {
       const short = reference(pools.candidate, 'c', candidate.anchor.id, sameVersion ? { anchor } : { anchor, current });
       candidates.set(short, candidate);
     }
-    const earlier = new Map(jobs.slice(0,index).flatMap((other, i) =>
-      isStateJudgmentPredecessor(job, other) ? [['t'+(i+1), other.request.id]] : []));
+    const earlier = new Map();
+    const earlierMemories = new Map();
+    for (let i = 0; i < index; i++) {
+      if (!isStateJudgmentPredecessor(job, jobs[i])) continue;
+      earlier.set('t'+(i+1), jobs[i].request.id);
+      if (request.state_family === 'preference') {
+        for (const [short, memory] of scopes[i].currentMemories) earlierMemories.set(short, memory.id);
+      }
+    }
     const { canonicalKey, ...rawTarget } = snapshot.target;
     const target = { ...rawTarget, ...encodedPeople(personMaterial.targetPeople) };
     for (const prefix of ['counterpart', 'object', 'trigger']) if (target[prefix]) {
@@ -245,11 +261,11 @@ function buildBatch(jobs, lane) {
       ...(request.metadata.eventGoalEvidence && { eventRelation: request.metadata.eventGoalEvidence.relation }),
       ...(draft && { stateDescription: { title: draft.title, content: draft.content } }),
       ...personTable });
-    scopes.push({ taskId, sourceToReal, memoryToReal, currentMemories, comparisons, candidates, earlier, valueToReal, codec, targetPeople: personMaterial.targetPeople });
+    scopes.push({ taskId, sourceToReal, memoryToReal, earlierMemories, currentMemories, comparisons, candidates, earlier, valueToReal, codec, targetPeople: personMaterial.targetPeople });
   }
   const request = {
-    schemaName: STATE_JUDGMENT_SCHEMA_NAME, schema: stateJudgmentSchema(lane), stateFamily: lane, allowPartialOutput: true,
-    ...(language === 'en' && { modelSchema: stateJudgmentSchema(lane, language) }),
+    schemaName: STATE_JUDGMENT_SCHEMA_NAME, schema: stateJudgmentSchema(lane), stateFamily: lane,
+    modelSchema: stateJudgmentSchema(lane, language),
     stateAnalysisTasks: jobs.map((job, index) => ({ taskId: rows[index].taskId, stateAnalysisRequestId: job.request.id,
       ...(general && { family: job.request.state_family }) })),
     systemPrompt: stateJudgmentPrompt(lane, language), promptLanguage: language,
@@ -335,7 +351,9 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
               laneStates.set(lane, 'paused');
               deferred.add(job);
             } else {
-              job.execution.finishAnalysis();
+              if (!job.checkpoint.generation.metadata?.nameAddressReviewPending) {
+                job.execution.finishAnalysis();
+              }
               await settle(job, { response: { generation: job.checkpoint.generation, job } });
               laneStates.set(lane, 'replayed');
             }
@@ -380,14 +398,25 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
       receipt = await generator(request);
       inspection = inspectStateJudgmentResults(request.stateFamily, receipt?.output, declarations);
     } catch (error) {
-      if (error.code !== 'MEMORY_TASK_SCHEMA_INVALID' || error.retryReason !== STATE_JUDGMENT_CONTAINER_FAILURE) {
+      if (error.code === 'MAX_TOKENS') {
+        receipt = truncatedModelReceipt(request, error);
+        if (!receipt) {
+          error.retryReason ??= 'output-truncated';
+          error.metadata = metadata(error, { failureReason: 'output-truncated', outputTruncated: true });
+          const warning = await account(error, items);
+          if (warning) error.metadata.usageWarnings = [warning];
+          return { committed: 0, remaining: items, reason: 'output-truncated', error };
+        }
+        inspection = inspectStateJudgmentResults(request.stateFamily, receipt.output, declarations);
+      } else if (error.code === 'MEMORY_TASK_SCHEMA_INVALID' && error.retryReason === STATE_JUDGMENT_CONTAINER_FAILURE) {
+        receipt = error;
+        inspection = inspectStateJudgmentResults(request.stateFamily, null, declarations);
+      } else {
         error.metadata = metadata(error, { failureReason: error.code || 'provider-error' });
         const warning = await account(error, items);
         if (warning) error.metadata.usageWarnings = [warning];
         throw error;
       }
-      receipt = error;
-      inspection = inspectStateJudgmentResults(request.stateFamily, null, declarations);
     }
 
     const { results, malformedContainer, ...taskIds } = inspection;
@@ -402,7 +431,7 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
       });
       const warning = await account(error, items);
       if (warning) error.metadata.usageWarnings = [warning];
-      return { remaining: items, reason: retryReason, error };
+      return { committed: 0, remaining: items, reason: retryReason, error };
     }
 
     const lanes = [...Map.groupBy(items.keys(), index => items[index].isolationLane).values()];
@@ -429,22 +458,10 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
       ...(receipt.metadata?.outputTruncated && { outputTruncated: true }),
     });
     const warning = await account({ ...receipt, metadata: physicalMetadata }, items);
-    const outcomes = new Map();
-    for (const [index, job] of items.entries()) {
-      if (remaining.has(job)) continue;
-      const scope = scopes[index];
-      const info = usagePortion(receipt, index);
-      if (warning) info.metadata = { ...info.metadata, usageWarnings: [warning] };
-      try {
-        if (!scope.codec.isCurrent()) throw Object.assign(new Error('Person evidence changed during state judgment.'),
-          { code: 'STATE_ANALYSIS_INPUT_CHANGED' });
-        job.execution.finishAnalysis();
-        const result = results.get(scope.taskId);
-        if (!result) throw Object.assign(new Error('State judgment requires one valid result for '+scope.taskId+'.'),
-          { code: 'STATE_JUDGMENT_RESULT_INVALID', retryReason: retryReasons[scope.taskId] });
-        outcomes.set(job, { response: { result, scope, generation: info, job } });
-      } catch (error) { outcomes.set(job, { error: Object.assign(error, info) }); }
-    }
+    const outcomes = await finalizeBatchJudgments({
+      items, scopes, results, remaining, retryReasons, receipt, warning, usagePortion,
+      agentId, language: request.promptLanguage, generator, usageLedgerPath,
+    });
     await Promise.all(lanes.map(async lane => {
       for (const index of lane) {
         const job = items[index];
@@ -452,11 +469,16 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
         await settle(job, outcomes.get(job));
       }
     }));
-    return { remaining: items.filter(job => remaining.has(job)),
+    const unresolved = items.filter(job => remaining.has(job));
+    return {
+      committed: items.length - unresolved.length,
+      remaining: unresolved,
       reason: 'output-truncated',
-      error: Object.assign(new Error('State judgment output was truncated.'), {
+      error: Object.assign(new Error('State judgment output was truncated.'), usagePortion(receipt, 0), {
         code: 'MAX_TOKENS', retryReason: 'output-truncated', requestId: receipt.requestId,
-      }) };
+        ...(receipt.diagnostics && { diagnostics: receipt.diagnostics }),
+      }),
+    };
   }
 
   async function consumeGroup(group, preceded) {
@@ -484,7 +506,10 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
 
   async function runReadyJobs(jobs) {
     jobs.sort((a, b) => known(a).localeCompare(known(b)));
-    for (const job of jobs) job.isolationLane = stateJudgmentIsolationKey(job);
+    for (const [index, job] of jobs.entries()) {
+      job.order = index;
+      job.isolationLane = stateJudgmentIsolationKey(job);
+    }
     lanes = [...Map.groupBy(jobs, job => job.isolationLane).values()];
     let available = [];
     function queueGroup(lane, start = 0) {
@@ -520,7 +545,8 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
       available = available.filter(group => !selected.has(group));
       const groups = [...selected];
       const preceded = new Set(groups.filter(group => group.start > 0).flatMap(group => group.jobs));
-      return () => (first.local ? first.local() : consumeGroup(groups.flatMap(group => group.jobs), preceded)).finally(() => {
+      const batchJobs = first.local ? null : groups.flatMap(group => group.jobs).sort((a, b) => a.order - b.order);
+      return () => (first.local ? first.local() : consumeGroup(batchJobs, preceded)).finally(() => {
         for (const { lane, end } of groups) queueGroup(lane, end);
       });
     });

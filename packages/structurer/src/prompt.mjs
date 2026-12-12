@@ -12,10 +12,10 @@ export const MEMORY_STRUCTURE_SUMMARY_SCHEMA = Object.freeze({
 export const structureSummaryModelSchema = (kind, language) => ({ ...MEMORY_STRUCTURE_SUMMARY_SCHEMA,
   properties: {
     title: { ...MEMORY_STRUCTURE_SUMMARY_SCHEMA.properties.title, description: language === 'en'
-      ? 'Give a concise title. Retain the existing title if it still fits.' : '简明标明主题或事件。适用时沿用原事件标题。' },
+      ? 'Give a concise title. Retain the existing title if it still fits.' : '简明标明主题或事件，原题名仍贴合时沿用。' },
     content: { ...MEMORY_STRUCTURE_SUMMARY_SCHEMA.properties.content, description: language === 'en'
-      ? (kind === 'episode' ? 'Summarize the course and outcome in one or two sentences.' : 'State the stable scope of the topic in one sentence.')
-      : (kind === 'episode' ? '用一两句话概括这件事的经过与结果。' : '用一句话概括这个主题的稳定范围。') },
+      ? (kind === 'episode' ? 'State the stable scope of this concrete episode in one sentence.' : 'State the stable scope of the topic in one sentence.')
+      : (kind === 'episode' ? '用一句话界定这件具体事项的固定范围。' : '用一句话概括这个主题的稳定范围。') },
   },
 });
 
@@ -74,51 +74,82 @@ const actorRoleSchema = Object.freeze({
 
 const summaryFields = {
   title: { type: 'string' },
-  content: { type: 'string', minLength: 1, description: '主题概括稳定主题与归属范围，事件概括目标、进展和结果。' },
+  content: { type: 'string', minLength: 1, description: '用一句话界定该分组的固定范围：episode 写明这是哪件具体事项及关键主体或对象，topic 写明稳定主题与归属领域。' },
   memberIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', minLength: 1 } },
   confidence: { type: 'number', minimum: 0, maximum: 1 },
-  rationale: { type: 'string', description: '简述成员之间的实际联系及归组依据。' },
+  rationale: { type: ['string', 'null'], description: '简述成员之间的实际联系及归组依据。' },
 };
 const createFields = {
   operation: { type: 'string', enum: ['create'] },
   kind: { type: 'string', enum: ['episode', 'topic'] },
   ...summaryFields,
   memberIds: { ...summaryFields.memberIds, minItems: 2 },
-  subjectRole: { type: 'string', enum: ['user', 'agent', 'shared', 'other', 'world', 'unknown'] },
-  subjectKey: { type: 'string' },
-  actorRoles: { type: 'array', items: actorRoleSchema },
+  subjectRole: { type: ['string', 'null'], enum: ['user', 'agent', 'shared', 'other', 'world', 'unknown', null] },
+  subjectKey: { type: ['string', 'null'] },
+  actorRoles: { type: ['array', 'null'], items: actorRoleSchema },
 };
 const attachFields = {
   operation: { type: 'string', enum: ['attach'] },
   targetMemoryId: { type: 'string', minLength: 1 },
   ...summaryFields,
+  title: { type: ['string', 'null'] },
+  content: { type: ['string', 'null'], description: '追加已有 episode 或固定范围 topic 时省略；仅在旧版动态范围 topic 需更新概述时填写。' },
 };
+const optionalCreateFields = new Set(['subjectRole', 'subjectKey', 'actorRoles', 'rationale']);
+const optionalAttachFields = new Set(['title', 'content', 'rationale']);
 
 // The model uses two uniform lists. Application consumers retain one proposal contract.
 export function withStructureModelOutput(request) {
   const english = request.promptLanguage === 'en';
   const limit = request.schema.properties.proposals.maxItems;
   const variants = request.schema.properties.proposals.items.anyOf;
-  const createTemplate = variants.find(item => item.properties.operation.enum.includes('create')).properties;
-  const attachTemplate = variants.find(item => item.properties.operation.enum.includes('attach')).properties;
+  const createVariant = variants.find(item => item.properties.operation.enum.includes('create'));
+  const attachVariant = variants.find(item => item.properties.operation.enum.includes('attach'));
+  const createTemplate = createVariant.properties;
+  const attachTemplate = attachVariant.properties;
   // Required scalar references do not depend on provider support for minItems.
   const memberFields = { firstMemberId: { type: 'string' },
-    additionalMemberIds: { type: 'array', items: { type: 'string' } } };
-  const creationFields = { ...createTemplate, ...memberFields, secondMemberId: { type: 'string' } };
-  const attachmentFields = { ...attachTemplate, memberIds: { type: 'array', items: { type: 'string' } },
+    additionalMemberIds: { type: ['array', 'null'], items: { type: 'string' } } };
+  const wireCreationFields = { ...createTemplate, ...memberFields, secondMemberId: { type: 'string' } };
+  const wireAttachmentFields = { ...attachTemplate, memberIds: { type: 'array', items: { type: 'string' } } };
+  delete wireCreationFields.memberIds;
+  const creationFields = { ...wireCreationFields };
+  const attachmentFields = { ...wireAttachmentFields };
+  for (const key of optionalCreateFields) delete creationFields[key];
+  delete attachmentFields.rationale;
+  creationFields.firstMemberId = {
+    ...creationFields.firstMemberId,
+    description: english
+      ? 'First member ID (the group must include at least one new memory from memories).'
+      : '首个成员 ID（全组须至少包含一条本批 memories 中的新记忆）。',
+  };
+  creationFields.secondMemberId = {
+    ...creationFields.secondMemberId,
+    description: english ? 'A second distinct member ID.' : '另一条不同的成员 ID。',
+  };
+  creationFields.additionalMemberIds = {
+    ...creationFields.additionalMemberIds,
+    description: english ? 'Any additional member IDs; omit if none.' : '其余成员 ID，无则省略。',
   };
   if (english) {
-    const content = 'Summarize the stable scope of a topic or the goal, progress, and outcome of an episode.';
-    creationFields.content = { ...creationFields.content, description: request.schemaName === 'memory-structure-memberships-v1'
-      ? 'For a new topic, state its stable scope in one sentence. For a new episode, use an empty string.' : content };
-    creationFields.rationale = { ...creationFields.rationale, description: 'Briefly explain the actual connection between the members.' };
-    if (attachmentFields.content) attachmentFields.content = { ...attachmentFields.content, description: content };
+    const content = 'State the group’s fixed scope in one sentence: for an episode, identify the specific matter and key people or object; for a topic, define the stable theme and domain.';
+    creationFields.content = { ...creationFields.content, description: content };
+    if (attachmentFields.content) {
+      attachmentFields.content = {
+        ...attachmentFields.content,
+        description: 'Omit when attaching to an existing episode or fixed-scope topic; provide only if refreshing a legacy dynamic-scope topic summary.',
+      };
+    }
   }
-  delete attachmentFields.rationale;
-  delete creationFields.memberIds;
-  const list = fields => ({ type: 'array', items: {
+  const creationRequired = [
+    ...createVariant.required.filter(key => !['operation', 'memberIds'].includes(key)),
+    'firstMemberId',
+    'secondMemberId',
+  ];
+  const attachmentRequired = attachVariant.required.filter(key => !['operation', 'rationale'].includes(key));
+  const list = (fields, required) => ({ type: 'array', items: {
     type: 'object', additionalProperties: false,
-    required: Object.keys(fields).filter(key => key !== 'operation'),
+    required,
     properties: Object.fromEntries(Object.entries(fields).filter(([key]) => key !== 'operation')),
   } });
   const membership = request.schemaName === 'memory-structure-memberships-v1';
@@ -140,7 +171,9 @@ export function withStructureModelOutput(request) {
       + 'attachments 只列有新成员的目标，每个目标一项。memberIds 只列符合主题范围或属于同一件事的新成员。\n'
       + selectionInstructions,
     modelSchema: { type: 'object', additionalProperties: false, required: ['creations', 'attachments'],
-      properties: { creations: list(creationFields), attachments: list(attachmentFields) } },
+      properties: { creations: list(creationFields, creationRequired), attachments: list(attachmentFields, attachmentRequired) } },
+    wireValidationSchema: { type: 'object', additionalProperties: false, required: ['creations', 'attachments'],
+      properties: { creations: list(wireCreationFields, creationRequired), attachments: list(wireAttachmentFields, attachmentRequired) } },
     decodeModelOutput: output => {
       if (Array.isArray(output?.proposals)) return output;
       if (!output || !['creations', 'attachments'].every(key => output[key] === null || Array.isArray(output[key]))) {
@@ -157,7 +190,7 @@ export function withStructureModelOutput(request) {
             return { ...item, operation, memberIds: [...new Set(item.memberIds)], rationale: '' };
           }
           const { firstMemberId, secondMemberId, additionalMemberIds, ...fields } = item;
-          const memberIds = additionalMemberIds === undefined || Array.isArray(additionalMemberIds)
+          const memberIds = additionalMemberIds == null || Array.isArray(additionalMemberIds)
             ? [...new Set([firstMemberId, secondMemberId, ...(additionalMemberIds || [])].filter(Boolean))] : [];
           return { ...fields, operation, memberIds };
         })) };
@@ -173,23 +206,27 @@ export const MEMORY_STRUCTURE_OUTPUT_SCHEMA = Object.freeze({
     proposals: {
       type: "array",
       maxItems: DEFAULT_MAXIMUM_PROPOSALS,
-      items: { anyOf: [createFields, attachFields].map(properties => ({
-        type: 'object', additionalProperties: false, required: Object.keys(properties), properties,
-      })) },
+      items: { anyOf: [createFields, attachFields].map(properties => {
+        const optional = properties === createFields ? optionalCreateFields : optionalAttachFields;
+        return {
+          type: 'object', additionalProperties: false,
+          required: Object.keys(properties).filter(key => !optional.has(key)), properties,
+        };
+      }) },
     },
   },
 });
 
-// A new topic defines its scope with the members that establish it. An episode
-// is summarized after all stages have contributed to its membership.
+// Both new episodes and new topics define their fixed scope from their initial members.
 export const MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA = Object.freeze({ ...MEMORY_STRUCTURE_OUTPUT_SCHEMA,
   properties: { proposals: { type: 'array',
     items: { anyOf: [createFields, attachFields].map(fields => {
       const properties = fields === createFields ? { ...fields,
-        content: { type: 'string', description: '新 topic 填一句话概括稳定主题与归属范围。新 episode 填空字符串。' },
+        content: { type: 'string', minLength: 1, description: '用一句话界定该分组的固定范围：episode 写明这是哪件具体事项及关键主体或对象，topic 写明稳定主题与归属领域。' },
       } : Object.fromEntries(Object.entries(fields).filter(([key]) => !['title', 'content'].includes(key)));
+      const optional = fields === createFields ? optionalCreateFields : optionalAttachFields;
       return { type: 'object', additionalProperties: false,
-        required: Object.keys(properties).filter(key => key !== 'content'), properties };
+        required: Object.keys(properties).filter(key => !optional.has(key)), properties };
     }) },
   } },
 });
@@ -232,19 +269,19 @@ export function parseStructureGeneration(value, { schema = MEMORY_STRUCTURE_OUTP
         onRejected({ index, error });
         return [];
       }
+      const subjectRole = clean(proposal.subjectRole);
       return [{
         operation: clean(proposal.operation),
         targetMemoryId: clean(proposal.targetMemoryId),
         kind: clean(proposal.kind),
         title: clean(proposal.title),
         content: typeof proposal.content === 'string' ? clean(proposal.content) : '',
-        subjectRole: clean(proposal.subjectRole) || "unknown",
-        subjectKey: clean(proposal.subjectKey),
+        ...(subjectRole ? { subjectRole, subjectKey: clean(proposal.subjectKey) } : {}),
         eventDate: clean(proposal.eventDate) || null,
         eventStart: clean(proposal.eventStart) || null,
         eventEnd: clean(proposal.eventEnd) || null,
         memberIds: Array.isArray(proposal.memberIds) ? proposal.memberIds.map(clean).filter(Boolean) : [],
-        actorRoles: Array.isArray(proposal.actorRoles) ? proposal.actorRoles : [],
+        ...(Array.isArray(proposal.actorRoles) ? { actorRoles: proposal.actorRoles } : {}),
         confidence: proposal.confidence,
         rationale: clean(proposal.rationale),
       }];

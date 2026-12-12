@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { detectTextLanguage } from '@suzu-memory/core';
 import { archiveChunkPolicyDefaults } from '@suzu-memory/ingestion';
 
+export { collectConversationEvidence } from './memory-evidence.mjs';
+export { answerWithMemoryTools } from './memory-tool-dialogue.mjs';
 export {
   createMemoryInterventionPolicy,
   MEMORY_INTERVENTION_SCHEMA,
@@ -296,6 +298,7 @@ export class ChatHostMemoryAdapter {
     this.sourceKind = clean(sourceKind) || "chat-host";
     this.interventionPolicy = normalizeInterventionPolicy(interventionPolicy);
     this.pendingSessionIds = new Set();
+    this.idleQueue = Promise.resolve();
   }
 
   async beforeReply({
@@ -544,48 +547,55 @@ export class ChatHostMemoryAdapter {
 
   }
 
-  async onIdle({ sessionId = "", processInputEvents = true, flush = false, ...options } = {}) {
-    const explicitSessionId = clean(sessionId);
-    const recovered = processInputEvents
-      ? await this.memory.recoverProcessingEvents({ now: options.now || new Date() })
-      : { recovered: 0, batches: [] };
-    const persistedSessionIds = processInputEvents && !explicitSessionId
-      ? await listPendingHostSessionIds(this.memory, { hostId: this.hostId })
-      : [];
-    const sessionIds = explicitSessionId
-      ? [explicitSessionId]
-      : [...new Set([...this.pendingSessionIds, ...persistedSessionIds])];
-    const reports = [];
-    for (const pendingSessionId of processInputEvents && sessionIds.length ? sessionIds : [""]) {
-      const ingestion = this.memory.defaults?.ingestion;
-      const chunkPolicy = { ...archiveChunkPolicyDefaults(ingestion), ...ingestion,
-        hostId: this.hostId, sessionId: pendingSessionId, flush };
-      try {
-        reports.push({ sessionId: pendingSessionId, result: await this.memory.runMaintenance({
-          ...options, processInputEvents: processInputEvents && Boolean(pendingSessionId), chunkPolicy,
-        }) });
-      } catch (error) {
-        const diagnostic = memoryFailureDiagnostic('idle-session-archive', error);
-        reports.push({ sessionId: pendingSessionId,
-          result: { status: 'failed', error: diagnostic, failures: [diagnostic] } });
-      }
-    }
-    const progress = await this.pendingWork();
-    if (progress?.pending.inputEvents === 0) this.pendingSessionIds.clear();
-    const failures = reports.flatMap(report => report.result.failures?.length
-      ? report.result.failures.map(failure => ({ ...failure, sessionId: report.sessionId }))
-      : ['failed', 'partial-failure', 'completed-with-failures', 'degraded'].includes(report.result.status)
-        ? [{ sessionId: report.sessionId, status: report.result.status, result: report.result }] : []);
-    return { status: failures.length
-      ? "completed-with-failures" : "completed",
-      input: reports.map(report => ({ sessionId: report.sessionId, status: report.result.status,
-        error: report.result.error || null, batches: report.result.semantic?.inputBatches || [] })),
-      maintenance: reports.at(-1)?.result, recovered, failures, progress };
+  onIdle(options = {}) {
+    const execute = () => runIdlePass(this, options);
+    const pending = this.idleQueue.then(execute, execute);
+    this.idleQueue = pending.catch(() => {});
+    return pending;
   }
 
   onSessionEnd(options = {}) {
     return this.onIdle({ ...options, flush: true });
   }
+}
+
+async function runIdlePass(adapter, { sessionId = "", processInputEvents = true, flush = false, ...options } = {}) {
+  const explicitSessionId = clean(sessionId);
+  const recovered = processInputEvents
+    ? await adapter.memory.recoverProcessingEvents({ now: options.now || new Date() })
+    : { recovered: 0, batches: [] };
+  const persistedSessionIds = processInputEvents && !explicitSessionId
+    ? await listPendingHostSessionIds(adapter.memory, { hostId: adapter.hostId })
+    : [];
+  const sessionIds = explicitSessionId
+    ? [explicitSessionId]
+    : [...new Set([...adapter.pendingSessionIds, ...persistedSessionIds])];
+  const reports = [];
+  for (const pendingSessionId of processInputEvents && sessionIds.length ? sessionIds : [""]) {
+    const ingestion = adapter.memory.defaults?.ingestion;
+    const chunkPolicy = { ...archiveChunkPolicyDefaults(ingestion), ...ingestion,
+      hostId: adapter.hostId, sessionId: pendingSessionId, flush };
+    try {
+      reports.push({ sessionId: pendingSessionId, result: await adapter.memory.runMaintenance({
+        ...options, processInputEvents: processInputEvents && Boolean(pendingSessionId), chunkPolicy,
+      }) });
+    } catch (error) {
+      const diagnostic = memoryFailureDiagnostic('idle-session-archive', error);
+      reports.push({ sessionId: pendingSessionId,
+        result: { status: 'failed', error: diagnostic, failures: [diagnostic] } });
+    }
+  }
+  const progress = await adapter.pendingWork();
+  if (progress?.pending.inputEvents === 0) adapter.pendingSessionIds.clear();
+  const failures = reports.flatMap(report => report.result.failures?.length
+    ? report.result.failures.map(failure => ({ ...failure, sessionId: report.sessionId }))
+    : ['failed', 'partial-failure', 'completed-with-failures', 'degraded'].includes(report.result.status)
+      ? [{ sessionId: report.sessionId, status: report.result.status, result: report.result }] : []);
+  return { status: failures.length
+    ? "completed-with-failures" : "completed",
+    input: reports.map(report => ({ sessionId: report.sessionId, status: report.result.status,
+      error: report.result.error || null, batches: report.result.semantic?.inputBatches || [] })),
+    maintenance: reports.at(-1)?.result, recovered, failures, progress };
 }
 
 export function createChatHostMemoryAdapter(options = {}) {

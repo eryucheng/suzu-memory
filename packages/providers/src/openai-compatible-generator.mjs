@@ -4,9 +4,24 @@ import { renderModelContract } from './model-contract.mjs';
 
 export const DEFAULT_GENERATION_MAX_OUTPUT_TOKENS = 32_768;
 
+function schemaDeclaresType(schema) {
+  if (!schema || typeof schema !== 'object') return false;
+  if (Object.hasOwn(schema.properties || {}, 'type')) return true;
+  if (Array.isArray(schema.required) && schema.required.includes('type')) return true;
+  return Array.isArray(schema.anyOf) && schema.anyOf.some(schemaDeclaresType);
+}
+
+function stripJsonObjectTypeEcho(output, request) {
+  if (!output || typeof output !== 'object' || Array.isArray(output) || output.type !== 'json_object') return output;
+  if (schemaDeclaresType(request?.modelSchema) || schemaDeclaresType(request?.schema)) return output;
+  const { type: ignored, ...rest } = output;
+  return rest;
+}
+
 function modelReceipt(request, information, output) {
+  const cleaned = stripJsonObjectTypeEcho(output, request);
   const { decodeOutput } = request;
-  const receipt = { ...information, output: decodeOutput ? decodeOutput(output, information.metadata.responseFormat) : output };
+  const receipt = { ...information, output: decodeOutput ? decodeOutput(cleaned, information.metadata.responseFormat) : cleaned };
   if (decodeOutput) Object.defineProperty(receipt, Symbol.for('@suzu-memory/decoded-model-output'), { value: decodeOutput });
   return receipt;
 }
@@ -161,8 +176,8 @@ export function createOpenAiCompatibleStructuredGenerator({
 
   const buildPayload = ({ input, modelInput, systemPrompt, promptLanguage, schema, modelSchema, maxOutputTokens: requestOutputLimit } = {}) => {
     const schemaInstruction = promptLanguage === 'en'
-      ? 'Return one JSON object matching Output. ? marks optional keys. Choose one alternative at |. Objects allow only listed keys unless ... is shown.'
-      : '按 Output 返回一个 JSON 对象。? 表示可选字段，| 分隔的形式选一种。对象按列出的字段填写，... 表示允许其他字段。';
+      ? 'Return one compact single-line JSON object matching Output without line breaks or indentation. ? marks optional keys. Choose one alternative at |. Objects allow only listed keys unless ... is shown.'
+      : '按 Output 返回一个单行紧凑 JSON 对象（不要换行和缩进空格）。? 表示可选字段，| 分隔的形式选一种。对象按列出的字段填写，... 表示允许其他字段。';
     const system = `${clean(systemPrompt)}\n\n${schemaInstruction}\n${renderModelContract(modelSchema ?? schema ?? {})}`;
     const content = String(modelInput ?? input ?? '');
     const maxTokens = boundedInteger(requestOutputLimit, outputLimit, 1, outputLimit);
@@ -172,7 +187,7 @@ export function createOpenAiCompatibleStructuredGenerator({
         response_format: { type: 'json_object' } };
   };
   const generate = async function generate(request = {}) {
-    const { signal, allowPartialOutput } = request;
+    const { signal } = request;
     const english = request.promptLanguage === 'en';
     const signals = [signal, getSignal?.()].filter(Boolean);
     const operationSignal = signals.length ? AbortSignal.any(signals) : undefined;
@@ -215,18 +230,39 @@ export function createOpenAiCompatibleStructuredGenerator({
     try {
       const content = completionContent(envelope, anthropicCompatible);
       if (['length', 'max_tokens'].includes(finishReason)) {
-        if (allowPartialOutput) {
-          let output;
-          try { output = parseJsonContent(content, english); }
-          catch { output = completedJsonFields(content); }
-          if (output) {
-            responseInfo.metadata.outputTruncated = true;
-            return modelReceipt(request, responseInfo, output);
+        responseInfo.metadata.outputTruncated = true;
+        let rawPartial = null;
+        try { rawPartial = parseJsonContent(content, english); }
+        catch { rawPartial = completedJsonFields(content); }
+        let partialOutput = null;
+        let partialDecodeError;
+        let partialDecoded = false;
+        if (rawPartial && typeof rawPartial === 'object' && !Array.isArray(rawPartial)) {
+          const cleaned = stripJsonObjectTypeEcho(rawPartial, request);
+          if (request.decodeOutput) {
+            try {
+              partialOutput = request.decodeOutput(cleaned, responseInfo.metadata.responseFormat);
+              partialDecoded = true;
+            } catch (decodeError) {
+              partialOutput = null;
+              partialDecodeError = decodeError;
+            }
+          } else {
+            partialOutput = cleaned;
           }
         }
-        throw Object.assign(new Error('Memory provider output reached the configured token limit.'), {
-          code: 'MAX_TOKENS', diagnostics: { kind: 'output-limit', finishReason, maxOutputTokens: payload.max_tokens },
+        const error = Object.assign(new Error('Memory provider output reached the configured token limit.'), {
+          code: 'MAX_TOKENS',
+          outputTruncated: true,
+          rawOutput: content,
+          partialOutput,
+          ...(partialDecodeError !== undefined && { partialDecodeError }),
+          diagnostics: { kind: 'output-limit', finishReason, maxOutputTokens: payload.max_tokens },
         });
+        if (partialDecoded) {
+          Object.defineProperty(error, Symbol.for('@suzu-memory/decoded-model-output'), { value: request.decodeOutput });
+        }
+        throw error;
       }
       return modelReceipt(request, responseInfo, parseJsonContent(content, english));
     } catch (error) {

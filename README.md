@@ -290,7 +290,8 @@ flowchart LR
   </picture>
 </p>
 
-- **按相关性挑选**：普通召回按综合相关性选择记忆与原话，不为摘要、状态或原话预留名额，合格候选不够时也不硬凑。命中一句原话时，可以补入同一段短问答。
+- **按相关性挑选与槽位配额**：普通召回按综合相关性排序，同时在 3 槽及以上自适应为提炼记忆保底、限制原始 `utterance` 与 `state-evidence-*` 占槽上限（Top-8 默认提炼记忆保底 6 槽、原始证据 `≤ 2` 槽，可通过 `minimumDistilledMemories` / `maximumRawEvidenceMemories` 显式覆盖；候选池无提炼记忆时自动回退不限，合格候选不够时也不硬凑）。同一轮次已命中或等待入选提炼记忆时不再重复占槽塞入该轮原话副本，同叙事簇及高相似同实体兄弟节点按边际衰减让出多余槽位；命中一句原话时，在配额与去重允许范围内可以补入同一段短问答。
+- **原始证据层级降权与前后文补全**：非助手原始证据（用户 `utterance`、`state-evidence-*`、`preference-evidence-*`）默认按 `rawEvidenceScoreMultiplier`（默认 `0.8`，范围 `0`–`1`，设为 `1` 关闭；续聊锚点与精确原话强词法命中免降权）降权；助手原始 `utterance` 默认按 `companionUtteranceScoreMultiplier`（默认 `0.65`，范围 `0`–`1`，设为 `1` 关闭）降权并在渲染中显式标注为助手当时猜测/建议（非用户确认事实）；本体无词法/BM25/独立实体命中、仅凭向量与 `followed_by` 邻居得分的 `utterance` 叠乘 `neighborBoostedUtteranceScoreMultiplier`（默认 `0.75`，设为 `1` 关闭），入选后自动双向补齐未入选的相邻上文与相邻下文。
 - **按需展开**：时间线、因果、当前状态、关系和反证类的查询，会沿关联补充事件上下文、原话和支持或反对证据。传入已有记忆的 ID 作为锚点，可以围绕它继续查。
 - **库大了也不慢**：有效记录达到 1000 条后，SQL 预筛只排除不可能命中的记录，不按初步排名截断，检索转到独立线程执行。向量按数据库修订号缓存，5 万条 1024 维向量约占 220 MiB，可以放进默认 256 MiB 的缓存预算。大库先读取筛选所需的字段，正文按需读取。
 
@@ -326,7 +327,7 @@ const { text } = await session.execute(JSON.parse(call.function.arguments));
 
 ## 整理、来源与可靠性
 
-- **攒够再整理**：对话先存在本地，正文累计到约 13,000 token 或 100 条完整消息再分批整理，不必每轮都调用模型。会话压缩或结束时，用 `flush` 处理不足一批的尾部。
+- **攒够再整理**：对话先存在本地，正文累计到约 8,000 token 或 100 条完整消息再分批整理，不必每轮都调用模型。会话压缩或结束时，用 `flush` 处理不足一批的尾部。
 - **带着上下文抽取**：每批附带前一轮和后一轮作参考，参考内容不会被重复归档。
 - **不静默截断**：模型输出被截断时，自动把批次缩小一半再处理，进度在重启后仍然保留。单条放不进请求的超长消息保留原文，交给审核处理。
 - **按范围检索**：宿主可以声明本次允许使用的来源范围，候选、向量和证据都在范围内校验。失效、撤回或尚未提交的来源不会混进结果。
@@ -492,12 +493,12 @@ node packages/evaluation/src/benchmark-cli.mjs --dataset ./examples/benchmark/da
 
 ## 数据库迁移与兼容性
 
-记忆库是单个 SQLite 文件，当前 schema 为 **v74**。打开时自动执行增量迁移，不需要手动操作。
+记忆库是单个 SQLite 文件，当前 schema 为 **v75**。打开时自动执行增量迁移，不需要手动操作。
 
-- **基线**：v1–v51 的历史迁移已压成一份基线 [`schema-baseline-v51.sql`](packages/core/src/schema-baseline-v51.sql)，新库直接从 v51 起步，增量迁移覆盖 **v52–v74**（[`schema-migrations-v52-74.mjs`](packages/core/src/schema-migrations-v52-74.mjs)）。
-- **可升级范围**：v51 至 v74 的库都能直接升级，包含 Suzu Lives 正式版 v0.6.3（schema v51）与 v0.6.4（schema v55）写出的库。
+- **基线**：v1–v51 的历史迁移已压成一份基线 [`schema-baseline-v51.sql`](packages/core/src/schema-baseline-v51.sql)，新库直接从 v51 起步，增量迁移覆盖 **v52–v75**（[`schema-migrations-v52-74.mjs`](packages/core/src/schema-migrations-v52-74.mjs)）。
+- **可升级范围**：v51 至 v75 的库都能直接升级，包含 Suzu Lives 正式版 v0.6.3（schema v51）与 v0.6.4（schema v55）写出的库。
 - **更早的库**：低于 v51 的库会在打开时以 `MEMORY_SCHEMA_TOO_OLD` 报错并保持原样。按报错提示，先备份整个目录（含 `-wal` / `-shm`），用支持该版本的历史 Memory 引擎把副本升级到 v51，再用当前版本打开。
-- **更新的库**：高于 v74 的库以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，需要使用更新的引擎。
+- **更新的库**：高于 v75 的库以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，需要使用更新的引擎。
 - **只读预览**：只读服务不迁移、不写入，旧版本库保持原状，适合查询与评测。
 
 ## 接入资料
@@ -505,7 +506,7 @@ node packages/evaluation/src/benchmark-cli.mjs --dataset ./examples/benchmark/da
 - **宿主接入**：[基础示例](examples/basic-host/basic-host.mjs)演示完整调用，[聊天宿主示例](examples/chat-host/chat-turn.mjs)演示轮次适配。
 - **事件与召回合同**：[Event 来源契约](docs/event-source-contracts.md)说明事件范围、Agent 经历、来源校验、检索选项与清理接口。
 - **时间召回**：[日期、模糊时间与排序窗口](docs/temporal-recall.md)说明时区、解析精度、窗口边界与时间权重。
-- **输入分批**：[内容长度、前后文与尾批处理](docs/input-batching.md)说明如何累计对话后分批抽取，以及压缩时的收尾调用。
+- **输入分批与结构整理**：[内容长度、前后文与尾批处理](docs/input-batching.md)说明如何累计对话后分批抽取，以及压缩时的收尾调用；[记忆整理与模型接入](docs/organization.md)说明归组、因果、事件延续与摘要的 Generator 合同。
 - **检索执行**：[线程、候选预筛与索引缓存](docs/retrieval-execution.md)说明执行选项、索引迁移与资源释放。
 - **检索工具**：[检索会话](packages/service/src/search-session.mjs)提供 `suzu_memory_search` 工具定义，以及单次回答内的调用上限、记忆去重与编号引用。
 - **服务能力**：[服务入口](packages/service/src/index.mjs)提供事件追加、维护、检索、审核、备份与恢复。

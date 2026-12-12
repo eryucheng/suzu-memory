@@ -19,6 +19,20 @@ export function eventCalendarRange(record) {
     ? range : null;
 }
 
+export function expectedCalendarDate(record) {
+  if (!sourceCalendarTimeKnown(record)) return '';
+  const date = String(record?.expectedDate ?? record?.metadata?.expectedDate ?? '').trim();
+  return isValidCalendarDate(date) ? date : '';
+}
+
+export function expectedCalendarRange(record) {
+  if (!sourceCalendarTimeKnown(record)) return null;
+  const range = record?.expectedTimeRange ?? record?.metadata?.expectedTimeRange;
+  if (!range || typeof range !== 'object') return null;
+  const { startDate, endDate } = range;
+  return isValidCalendarDate(startDate) && isValidCalendarDate(endDate) && startDate <= endDate ? range : null;
+}
+
 export function legacyGoalCalendarDate(record) {
   if ((record?.state_family ?? record?.stateFamily) !== 'goal') return '';
   if (record.event_date || record.eventDate || record.event_start || record.eventStart
@@ -37,6 +51,14 @@ export function modelCalendarFields(record, fields, sources = []) {
     ...Object.fromEntries(fields.flatMap(field => {
       if (field === 'eventTimeRange') {
         const range = eventCalendarRange(record);
+        return range ? [[field, range]] : [];
+      }
+      if (field === 'expectedDate') {
+        const date = expectedCalendarDate(record);
+        return date ? [[field, date]] : [];
+      }
+      if (field === 'expectedTimeRange') {
+        const range = expectedCalendarRange(record);
         return range ? [[field, range]] : [];
       }
       const eventField = ['eventDate', 'eventStart', 'eventEnd'].includes(field);
@@ -89,13 +111,21 @@ export function calendarDateKey(value, timeZone) {
 export function deriveEpisodeBoundary(members, timeZone) {
   const occurred = members.filter(memory => !['plan', 'open_loop'].includes(memory.kind));
   const evidence = (occurred.length ? occurred : members)
-    .map(memory => modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange']));
-  const dates = evidence.flatMap(({ eventDate, eventStart, eventEnd, eventTimeRange }) => {
+    .map(memory => modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange', 'expectedDate', 'expectedTimeRange']));
+  const collectDates = items => items
+    .map(value => calendarDateKey(value, timeZone)).filter(isValidCalendarDate).sort();
+  let dates = collectDates(evidence.flatMap(({ eventDate, eventStart, eventEnd, eventTimeRange }) => {
     const { startDate, endDate } = eventTimeRange ?? {};
     const hasRange = isValidCalendarDate(startDate) && isValidCalendarDate(endDate) && startDate <= endDate;
     return [eventDate, eventStart, eventEnd, ...(hasRange ? [startDate, endDate] : [])];
-  })
-    .map(value => calendarDateKey(value, timeZone)).filter(isValidCalendarDate).sort();
+  }));
+  if (!dates.length) {
+    dates = collectDates(evidence.flatMap(({ expectedDate, expectedTimeRange }) => {
+      const { startDate, endDate } = expectedTimeRange ?? {};
+      const hasRange = isValidCalendarDate(startDate) && isValidCalendarDate(endDate) && startDate <= endDate;
+      return [expectedDate, ...(hasRange ? [startDate, endDate] : [])];
+    }));
+  }
   const byInstant = (left, right) => Date.parse(left) - Date.parse(right);
   const exact = value => Number.isFinite(Date.parse(value));
   const starts = evidence.map(memory => memory.eventStart).filter(exact).sort(byInstant);

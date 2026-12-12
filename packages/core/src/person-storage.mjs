@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
+import { entityNameKey } from './entity-identity.mjs';
 import { memoryWorldScope, memoryWorldsCompatible, REAL_WORLD_COMPATIBLE_FRAMES } from './ontology.mjs';
 import { normalizePersonText, renderPersonText } from './person-text.mjs';
 
@@ -18,6 +19,14 @@ export function actorEntityId(agentId, role, key, world) {
   if (world && !personWorldCompatible(world, {})) identity.push(personWorldKey(world));
   const digest = createHash('sha256').update(identity.join('\u001f')).digest('hex').slice(0, 24);
   return 'actor-entity-' + digest;
+}
+
+export function unresolvedPersonEntityId(agentId, kind, name, world) {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([agentId, 'unresolved', kind, entityNameKey(name), personWorldKey(world)]))
+    .digest('hex')
+    .slice(0, 24);
+  return 'entity-' + digest;
 }
 
 export function personFactSourceVersion(source) {

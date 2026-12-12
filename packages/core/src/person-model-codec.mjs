@@ -184,7 +184,9 @@ export function memoryPersonText(repository, row, field) {
 }
 
 /** The same record material supplies request tables, output scopes and manual quote coordinates. */
-export function createMemoryPersonModel(repository, agentId, rows, { sourceView, at, sourceRows = [], language } = {}) {
+export function createMemoryPersonModel(repository, agentId, rows, {
+  sourceView, at, sourceRows = [], language, leadingMemoryCount, leadingSourceIds,
+} = {}) {
   const records = new Map(rows.map(row => {
     const world = row.reality === undefined && row.id ? repository.getMemory(row.id) || row : row;
     const texts = Object.fromEntries(['title', 'content'].filter(field => row[field] != null)
@@ -201,9 +203,32 @@ export function createMemoryPersonModel(repository, agentId, rows, { sourceView,
     const person = actor && boundActorEntity(repository, agentId, actor.actorRole, actor.actorKey, source);
     return person ? [[row.id, { world: person.metadata?.world || {}, entityIds: [person.id], texts: {} }]] : [];
   }));
-  const worlds = Map.groupBy([...records.values(), ...sources.values()], record => personWorldKey(record.world));
-  const group = (id, items) => ({ id, world: items[0]?.world, entityIds: items.flatMap(item => item.entityIds),
-    texts: items.flatMap(item => Object.values(item.texts)) });
+  let orderedItems;
+  if (leadingMemoryCount != null || leadingSourceIds) {
+    const allRecords = [...records.values()];
+    const split = leadingMemoryCount != null ? Math.max(0, Math.min(allRecords.length, leadingMemoryCount)) : allRecords.length;
+    const leadingRecords = allRecords.slice(0, split);
+    const trailingRecords = allRecords.slice(split);
+    const leadingSources = [];
+    const trailingSources = [];
+    for (const [id, entry] of sources) {
+      if (leadingSourceIds?.has(id)) leadingSources.push(entry);
+      else trailingSources.push(entry);
+    }
+    orderedItems = [...leadingRecords, ...leadingSources, ...trailingRecords, ...trailingSources];
+  } else {
+    orderedItems = [...records.values(), ...sources.values()];
+  }
+  const worlds = Map.groupBy(orderedItems, record => personWorldKey(record.world));
+  const group = (id, items) => ({
+    id,
+    world: items[0]?.world,
+    entityIds: items.flatMap(item => [
+      ...item.entityIds,
+      ...Object.values(item.texts).flatMap(personTextEntityIds),
+    ]),
+    texts: items.flatMap(item => Object.values(item.texts)),
+  });
   const model = createPersonModelCodec({ repository, agentId, sourceView, at, language,
     groups: [...worlds].map(([id, items]) => group(id, items)) });
   const scopes = [...worlds.keys()].map(id => model.forGroup(id));

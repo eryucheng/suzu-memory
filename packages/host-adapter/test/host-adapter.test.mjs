@@ -813,3 +813,115 @@ test("idle reports a rejected maintenance call and forwards the lane to later se
   assert.deepEqual(completed.failures.map((item) => item.sessionId), ["temporarily-failing-session"]);
   assert.deepEqual(attempts, [["embedding", "temporarily-failing-session"], ["embedding", "healthy-session"]]);
 });
+
+test("B06: overlapping onIdle and onSessionEnd serialize in-process without skipping processing chunks or losing prior context", async () => {
+  const dataRoot = temporaryDirectory();
+  const service = closeAfterTests(createMemoryService({
+    dataRoot,
+    agentId: IDENTITY.spaceId,
+    defaults: {
+      primaryUserId: IDENTITY.primaryUserId,
+      userName: IDENTITY.primaryUserName,
+      companionId: IDENTITY.companionId,
+      memoryOwner: IDENTITY.companionName,
+      ingestion: { maximumCoreMessages: 2 },
+    },
+  }));
+  service.initialize();
+  const adapter = createChatHostMemoryAdapter({ memory: service, hostId: "codex", identity: IDENTITY });
+  const sessionId = "serialized-session";
+
+  await adapter.afterReply({
+    sessionId,
+    turnId: "turn-1",
+    userMessage: { text: "我买了去杭州的火车票。", occurredAt: "2026-08-05T01:00:00.000Z" },
+    assistantMessage: { text: "周几出发呀？", occurredAt: "2026-08-05T01:00:01.000Z" },
+  });
+  await adapter.afterReply({
+    sessionId,
+    turnId: "turn-2",
+    userMessage: { text: "这周五上午九点出发。", occurredAt: "2026-08-05T01:01:00.000Z" },
+    assistantMessage: { text: "记下来了。", occurredAt: "2026-08-05T01:01:01.000Z" },
+  });
+
+  let releaseFirstChunk;
+  let firstChunkStarted;
+  const firstStartedPromise = new Promise(resolve => { firstChunkStarted = resolve; });
+  const firstGate = new Promise(resolve => { releaseFirstChunk = resolve; });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const seenInputs = [];
+  const generator = async request => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    seenInputs.push(request.input);
+    if (seenInputs.length === 1) {
+      firstChunkStarted();
+      await firstGate;
+    }
+    inFlight -= 1;
+    return { output: { memories: [] } };
+  };
+
+  // Start idle archival (processes turn-1 while leaving turn-2 pending due to maximumInputBatches=1).
+  const idlePromise = adapter.onIdle({
+    sessionId,
+    maximumInputBatches: 1,
+    generator,
+    structureGenerator: null,
+  });
+  await firstStartedPromise;
+
+  // While turn-1 is still processing, turn-3 arrives and onSessionEnd() is invoked concurrently.
+  await adapter.afterReply({
+    sessionId,
+    turnId: "turn-3",
+    userMessage: { text: "到了那边准备先去西湖边走走。", occurredAt: "2026-08-05T01:02:00.000Z" },
+    assistantMessage: { text: "西湖清晨很舒服。", occurredAt: "2026-08-05T01:02:01.000Z" },
+  });
+  const sessionEndPromise = adapter.onSessionEnd({
+    sessionId,
+    maximumInputBatches: 5,
+    generator,
+    structureGenerator: null,
+  });
+
+  // Give queued microtasks a chance to run; onSessionEnd must wait instead of running concurrently.
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(seenInputs.length, 1);
+  assert.equal(maxInFlight, 1);
+
+  releaseFirstChunk();
+  const [idleResult, endResult] = await Promise.all([idlePromise, sessionEndPromise]);
+
+  assert.equal(idleResult.status, "completed");
+  assert.equal(endResult.status, "completed");
+  assert.equal(maxInFlight, 1);
+  assert.equal(seenInputs.length, 3);
+  assert.match(seenInputs[0], /去杭州的火车票/u);
+  assert.match(seenInputs[1], /【只读的前文衔接】[\s\S]*去杭州的火车票[\s\S]*【待提取记忆的对话正文】[\s\S]*周五上午九点/u);
+  assert.match(seenInputs[2], /【只读的前文衔接】[\s\S]*周五上午九点[\s\S]*【待提取记忆的对话正文】[\s\S]*西湖边走走/u);
+
+  const pending = service.listInputEvents({ statuses: ["pending"], hostId: "codex", sessionId });
+  const archived = service.listInputEvents({ statuses: ["archived"], hostId: "codex", sessionId });
+  assert.equal(pending.total, 0);
+  assert.equal(archived.total, 6);
+});
+
+test("B06: a failed onIdle pass rejects its caller without poisoning queued onSessionEnd calls", async () => {
+  const memory = fakeMemory();
+  let calls = 0;
+  memory.recoverProcessingEvents = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("transient recover failure");
+    return { recovered: 0, batches: [] };
+  };
+  const adapter = createChatHostMemoryAdapter({ memory, hostId: "codex", identity: IDENTITY });
+  const first = adapter.onIdle({ sessionId: "s1" });
+  const second = adapter.onSessionEnd({ sessionId: "s1" });
+  await assert.rejects(first, /transient recover failure/u);
+  const completed = await second;
+  assert.equal(completed.status, "completed");
+  assert.equal(calls, 2);
+});

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { actorEntityId, boundActorEntity, entityNameKey, entityNameKeys, memoryWorldScope, memoryWorldsCompatible,
-  normalizedEntityName, personEntity, personWorldKey } from '@suzu-memory/core';
+import { actorEntityId, boundActorEntity, entityNameKey, entityNameKeys, executionEventSourceView, isDisplayLabel, memoryWorldScope, memoryWorldsCompatible,
+  normalizedEntityName, personEntity, personWorldKey, worldActorIdentity } from '@suzu-memory/core';
 import { anchorExtractionPerson } from './person-model.mjs';
 
 const personal = new Set(['user', 'agent', 'other']);
@@ -40,6 +40,33 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     entityScopes: candidates.map(candidate => candidate.entityScope).filter(Boolean) }) : [];
   const nonPersonBindings = new Map(persisted.map(({ scope, ref, entity }) => [scope + ':' + ref, entity]));
   const actors = new Map(), usedByScope = new Map(), declarationsByScope = new Map();
+  const sessionPeople = new Map();
+  const sourceView = executionEventSourceView(repository, agentId);
+  const mergePersonAliases = (existing, aliases) => {
+    if (!existing || unresolved(existing) || !Array.isArray(aliases) || !aliases.length) return existing;
+    const existingKeys = new Set(entityNameKeys(existing));
+    const existingIdKey = entityNameKey(existing.id);
+    const newAliases = [];
+    for (const alias of aliases) {
+      const key = entityNameKey(alias);
+      if (!key || key === existingIdKey || !isDisplayLabel(key) || existingKeys.has(key)) continue;
+      existingKeys.add(key);
+      newAliases.push(alias);
+    }
+    if (!newAliases.length) return existing;
+    const worldActor = worldActorIdentity(existing);
+    if (worldActor && ['user', 'agent'].includes(worldActor.role)) return existing;
+    if (repository.listActorEntityBindings(agentId, { entityId: existing.id })
+      .some(binding => ['user', 'agent'].includes(binding.actor_role))) return existing;
+    return repository.upsertEntity({
+      id: existing.id,
+      agentId,
+      kind: existing.kind,
+      canonicalName: existing.canonical_name,
+      aliases: newAliases,
+      metadata: existing.metadata,
+    });
+  };
   const actorKey = (role, key) => role + '\u001f' + key;
   const byActor = new Map(participants.map(person => [actorKey(person.actorRole, person.actorKey), person]));
   const actorsByWorld = new Map();
@@ -52,11 +79,13 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     if (!usedByScope.has(binding.scope)) usedByScope.set(binding.scope, new Set());
     usedByScope.get(binding.scope).add(binding.entity.id);
   }
-  const actorEntity = (role, key, name, world) => {
+  const actorEntity = (role, key, name, world, candidateWorld = null) => {
     if (!personal.has(role) || !key || !name) return null;
     const participant = byActor.get(actorKey(role, key));
     const scope = participant && world;
-    const cacheKey = JSON.stringify([role, key, scope && personWorldKey(scope)]);
+    const unresolvedPerson = !scope && role === 'other' && key.startsWith('unresolved-person-');
+    const unresolvedWorld = unresolvedPerson ? (candidateWorld || world || {}) : null;
+    const cacheKey = JSON.stringify([role, key, scope ? personWorldKey(scope) : unresolvedWorld ? personWorldKey(unresolvedWorld) : null]);
     if (!actors.has(cacheKey)) {
       const displayName = participant?.name || name;
       let entity;
@@ -69,6 +98,18 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
           metadata: { actorRole: role, actorKey: key, world: scope },
         });
         if (existing && entity !== existing) repository.queuePersonProjection({ agentId, entityId: entity.id });
+      } else if (unresolvedPerson) {
+        entity = repository.ensureActorEntity({
+          agentId,
+          actorRole: role,
+          actorKey: key,
+          displayName,
+          provenance: 'extraction-reference',
+          world: unresolvedWorld,
+          sourceView,
+          sessionEntityIds: [...sessionPeople.keys()],
+        }).entity;
+        sessionPeople.set(entity.id, entity);
       } else {
         entity = repository.ensureActorEntity({ agentId, actorRole: role, actorKey: key,
           displayName, provenance: 'extraction-reference' }).entity;
@@ -79,11 +120,12 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
   };
   return (candidate, world) => {
     const namespace = JSON.stringify([batchId, candidate.entityScope || '', world]);
-    const refs = new Map(), mentionBindings = [];
+    const refs = new Map(), mentionBindings = [], remappedEntityIds = new Map();
     if (!usedByScope.has(namespace)) usedByScope.set(namespace, new Set());
     const reserved = usedByScope.get(namespace);
     const nonPersonRefs = {};
     const messages = candidate.sourceRefs.map(ref => sourceByRef.get(ref)?.message).filter(Boolean);
+    const windowMessages = [...sourceByRef.values()].map(item => item?.message).filter(Boolean);
     const worldKey = personWorldKey(world);
     const actorWorld = worldKey !== realWorldKey && messages.some(message => personWorldKey(message) === worldKey)
       ? memoryWorldScope(world) : null;
@@ -91,12 +133,47 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
       let entity;
       if (personalMention(mention)) {
         if (!mention.entityId) mention = anchorExtractionPerson(mention, {
-          candidate, sources: messages, findMessage: ref => sourceByRef.get(ref)?.message, agentId,
+          candidate, sources: messages, findMessage: ref => sourceByRef.get(ref)?.message, agentId, windowMessages,
         });
         entity = personEntity(repository, agentId, mention.entityId, world);
+        if (entity) {
+          entity = mergePersonAliases(entity, [mention.name, ...(mention.aliases || [])]);
+          sessionPeople.set(entity.id, entity);
+        }
+        if (!entity && !mention.known && !mention.distinctNamesake) {
+          const excludeEntityIds = [...refs.values()].map(item => item.id);
+          const reusable = repository.findReusablePersonEntity({
+            agentId,
+            kind: mention.kind,
+            name: mention.name,
+            aliases: mention.aliases,
+            world,
+            excludeEntityIds,
+            sourceView,
+            sessionEntityIds: [...sessionPeople.keys()],
+          });
+          if (reusable.status === 'unique' && reusable.entity) {
+            const existing = mergePersonAliases(reusable.entity, [mention.name, ...(mention.aliases || [])]);
+            if (existing.id !== mention.entityId) remappedEntityIds.set(mention.entityId, existing.id);
+            entity = existing;
+            sessionPeople.set(entity.id, entity);
+          } else if (reusable.status === 'ambiguous') {
+            const placeholder = repository.ensureUnresolvedPersonEntity({
+              agentId,
+              kind: mention.kind,
+              name: reusable.matchedName || mention.name,
+              world,
+              existingPlaceholder: reusable.unresolvedEntity,
+            }).entity;
+            if (placeholder.id !== mention.entityId) remappedEntityIds.set(mention.entityId, placeholder.id);
+            entity = placeholder;
+            sessionPeople.set(entity.id, entity);
+          }
+        }
         if (!entity && !mention.known) {
           entity = repository.upsertEntity({ id: mention.entityId, agentId, kind: mention.kind, canonicalName: mention.name,
-            metadata: { world }, aliases: mention.aliases });
+            metadata: { world, ...(mention.distinctNamesake && { distinctNamesake: true }) }, aliases: mention.aliases });
+          sessionPeople.set(entity.id, entity);
         }
         if (!entity) throw new RangeError('Person declaration is outside the evidence world.');
         mentionBindings.push({ entityId: entity.id, sourceRef: mention.evidence?.sourceRef });
@@ -145,8 +222,13 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
           displayName: name, provenance: 'extraction-entity-reference' });
         return { role: 'other', key: actorKey, entity: declared };
       }
-      const entity = sourcePeople.get(entityId) || actorEntity(role, key, name, actorWorld);
-      if (entity) linked.add(entity.id);
+      const entity = sourcePeople.get(entityId) || actorEntity(role, key, name, actorWorld, world);
+      if (entity) {
+        linked.add(entity.id);
+        if (role === 'other' && typeof key === 'string' && key.startsWith('unresolved-person-') && name) {
+          mentionBindings.push({ entityId: entity.id, labels: [name] });
+        }
+      }
       return { role, key, entity };
     }
     const subject = bindPerson(candidate.subjectRole, candidate.subjectKey, candidate.subjectName, candidate.subjectEntityRef, candidate.subjectEntityId);
@@ -171,7 +253,41 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
         stateTarget[prefix + 'Key'] = fixed.key;
       }
     }
-    for (const { entity_id: id } of Object.values(candidate.personSpans || {}).flat()) {
+    const remapEntityId = id => remappedEntityIds.get(id) || id;
+    const remapSpans = spans => Array.isArray(spans)
+      ? spans.map(span => ({ ...span, entity_id: remapEntityId(span.entity_id) }))
+      : spans;
+    let personSpans = candidate.personSpans;
+    let relationshipJudgment = candidate.relationshipJudgment;
+    if (remappedEntityIds.size) {
+      if (personSpans) {
+        personSpans = Object.fromEntries(
+          Object.entries(personSpans).map(([field, spans]) => [field, remapSpans(spans)]),
+        );
+      }
+      if (relationshipJudgment) {
+        relationshipJudgment = {
+          ...relationshipJudgment,
+          ...(relationshipJudgment.valuePersonSpans && { valuePersonSpans: remapSpans(relationshipJudgment.valuePersonSpans) }),
+          ...(relationshipJudgment.scopePersonSpans && { scopePersonSpans: remapSpans(relationshipJudgment.scopePersonSpans) }),
+          ...(relationshipJudgment.samePerson && {
+            samePerson: {
+              ...relationshipJudgment.samePerson,
+              person: remapEntityId(relationshipJudgment.samePerson.person),
+              anchors: Array.isArray(relationshipJudgment.samePerson.anchors)
+                ? relationshipJudgment.samePerson.anchors.map(anchor => ({ ...anchor, person: remapEntityId(anchor.person) }))
+                : relationshipJudgment.samePerson.anchors,
+            },
+          }),
+        };
+      }
+    }
+    const allSpans = [
+      ...Object.values(personSpans || {}).flat(),
+      ...(relationshipJudgment?.valuePersonSpans || []),
+      ...(relationshipJudgment?.scopePersonSpans || []),
+    ];
+    for (const { entity_id: id } of allSpans) {
       let entity = personEntity(repository, agentId, id, world);
       if (!entity) {
         const key = personWorldKey(actorWorld || {});
@@ -187,7 +303,10 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
       if (!entity) throw new RangeError('Person reference is outside the evidence world.');
     }
     const { subjectEntityRef, entityMentions, ...stored } = candidate;
-    return { ...stored, subjectRole: subject.role, subjectKey: subject.key,
+    return { ...stored,
+      ...(personSpans !== undefined && { personSpans }),
+      ...(relationshipJudgment !== undefined && { relationshipJudgment }),
+      subjectRole: subject.role, subjectKey: subject.key,
       ...(subject.entity && { subjectEntityId: subject.entity.id }), actorRoles,
       ...(stateTarget && { stateTarget }), entityIds: [...linked], entityMentionEvidence: mentionBindings,
       ...(Object.keys(nonPersonRefs).length && { entityBindingScope: namespace, entityBindings: nonPersonRefs }) };

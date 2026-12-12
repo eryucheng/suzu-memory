@@ -36,11 +36,16 @@ export function enforceRelationCandidatePolicy(candidate, snapshot, {
     throw new OrganizationCandidateError('Relation endpoints must belong to compatible worlds.');
   }
   const availableSourceIds = new Set(snapshot.sourceRecords.map((source) => source.id));
-  const evidenceSourceIds = [...new Set(
+  const fromAvailable = [...new Set((Array.isArray(from.sourceIds) ? from.sourceIds : []).map(clean).filter(id => availableSourceIds.has(id)))];
+  const toAvailable = [...new Set((Array.isArray(to.sourceIds) ? to.sourceIds : []).map(clean).filter(id => availableSourceIds.has(id)))];
+  let evidenceSourceIds = [...new Set(
     (Array.isArray(candidate?.evidenceSourceIds) ? candidate.evidenceSourceIds : [])
       .map(clean)
       .filter(Boolean),
   )];
+  if (!evidenceSourceIds.length && fromAvailable.length === 1 && toAvailable.length === 1) {
+    evidenceSourceIds = [...new Set([...fromAvailable, ...toAvailable])];
+  }
   if (!evidenceSourceIds.length
     || evidenceSourceIds.some((sourceId) => !availableSourceIds.has(sourceId))) {
     throw new OrganizationCandidateError("Relation evidence must come from the bounded source records.");

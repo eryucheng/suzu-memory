@@ -147,7 +147,7 @@ test('English benchmark preparation and answering send no Chinese instructions o
         const material = JSON.parse(input);
         const [firstMemberId, secondMemberId] = material.memories.filter(row => row.kind === 'event').map(row => row.id);
         output = { structure: { creations: firstMemberId && secondMemberId ? [{ kind: 'episode',
-          title: 'Cedar picnic preparation', content: '', firstMemberId, secondMemberId, additionalMemberIds: [],
+          title: 'Cedar picnic preparation', content: 'Avery’s preparation for the cedar picnic.', firstMemberId, secondMemberId, additionalMemberIds: [],
           confidence: 0.98, rationale: 'Both actions prepared the same picnic.', subjectRole: 'user', subjectKey: 'avery', actorRoles: [] }] : [], attachments: [] },
         relations: { proposals: [] }, continuity: { matches: [] } };
       } else if (fields.has('results') && system.includes('validationError')) {
@@ -177,15 +177,16 @@ test('English benchmark preparation and answering send no Chinese instructions o
     } });
   assert.deepEqual(violations, []);
   assert.equal(result.summary.correct, 1, JSON.stringify(result.rows.map(row => row.failure)));
-  for (const phase of ['extraction', 'repair', 'state', 'organization', 'summary', 'embedding', 'answer']) {
+  for (const phase of ['extraction', 'repair', 'state', 'organization', 'embedding', 'answer']) {
     assert.ok(calls.includes(phase), `Missing provider request for ${phase}: ${calls.join(', ')}`);
   }
+  assert.ok(!calls.includes('summary'), `Fixed-scope episode creation must not send summary request: ${calls.join(', ')}`);
   assert.ok(result.rows[0].retrievals.some(page => page.records.some(record => record.text.includes('cedar picnic'))));
   const reader = createMemoryServiceFromConfig(benchmarkConfig, { overrides: {
     dataRoot: path.join(root, 'run', 'samples', sha(sample.id), 'memory'), agentId: 'benchmark', readOnly: true } });
   try {
     const { items } = reader.listMemories({ kinds: ['episode'] });
-    assert.ok(items.some(memory => memory.content === 'Avery bought apples and booked the shelter for the cedar picnic.'));
+    assert.ok(items.some(memory => memory.content === 'Avery’s preparation for the cedar picnic.'));
     const [{ traceId }] = result.rows[0].retrievals;
     assert.ok(traceId);
     const trace = reader.withRepository(repository => repository.getRetrievalTrace(reader.agentId, traceId));

@@ -2,6 +2,30 @@ import { createHash } from 'node:crypto';
 const clean = value => String(value ?? '').trim();
 export const extractionParticipantNameKey = value => clean(value).normalize('NFKC').toLowerCase().replace(/’/gu, "'");
 
+export function scanExtractionWireReferences(value) {
+  if (typeof value !== 'string' || !value.includes('⟦')) return [];
+  const refs = [];
+  for (let cursor = 0; cursor < value.length;) {
+    const char = value[cursor];
+    if (char === '\\' && (value[cursor + 1] === '\\' || value[cursor + 1] === '⟦' || value[cursor + 1] === '⟧')) {
+      cursor += 2;
+      continue;
+    }
+    const prefix = value[cursor + 1];
+    if (char === '⟦' && (prefix === 'P' || prefix === 'E') && value[cursor + 2] >= '0' && value[cursor + 2] <= '9') {
+      let end = cursor + 3;
+      while (value[end] >= '0' && value[end] <= '9') end++;
+      if (value[end] === '⟧') {
+        refs.push(value.slice(cursor + 1, end));
+        cursor = end + 1;
+        continue;
+      }
+    }
+    cursor++;
+  }
+  return refs;
+}
+
 /** Host identities, not conversational guesses. Product inputs never add an
  * absent primary user; legacy two-party inputs retain their declared actors. */
 export function collectExtractionActors(messages, identity = {}) {
@@ -68,32 +92,47 @@ export function resolveExtractionActor({ ref, role, key, name, status }, identit
       ? 'Unknown person reference. Use this request’s people table.' : '未知人物引用。请使用该请求的 people 表。');
     return identity.personModel.actor(ref);
   }
-  if (role === 'world' || role === 'unknown') return { role, key: '', name: clean(name), status: 'scope' };
+  let resolvedName = clean(name);
+  const wireRefs = scanExtractionWireReferences(resolvedName);
+  if (wireRefs.length) {
+    if (!identity.personModel?.decodeReadableText || wireRefs.some(token => !token.startsWith('P'))) {
+      throw new RangeError(identity.promptLanguage === 'en'
+        ? `Unresolved placeholder in person name: ⟦${wireRefs[0]}⟧.`
+        : `人物名称包含无法解码的占位符：⟦${wireRefs[0]}⟧。`);
+    }
+    resolvedName = clean(identity.personModel.decodeReadableText(resolvedName).text);
+    if (!resolvedName || scanExtractionWireReferences(resolvedName).length) {
+      throw new RangeError(identity.promptLanguage === 'en'
+        ? `Unresolved placeholder in person name: ⟦${wireRefs[0]}⟧.`
+        : `人物名称包含无法解码的占位符：⟦${wireRefs[0]}⟧。`);
+    }
+  }
+  if (role === 'world' || role === 'unknown') return { role, key: '', name: resolvedName, status: 'scope' };
   if (role === 'shared') return { role, key: clean(key) || (!identity.eventSourceIdentity && identity.primaryUserId
-    ? `shared:${identity.companionId || identity.agentId}:${identity.primaryUserId}` : ''), name: clean(name), status: 'scope' };
+    ? `shared:${identity.companionId || identity.agentId}:${identity.primaryUserId}` : ''), name: resolvedName, status: 'scope' };
   if (clean(key)) {
     const known = participants.find(person => person.actorRole === role && person.actorKey === key);
     const provisional = role === 'other' && (/^(?:unresolved-person-|entity:)/u.test(key));
-    if (identity.eventSourceIdentity && !known && !provisional) return { role, key: '', name: clean(name), status: 'conflict' };
-    return { role, key: clean(key), name: clean(name) || known?.name || '', status: status || 'bound' };
+    if (identity.eventSourceIdentity && !known && !provisional) return { role, key: '', name: resolvedName, status: 'conflict' };
+    return { role, key: clean(key), name: resolvedName || known?.name || '', status: status || 'bound' };
   }
-  if (status === 'entity') return { role: role || 'other', key: '', name: clean(name), status };
-  if (status === 'ambiguous' || status === 'conflict') return { role: role || 'other', key: '', name: clean(name), status };
+  if (status === 'entity') return { role: role || 'other', key: '', name: resolvedName, status };
+  if (status === 'ambiguous' || status === 'conflict') return { role: role || 'other', key: '', name: resolvedName, status };
   if (status !== 'unresolved') {
-    const resolved = resolveExtractionParticipant(name, participants);
+    const resolved = resolveExtractionParticipant(resolvedName, participants);
     if (resolved.status === 'known') {
       const person = resolved.participant;
       return role && role !== person.actorRole
-        ? { role, key: '', name: clean(name), status: 'conflict' }
-        : { role: person.actorRole, key: person.actorKey, name: clean(name) || person.name, status: 'bound' };
+        ? { role, key: '', name: resolvedName, status: 'conflict' }
+        : { role: person.actorRole, key: person.actorKey, name: resolvedName || person.name, status: 'bound' };
     }
-    if (resolved.status === 'ambiguous') return { role: role || 'other', key: '', name: clean(name), status: 'ambiguous' };
+    if (resolved.status === 'ambiguous') return { role: role || 'other', key: '', name: resolvedName, status: 'ambiguous' };
   }
   const selectedRole = role || 'other';
   if (!identity.eventSourceIdentity && ['user', 'agent'].includes(selectedRole)) {
-    return { role: selectedRole, key: clean(selectedRole === 'user' ? identity.primaryUserId ?? 'user' : identity.companionId || identity.agentId), name: clean(name), status: 'bound' };
+    return { role: selectedRole, key: clean(selectedRole === 'user' ? identity.primaryUserId ?? 'user' : identity.companionId || identity.agentId), name: resolvedName, status: 'bound' };
   }
-  const actorKey = selectedRole === 'other' && clean(name) && identity.unresolvedActorScope
-    ? 'unresolved-person-' + createHash('sha256').update([identity.agentId, identity.unresolvedActorScope, extractionParticipantNameKey(name)].map(clean).join('\u001f')).digest('hex').slice(0, 24) : '';
-  return { role: selectedRole, key: actorKey, name: clean(name), status: 'unresolved' };
+  const actorKey = selectedRole === 'other' && resolvedName && identity.unresolvedActorScope
+    ? 'unresolved-person-' + createHash('sha256').update([identity.agentId, identity.unresolvedActorScope, extractionParticipantNameKey(resolvedName)].map(clean).join('\u001f')).digest('hex').slice(0, 24) : '';
+  return { role: selectedRole, key: actorKey, name: resolvedName, status: 'unresolved' };
 }

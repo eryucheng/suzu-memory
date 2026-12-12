@@ -45,7 +45,7 @@ function selectAccumulatedStructureTasks({ repository, agentId, now, flushStruct
     WHERE agent_id = ? AND task_type = 'structure-proposal' AND attempt_count < max_attempts
       AND available_at <= ? AND (status = 'pending'
         OR (status = 'running' AND lease_expires_at <= ?)) LIMIT 1`).get(agentId, now, now)) {
-    return { taskIds: [], eligible: new Map(), pendingMemoryCount: 0, accumulatingTaskCount: 0 };
+    return { taskIds: [], emptyTaskIds: [], eligible: new Map(), pendingMemoryCount: 0, accumulatingTaskCount: 0 };
   }
   const sourceView = executionEventSourceView(repository, agentId);
   const queued = [];
@@ -90,7 +90,7 @@ function selectAccumulatedStructureTasks({ repository, agentId, now, flushStruct
     // surviving owners must still be able to settle their shared checkpoint.
     const batch = { ...frozen.result.structureBatch,
       taskIds: frozen.result.structureBatch.taskIds.filter(id => availableTaskIds.has(id)) };
-    return { taskIds: batch.taskIds, batch, pendingMemoryCount: 0, accumulatingTaskCount: 0 };
+    return { taskIds: batch.taskIds, emptyTaskIds: [], batch, pendingMemoryCount: 0, accumulatingTaskCount: 0 };
   }
   // A waiting/in-flight batch owns these memory versions until it is settled.
   const reserved = new Set(queued.flatMap(task => task.result?.structureBatch?.memoryVersions || []).map(versionKey));
@@ -109,48 +109,47 @@ function selectAccumulatedStructureTasks({ repository, agentId, now, flushStruct
     group.push(task);
     groups.set(key, group);
   }
-  let selected = empty.slice(0, 100);
+  let selected = [];
   let newMemoryPlan;
   let pendingMemoryCount = 0;
   let accumulatingTaskCount = 0;
-  if (!selected.length) {
-    for (const group of groups.values()) {
-      const memoryIds = unique(group.flatMap(task => task.payload.memoryIds || []).filter(id => eligible.has(id)));
-      pendingMemoryCount += memoryIds.length;
-      if (group[0].attempt_count > 0) {
-        // Older retries without a checkpoint still own their original tasks.
-        if (!selected.length) selected = group;
-        continue;
-      }
-      const planOptions = { repository, agentId, memoryIds, generator, embeddingModel, flush: flushStructure };
-      const cacheable = inspect && !sourceView && !repository.transactionDepth;
-      const observer = cacheable ? structurePlanObserver?.() : null;
-      const owner = cacheable ? observer || repository.database : null;
-      // data_version is meaningful across reads of the same observer, even as
-      // each status request opens a new read-only repository.
-      const revision = observer ? () => observer.prepare('PRAGMA data_version').get().data_version
-        : () => repository.mutationVersion;
-      const version = owner && revision();
-      const key = owner && JSON.stringify([version, agentId, repository.timeZone, embeddingModel, flushStructure,
-        generator?.contextTokenLimit, generator?.maximumContextTokens, generator?.outputTokenLimit,
-        memoryIds.map(id => [id, fingerprints.get(id)])]);
-      const previous = owner && progressPlans.get(owner);
-      const cached = previous && previous.key === key && previous.generator === generator
-        && previous.measureInputTokens === generator?.measureInputTokens;
-      const plan = cached ? previous.plan : planNewMemoryGroups(planOptions);
-      if (owner && !cached && revision() === version) {
-        progressPlans.set(owner, { key, generator, measureInputTokens: generator?.measureInputTokens, plan });
-      }
-      const readyIds = new Set(plan.groups.flatMap(part => part.memoryIds));
-      const readyTasks = group.filter(task => task.payload.memoryIds.some(id => readyIds.has(id)));
-      accumulatingTaskCount += group.length - readyTasks.length;
-      if (!selected.length && readyTasks.length) {
-        selected = readyTasks;
-        newMemoryPlan = plan;
-      }
+  for (const group of groups.values()) {
+    const memoryIds = unique(group.flatMap(task => task.payload.memoryIds || []).filter(id => eligible.has(id)));
+    pendingMemoryCount += memoryIds.length;
+    if (group[0].attempt_count > 0) {
+      // Older retries without a checkpoint still own their original tasks.
+      if (!selected.length) selected = group;
+      continue;
+    }
+    const planOptions = { repository, agentId, memoryIds, generator, embeddingModel, flush: flushStructure };
+    const cacheable = inspect && !sourceView && !repository.transactionDepth;
+    const observer = cacheable ? structurePlanObserver?.() : null;
+    const owner = cacheable ? observer || repository.database : null;
+    // data_version is meaningful across reads of the same observer, even as
+    // each status request opens a new read-only repository.
+    const revision = observer ? () => observer.prepare('PRAGMA data_version').get().data_version
+      : () => repository.mutationVersion;
+    const version = owner && revision();
+    const key = owner && JSON.stringify([version, agentId, repository.timeZone, embeddingModel, flushStructure,
+      generator?.contextTokenLimit, generator?.maximumContextTokens, generator?.outputTokenLimit,
+      memoryIds.map(id => [id, fingerprints.get(id)])]);
+    const previous = owner && progressPlans.get(owner);
+    const cached = previous && previous.key === key && previous.generator === generator
+      && previous.measureInputTokens === generator?.measureInputTokens;
+    const plan = cached ? previous.plan : planNewMemoryGroups(planOptions);
+    if (owner && !cached && revision() === version) {
+      progressPlans.set(owner, { key, generator, measureInputTokens: generator?.measureInputTokens, plan });
+    }
+    const readyIds = new Set(plan.groups.flatMap(part => part.memoryIds));
+    const readyTasks = group.filter(task => task.payload.memoryIds.some(id => readyIds.has(id)));
+    accumulatingTaskCount += group.length - readyTasks.length;
+    if (!selected.length && readyTasks.length) {
+      selected = readyTasks;
+      newMemoryPlan = plan;
     }
   }
-  return { taskIds: selected.map(task => task.id), eligible, newMemoryPlan, pendingMemoryCount, accumulatingTaskCount };
+  return { taskIds: selected.map(task => task.id), emptyTaskIds: empty.map(task => task.id),
+    eligible, newMemoryPlan, pendingMemoryCount, accumulatingTaskCount };
 }
 
 export function inspectAccumulatedStructureTasks(options) {
@@ -192,15 +191,27 @@ export function planStructureProposalParts(repository, batch) {
 export function claimAccumulatedStructureTasks({ repository, agentId, workerId, flushStructure = false, generator, embeddingModel }) {
   return repository.transaction(() => {
     const now = new Date().toISOString();
-    const { taskIds, batch: frozenBatch, eligible, newMemoryPlan, pendingMemoryCount } = selectAccumulatedStructureTasks({
+    const { taskIds, emptyTaskIds = [], batch: frozenBatch, eligible, newMemoryPlan, pendingMemoryCount } = selectAccumulatedStructureTasks({
       repository, agentId, now, flushStructure, generator, embeddingModel,
     });
-    if (!taskIds.length) return { workerId, tasks: [], memoryIds: [], pendingMemoryCount };
+    let effectiveWorkerId = workerId;
+    for (let index = 0; index < emptyTaskIds.length; index += 100) {
+      const page = repository.claimMaintenanceTasks({
+        agentId, lane: "semantic", taskTypes: ["structure-proposal"],
+        taskIds: emptyTaskIds.slice(index, index + 100), maximumTasks: 100, workerId: effectiveWorkerId, claimedAt: now,
+      });
+      effectiveWorkerId = page.workerId;
+      for (const task of page.tasks) repository.finishMaintenanceTask({
+        agentId, taskId: task.id, workerId: page.workerId, completedAt: now,
+        result: { status: "completed", reason: "no-eligible-memories", processedMemoryVersions: [], consolidationRunId: "" },
+      });
+    }
+    if (!taskIds.length) return { workerId: effectiveWorkerId, tasks: [], memoryIds: [], pendingMemoryCount };
     let claimed;
     for (let index = 0; index < taskIds.length; index += 100) {
       const page = repository.claimMaintenanceTasks({
         agentId, lane: "semantic", taskTypes: ["structure-proposal"],
-        taskIds: taskIds.slice(index, index + 100), maximumTasks: 100, workerId: claimed?.workerId ?? workerId, claimedAt: now,
+        taskIds: taskIds.slice(index, index + 100), maximumTasks: 100, workerId: claimed?.workerId ?? effectiveWorkerId, claimedAt: now,
       });
       if (claimed) claimed.tasks.push(...page.tasks);
       else claimed = page;
@@ -208,7 +219,7 @@ export function claimAccumulatedStructureTasks({ repository, agentId, workerId, 
     if (frozenBatch) {
       if (claimed.tasks.length !== frozenBatch.taskIds.length) throw new Error("Structure batch could not be claimed atomically.");
       const batch = currentStructureBatch(repository, agentId, frozenBatch, generator, embeddingModel);
-      for (const task of claimed.tasks) repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId,
+      for (const task of claimed.tasks) repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
         result: { structureBatch: batch } });
       return { ...claimed, batch, memoryIds: batch.memoryIds, memoryVersions: batch.memoryVersions, pendingMemoryCount };
     }
@@ -227,7 +238,7 @@ export function claimAccumulatedStructureTasks({ repository, agentId, workerId, 
         maxAttempts: task.max_attempts, payload: memoryMaintenanceTaskPayload({ repository, agentId,
           batchId: `remaining:${task.id}`, memoryIds: remaining }) });
     }
-    for (const task of claimed.tasks) repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId,
+    for (const task of claimed.tasks) repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
       result: { structureBatch: batch } });
     return { ...claimed, batch, memoryIds, pendingMemoryCount, memoryVersions: batch.memoryVersions };
   });

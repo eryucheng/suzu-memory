@@ -207,3 +207,33 @@ test("generation gates distinguish single-memory structure, source-backed relati
   await runMemoryConsolidation({ ...args, runId: related.id, structureGenerator: generator, relationGenerator: generator });
   assert.deepEqual(calls, ["memory-relation-proposals-v2", "memory-consolidation-combined-v2"]);
 });
+
+test("relation snapshot passes through expectedDate and expectedTimeRange while omitting absent or unknown-time fields", (t) => {
+  const database = openMemoryDatabase(":memory:");
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const agentId = "agent-expected-rel";
+  const add = (id, metadata) => {
+    const memory = repository.upsertMemory({
+      id, agentId, kind: "event", layer: "episodic", title: id, content: "下单快递。",
+      eventDate: "2026-09-05", knownAt: "2026-09-05T08:00:00.000Z", metadata,
+    });
+    const source = repository.upsertSource({ agentId, sourceKind: "conversation", externalId: id, content: "下单快递。" });
+    repository.linkSource(memory.id, source.id, "evidence");
+    return memory;
+  };
+  add("ev-point", { expectedDate: "2026-09-07" });
+  add("ev-range", { expectedTimeRange: { startDate: "2026-09-10", endDate: "2026-09-12", precision: "range" } });
+  add("ev-plain", {});
+  add("ev-unknown", { expectedDate: "2026-09-07", sourceTimeKnown: false });
+
+  const snapshot = buildRelationSnapshot({
+    repository, agentId, memoryIds: ["ev-point", "ev-range", "ev-plain", "ev-unknown"],
+  });
+  const byId = new Map(snapshot.memories.map(memory => [memory.id, memory]));
+  assert.equal(byId.get("ev-point").expectedDate, "2026-09-07");
+  assert.equal(Object.hasOwn(byId.get("ev-point"), "expectedTimeRange"), false);
+  assert.deepEqual(byId.get("ev-range").expectedTimeRange, { startDate: "2026-09-10", endDate: "2026-09-12", precision: "range" });
+  assert.equal(Object.hasOwn(byId.get("ev-plain"), "expectedDate"), false);
+  assert.equal(Object.hasOwn(byId.get("ev-unknown"), "expectedDate"), false);
+});

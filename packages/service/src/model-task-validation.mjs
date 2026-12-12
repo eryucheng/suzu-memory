@@ -1,7 +1,9 @@
-import { resolveModelOutput, validateWireShape } from '@suzu-memory/core';
+import { resolveModelOutput, stripJsonObjectTypeEcho, validateWireShape } from '@suzu-memory/core';
 import { isDeepStrictEqual } from 'node:util';
 import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_SCHEMA, decodeLongTermExtractionOutput,
-  decodeExtractionRepairOutput, parseDecodedExtractionRepair, parseDecodedLongTermExtraction } from '@suzu-memory/extraction';
+  decodeExtractionRepairOutput,
+  NAME_ADDRESS_REVIEW_SCHEMA_NAME, NAME_ADDRESS_REVIEW_STAGES, NAME_ADDRESS_REVIEW_SCHEMA,
+  nameAddressReviewSchema } from '@suzu-memory/extraction';
 import * as analysis from '@suzu-memory/analysis';
 import { MEMORY_STRUCTURE_OUTPUT_SCHEMA, MEMORY_RELATION_OUTPUT_SCHEMA,
   MEMORY_STRUCTURE_SUMMARY_SCHEMA, MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, parseStructureSummary,
@@ -11,10 +13,47 @@ import { MEMORY_STRUCTURE_OUTPUT_SCHEMA, MEMORY_RELATION_OUTPUT_SCHEMA,
 import { MEMORY_RETRIEVAL_CONTEXT_PROPOSAL_SCHEMA, MEMORY_RETRIEVAL_CONTEXT_CRITIC_SCHEMA,
   parseMemoryRetrievalContextProposal, parseMemoryRetrievalContextCritique } from '@suzu-memory/embedding-indexer';
 
+const EXTRACTION_SCHEMA_NAME = 'long-term-memory-extraction-v4';
+const EXTRACTION_REPAIR_SCHEMA_NAME = 'long-term-memory-extraction-repair-v5';
+const EXTRACTION_CONTAINER_KEYS = new Set(['memories', 'entities', 'causalExcerpts']);
+const EXTRACTION_REPAIR_CONTAINER_KEYS = new Set(['results', 'entities']);
+
+function validateExtractionContainer(output) {
+  if (!output || typeof output !== 'object' || Array.isArray(output)
+    || Object.keys(output).some(key => !EXTRACTION_CONTAINER_KEYS.has(key))
+    || !Array.isArray(output.memories)
+    || (output.entities != null && !Array.isArray(output.entities))) {
+    throw invalid('Long-term extraction requires an object with a memories array.');
+  }
+  if (output.causalExcerpts != null) {
+    validateWireShape(LONG_TERM_EXTRACTION_SCHEMA.properties.causalExcerpts, output.causalExcerpts, 'output.causalExcerpts');
+  }
+  return output;
+}
+
+function validateExtractionRepairContainer(output) {
+  if (!output || typeof output !== 'object' || Array.isArray(output)
+    || Object.keys(output).some(key => !EXTRACTION_REPAIR_CONTAINER_KEYS.has(key))
+    || !Array.isArray(output.results)
+    || (output.entities != null && !Array.isArray(output.entities))) {
+    throw invalid('Extraction repair requires an object with a results array.');
+  }
+  return output;
+}
+
+function validateNameAddressReviewContainer(output) {
+  if (!output || typeof output !== 'object' || Array.isArray(output)
+    || Object.keys(output).some(key => key !== 'items')
+    || !Array.isArray(output.items)) {
+    throw invalid('Name and address review requires an object with an items array.');
+  }
+  return output;
+}
+
 const tasks = new Map([
   ['memory-event-continuity-v2', [analysis.EVENT_CONTINUITY_SCHEMA, analysis.parseEventContinuity]],
-  ['long-term-memory-extraction-v4', [LONG_TERM_EXTRACTION_SCHEMA, parseDecodedLongTermExtraction]],
-  ['long-term-memory-extraction-repair-v5', [LONG_TERM_EXTRACTION_REPAIR_SCHEMA, parseDecodedExtractionRepair]],
+  [EXTRACTION_SCHEMA_NAME, [LONG_TERM_EXTRACTION_SCHEMA, validateExtractionContainer]],
+  [EXTRACTION_REPAIR_SCHEMA_NAME, [LONG_TERM_EXTRACTION_REPAIR_SCHEMA, validateExtractionRepairContainer]],
   ['memory-structure-proposals-v2', [MEMORY_STRUCTURE_OUTPUT_SCHEMA, parseStructureGeneration]],
   ['memory-structure-memberships-v1', [MEMORY_STRUCTURE_MEMBERSHIP_SCHEMA, parseStructureGeneration]],
   ['memory-structure-summary-v1', [MEMORY_STRUCTURE_SUMMARY_SCHEMA, parseStructureSummary]],
@@ -88,6 +127,14 @@ function resolveTaskParser(request) {
       return { results: output.results };
     };
   }
+  if (request?.schemaName === NAME_ADDRESS_REVIEW_SCHEMA_NAME) {
+    if (!isDeepStrictEqual(request.schema, NAME_ADDRESS_REVIEW_SCHEMA)
+      || !NAME_ADDRESS_REVIEW_STAGES.includes(request.reviewStage)
+      || (request.modelSchema && !isDeepStrictEqual(request.modelSchema, nameAddressReviewSchema(request.promptLanguage, request.reviewStage)))) {
+      throw invalid('Name and address review requires its registered contract and reviewStage.');
+    }
+    return validateNameAddressReviewContainer;
+  }
   const task = tasks.get(request?.schemaName);
   if (task) {
     if (task[1] === parseStructureGeneration) {
@@ -137,19 +184,28 @@ function resolveTaskParser(request) {
 export function assertMemoryTaskRequest(request) { resolveTaskParser(request); }
 
 export function isMemoryStateAnalysisRequest(request) {
-  return request?.schemaName === analysis.STATE_JUDGMENT_SCHEMA_NAME;
+  return request?.schemaName === analysis.STATE_JUDGMENT_SCHEMA_NAME
+    || (request?.schemaName === NAME_ADDRESS_REVIEW_SCHEMA_NAME && request?.reviewStage === 'state_identity');
 }
 
 export function validateMemoryTaskOutput(request, output) {
   const parse = resolveTaskParser(request);
-  const decode = parse === parseDecodedLongTermExtraction ? decodeLongTermExtractionOutput
-    : parse === parseDecodedExtractionRepair ? decodeExtractionRepairOutput : null;
+  const decode = request.schemaName === EXTRACTION_SCHEMA_NAME ? decodeLongTermExtractionOutput
+    : request.schemaName === EXTRACTION_REPAIR_SCHEMA_NAME ? decodeExtractionRepairOutput : null;
   const context = request.extractionContext || { timeZone: request.timeZone };
-  const value = request.decodeOutput ? resolveModelOutput(request, { output })
-    : decode ? decode(output, context) : output;
-  if ([analysis.STATE_JUDGMENT_SCHEMA_NAME, ORGANIZATION_SCHEMA_NAME, STRUCTURE_SUMMARY_BATCH_NAME].includes(request.schemaName)) {
+  const cleaned = stripJsonObjectTypeEcho(output, request);
+  const value = request.decodeOutput ? resolveModelOutput(request, { output: cleaned })
+    : decode ? decode(cleaned, context) : cleaned;
+  if ([
+    analysis.STATE_JUDGMENT_SCHEMA_NAME,
+    ORGANIZATION_SCHEMA_NAME,
+    STRUCTURE_SUMMARY_BATCH_NAME,
+    EXTRACTION_SCHEMA_NAME,
+    EXTRACTION_REPAIR_SCHEMA_NAME,
+    NAME_ADDRESS_REVIEW_SCHEMA_NAME,
+  ].includes(request.schemaName)) {
     return parse(value);
   }
   validateWireShape(request.schema, value);
-  return decode ? parse(value, context) : parse(value);
+  return parse(value);
 }

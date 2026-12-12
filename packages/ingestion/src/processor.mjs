@@ -402,6 +402,7 @@ export async function processPendingCompanionEvents({
       archiveWindows,
       identity: normalizedIdentity,
       systemPrompt,
+      timeZone,
     });
     try {
       archive = archiveCompanionEventBatch({
@@ -472,6 +473,8 @@ export async function processPendingCompanionEvents({
       ),
       ...(generated.generation.metadata?.initialFailureReasons?.length
         ? { initialFailureReasons: generated.generation.metadata.initialFailureReasons } : {}),
+      ...(generated.generation.metadata?.nameAddressReview
+        ? { nameAddressReview: generated.generation.metadata.nameAddressReview } : {}),
       repairCandidateCount: generated.generation.metadata?.repairCandidateCount ?? null,
       repairValidCandidateCount: Number(
         generated.generation.metadata?.repairValidCandidateCount || 0,

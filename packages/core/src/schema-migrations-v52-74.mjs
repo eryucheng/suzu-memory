@@ -7,6 +7,7 @@ import { prepareMemoryEmbeddingDocument, prepareSchema59MemoryEmbeddingDocument 
 import { migrateExtractedWorlds } from './schema-world-scopes.mjs';
 import { installAssociationChangeTracking } from './association-graph-changes.mjs';
 import { PERSON_REFERENCE_MIGRATION } from './schema-person-references.mjs';
+import { HISTORICAL_PERSON_ENTITY_DEDUP_MIGRATION } from './person-entity-dedup.mjs';
 import { projectIndexedParticipantText, writeMemoryPersonSpans } from './person-storage.mjs';
 import { joinPersonText, slicePersonText } from './person-text.mjs';
 import { enqueueMemoryEmbeddingRefresh, withEmbeddingInputMutation } from './embedding-invalidation.mjs';
@@ -378,6 +379,25 @@ export const MIGRATIONS = Object.freeze([
           repository.syncSearch(memory.id);
         }
       });
+    },
+  },
+  HISTORICAL_PERSON_ENTITY_DEDUP_MIGRATION,
+  {
+    version: 76, name: 'retrieval-context-decoded-length', foreignKeysOff: true,
+    apply(database) {
+      const table = database.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='memory_retrieval_contexts'").get()?.sql;
+      if (!table) throw new Error('Retrieval context length migration requires memory_retrieval_contexts table.');
+      const expanded = table.replace(
+        /CHECK\s*\(\s*length\(trim\(context_text\)\)\s+BETWEEN\s+8\s+AND\s+600\s*\)/iu,
+        'CHECK (length(trim(context_text)) BETWEEN 1 AND 2000)',
+      );
+      if (expanded === table) return;
+      const objects = database.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='memory_retrieval_contexts' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
+      database.exec(expanded.replace(/\bmemory_retrieval_contexts\b/u, 'memory_retrieval_contexts_next'));
+      database.exec(`INSERT INTO memory_retrieval_contexts_next SELECT * FROM memory_retrieval_contexts;
+        DROP TABLE memory_retrieval_contexts;
+        ALTER TABLE memory_retrieval_contexts_next RENAME TO memory_retrieval_contexts;`);
+      for (const object of objects) database.exec(object.sql);
     },
   },
 ]);

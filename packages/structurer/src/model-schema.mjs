@@ -54,7 +54,61 @@ function legacyStructureSchema(schema, scope) {
   } };
 }
 
-export function organizationModelContract(schema, schemaName, scope) {
+function sameIdSet(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  const set = new Set(left);
+  return set.size === left.length && right.every(id => set.has(id));
+}
+
+function compactOrganizationModelScope(scope, material) {
+  const currentIds = (material.memories || []).filter(memory => !memory.continuityOnly).map(memory => memory.id);
+  const historicalIds = (material.historicalMaterial?.memories || []).filter(memory => !memory.continuityOnly).map(memory => memory.id);
+  const allIds = [...historicalIds, ...currentIds];
+  const compacted = {};
+  if (Object.hasOwn(scope, 'creations')) {
+    const { creations } = scope;
+    const isStandard = creations !== null
+      && sameIdSet(creations.firstMemberId, currentIds)
+      && sameIdSet(creations.secondMemberId, allIds)
+      && sameIdSet(creations.additionalMemberIds, allIds);
+    if (!isStandard) compacted.creations = creations;
+  }
+  if (Object.hasOwn(scope, 'attachments')) {
+    const containers = material.candidateContainers || [];
+    const { attachments } = scope;
+    if (attachments === null) {
+      if (containers.length) compacted.attachments = null;
+    } else if (attachments?.targets) {
+      const containerById = new Map(containers.map(container => [container.id, container]));
+      let allUnrestricted = attachments.targets.length === containers.length;
+      const targets = attachments.targets.map(target => {
+        const existingMembers = new Set(containerById.get(target.targetMemoryId)?.memberIds || []);
+        const defaultAllAddable = allIds.filter(id => !existingMembers.has(id));
+        const defaultCurrentAddable = currentIds.filter(id => !existingMembers.has(id));
+        if (sameIdSet(target.memberIds, defaultAllAddable) || sameIdSet(target.memberIds, defaultCurrentAddable)) {
+          return { targetMemoryId: target.targetMemoryId };
+        }
+        allUnrestricted = false;
+        return target;
+      });
+      if (!allUnrestricted) compacted.attachments = { targets };
+    }
+  }
+  if (Object.hasOwn(scope, 'relations')) {
+    const { relations } = scope;
+    const isStandard = Boolean(relations)
+      && sameIdSet(relations.currentMemoryIds, currentIds)
+      && sameIdSet(relations.historicalMemoryIds, historicalIds)
+      && relations.includeCurrentPairs === (currentIds.length > 1);
+    if (!isStandard) compacted.relations = relations;
+  }
+  return compacted;
+}
+
+export function organizationModelContract(schema, schemaName, scope, material) {
+  if (schemaName === ORGANIZATION_SCHEMA_NAME && scope && material) {
+    return { modelSchema: schema, modelScope: compactOrganizationModelScope(scope, material) };
+  }
   const standalone = schemaName === 'memory-structure-proposals-v2';
   const combinedStructure = schemaName === 'memory-consolidation-combined-v2' ? schema.properties.structure : undefined;
   if (!standalone && !combinedStructure) return { modelSchema: schema, modelScope: scope };
@@ -68,7 +122,7 @@ export function organizationModelContract(schema, schemaName, scope) {
 }
 
 function allowedAdditions(ids, allowed) {
-  return ids === undefined || (Array.isArray(ids) && ids.every(id => allowed.includes(id)));
+  return ids == null || (Array.isArray(ids) && ids.every(id => (allowed instanceof Set ? allowed.has(id) : allowed.includes(id))));
 }
 
 function invalidSelection(field) {
@@ -77,11 +131,33 @@ function invalidSelection(field) {
 }
 
 function structureChecks({ creations, attachments }) {
+  const firstAllowed = creations ? new Set(creations.firstMemberId || []) : null;
+  const secondAllowed = creations ? new Set(creations.secondMemberId || []) : null;
+  const allAllowed = creations
+    ? new Set(creations.additionalMemberIds ?? [...firstAllowed, ...secondAllowed])
+    : null;
+  const requiresSecondGroup = Boolean(
+    creations && firstAllowed.size > 0
+    && [...firstAllowed].some(id => !secondAllowed.has(id)),
+  );
   return {
     creations: item => {
-      if (!creations?.firstMemberId.includes(item.firstMemberId)) throw invalidSelection('creations.firstMemberId');
-      if (!creations.secondMemberId.includes(item.secondMemberId)) throw invalidSelection('creations.secondMemberId');
-      if (!allowedAdditions(item.additionalMemberIds, creations.additionalMemberIds)) throw invalidSelection('creations.additionalMemberIds');
+      if (!creations) throw invalidSelection('creations');
+      if (typeof item.firstMemberId !== 'string' || !item.firstMemberId || !allAllowed.has(item.firstMemberId)) {
+        throw invalidSelection('creations.firstMemberId');
+      }
+      if (typeof item.secondMemberId !== 'string' || !item.secondMemberId
+        || !allAllowed.has(item.secondMemberId) || item.secondMemberId === item.firstMemberId) {
+        throw invalidSelection('creations.secondMemberId');
+      }
+      if (!allowedAdditions(item.additionalMemberIds, allAllowed)) {
+        throw invalidSelection('creations.additionalMemberIds');
+      }
+      const members = [item.firstMemberId, item.secondMemberId, ...(item.additionalMemberIds || [])];
+      if (!members.some(id => firstAllowed.has(id))) throw invalidSelection('creations.firstMemberId');
+      if (requiresSecondGroup && !members.some(id => secondAllowed.has(id))) {
+        throw invalidSelection('creations.secondMemberId');
+      }
       return item;
     },
     attachments: item => {
@@ -108,7 +184,7 @@ function relationChecks({ relations }) {
   } };
 }
 
-function checkSelectionLists(output, checks, schema) {
+function checkSelectionLists(output, checks, schema, { rejectItem } = {}) {
   const rejections = new Map();
   if (schema && output !== undefined) {
     const properties = Object.fromEntries(Object.entries(schema.properties).map(([key, list]) => [key, { ...list, items: true }]));
@@ -132,15 +208,41 @@ function checkSelectionLists(output, checks, schema) {
         }
         if (!(error instanceof OrganizationCandidateError)) throw error;
         rejections.set(index, error);
+        return rejectItem ? rejectItem(item, error) : undefined;
       }
     });
   }
   return { output: checked, rejections };
 }
 
+function continuityWireRejection(item, error) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)
+    || typeof item.memoryId !== 'string' || !item.memoryId.trim()) return undefined;
+  return {
+    memoryId: item.memoryId.trim(),
+    resolution: typeof item.resolution === 'string' ? item.resolution : '',
+    candidateId: typeof item.candidateId === 'string' ? item.candidateId : '',
+    relation: typeof item.relation === 'string' ? item.relation : '',
+    ...(typeof item.rationale === 'string' ? { rationale: item.rationale } : {}),
+    ...(typeof item.newQuote === 'string' ? { newQuote: item.newQuote } : {}),
+    ...(typeof item.oldQuote === 'string' ? { oldQuote: item.oldQuote } : {}),
+    wireRejection: { code: error.code || 'MEMORY_TASK_SCHEMA_INVALID', message: error.message },
+  };
+}
+
 function restoreSelectionRejections(decoded, rejections) {
   if (!rejections.size || !Array.isArray(decoded?.proposals)) return decoded;
   return { ...decoded, proposals: decoded.proposals.map((proposal, index) => rejections.get(index) || proposal) };
+}
+
+function normalizeStructureLists(output) {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return output;
+  if (!Array.isArray(output.creations) && !Array.isArray(output.attachments)) return output;
+  return {
+    ...output,
+    ...(output.creations == null ? { creations: [] } : {}),
+    ...(output.attachments == null ? { attachments: [] } : {}),
+  };
 }
 
 function normalizeRelationScopes(output) {
@@ -152,12 +254,14 @@ function normalizeRelationScopes(output) {
 export function decodeOrganizationSelections(output, scope, decode, schemaName, modelSchema) {
   // Check short IDs and named slots before reference restoration or flattening.
   if (combinedSchemas.has(schemaName) || sharedSchemas.has(schemaName)) {
+    const structureModelSchema = modelSchema?.properties.structure;
+    const structureOutput = structureModelSchema ? normalizeStructureLists(output?.structure) : output?.structure;
     const relationModelSchema = modelSchema?.properties.relations;
     const relationOutput = relationModelSchema ? normalizeRelationScopes(output?.relations) : output?.relations;
     const checked = {
-      structure: checkSelectionLists(output?.structure, structureChecks(scope), modelSchema?.properties.structure),
+      structure: checkSelectionLists(structureOutput, structureChecks(scope), structureModelSchema),
       relations: checkSelectionLists(relationOutput, relationChecks(scope), relationModelSchema),
-      ...(modelSchema && { continuity: checkSelectionLists(output?.continuity, { matches: item => item }, modelSchema.properties.continuity) }),
+      ...(modelSchema && { continuity: checkSelectionLists(output?.continuity, { matches: item => item }, modelSchema.properties.continuity, { rejectItem: continuityWireRejection }) }),
     };
     const decoded = decode({ ...output, ...Object.fromEntries(Object.entries(checked).map(([key, result]) => [key, result.output])) });
     const { structure, relations } = checked;

@@ -475,7 +475,7 @@ test('confirmed names find numbered records via actor links and update the rende
     { world: { id: 'home', frame: 'physical' }, embeddingProvider: null });
   assert.match(pacific.records.find(record => record.memoryId === 'numbered-coffee').text, /2026-10-20 01:00 -07:00/u);
   const all = await lookup('咖啡');
-  assert.match(all.records.find(record => record.memoryId === 'numbered-coffee').text, /祁野 点了/u);
+  assert.match(all.records.find(record => record.memoryId === 'numbered-coffee').text, /用户（祁野） 点了/u);
   assert.match(all.records.find(record => record.memoryId === 'same-code-assistant').text, /助手 点了/u);
   assert.ok(!all.records.find(record => record.memoryId === 'same-code-assistant').text.includes('祁野'));
   assert.ok(!all.records.find(record => record.memoryId === 'plain-coffee').text.includes('人物对照'));
@@ -484,7 +484,7 @@ test('confirmed names find numbered records via actor links and update the rende
   repository.setMemoryDeleted({ agentId, memoryId: 'name-qi' });
   reportName('name-xu', '许原');
   const updated = await lookup('咖啡');
-  assert.match(updated.records.find(record => record.memoryId === 'numbered-coffee').text, /许原 点了/u);
+  assert.match(updated.records.find(record => record.memoryId === 'numbered-coffee').text, /用户（许原） 点了/u);
   assert.ok(!updated.context.includes('祁野'));
   repository.setMemoryDeleted({ agentId, memoryId: 'name-xu' });
   const withdrawn = await lookup('咖啡');
@@ -523,7 +523,7 @@ test('numbered recall exposes only participant names within the requested event 
   const lookup = sourceScope => recall(databasePath, {}, '博物馆门票', {
     world: { id: 'home', frame: 'physical' }, embeddingProvider: null, sourceScope });
   const visible = await lookup(scope(2));
-  assert.match(visible.context, /祁野订了一张/u);
+  assert.match(visible.context, /用户（祁野）订了一张/u);
   for (const hiddenScope of [scope(1), scope(2, [{ spaceId: 'identity', throughSequence: 2 }])]) {
     const hidden = await lookup(hiddenScope);
     assert.ok(hidden.graph.selectedMemoryIds.includes('visit'));
@@ -587,7 +587,7 @@ test('person names render on the page containing their reference', async t => {
   assert.doesNotMatch(first.context, /案宁|人物对照/u);
   const next = await query('胶片冲洗', { ...options,
     recordOffsets: { 'film-note': { offset: page.nextOffset, textVersion: page.textVersion } } });
-  assert.match(next.context, /案宁把底片/u);
+  assert.match(next.context, /用户（案宁）把底片/u);
   assert.ok((await query('案宁')).trace.matchedEntityIds.includes(participant.id));
 });
 
@@ -1034,7 +1034,7 @@ for (const kind of ['event', 'utterance']) {
   });
 }
 
-test('ordinary mixed records share relevance and novelty selection without a category reservation', async t => {
+test('ordinary mixed records reserve distilled slots and cap raw evidence within the shared budget', async t => {
   const { databasePath, repository } = fixture(t);
   for (const [index, kind] of ['utterance', 'event', 'utterance', 'fact', 'event', 'utterance'].entries()) {
     add(repository, `mixed-${index}`, `量子航海记录，资料编号${index}。`, {
@@ -1043,9 +1043,9 @@ test('ordinary mixed records share relevance and novelty selection without a cat
   }
   const result = await recall(databasePath, { maximumContextMemories: 4, maximumContextChars: 2000 }, '量子航海记录');
   assert.equal(result.graph.selectedMemoryIds[0], 'mixed-0');
-  assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['mixed-0', 'mixed-1', 'mixed-2', 'mixed-3']));
-  assert.ok(!result.context.includes('资料编号4'));
-  for (let index = 0; index < 4; index++) assert.equal(result.context.split(`资料编号${index}`).length - 1, 1);
+  assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['mixed-0', 'mixed-1', 'mixed-3', 'mixed-4']));
+  assert.ok(!result.context.includes('资料编号2') && [0, 1, 3, 4].every(i => result.context.split(`资料编号${i}`).length - 1 === 1));
+  assert.deepEqual(result.graph.contextSelection.slotQuota, { maximum: 4, distilledFloor: 3, rawCap: 1, quotaApplied: true, selectedDistilledCount: 3, selectedRawCount: 1, skippedByQuota: 2, skippedByTurnDedup: 0 });
 });
 
 test('a nearby answer consumes the same total context budget as ranked memories', async t => {
@@ -1155,13 +1155,13 @@ test('a nearby answer remains in context when another independent quote shares t
   indexFixtureVector(repository, 'question', 1);
   indexFixtureVector(repository, 'answer', 0.99);
   const result = await recall(databasePath, {}, question);
-  assert.equal(result.seedRouting.primaryMemoryId, 'question');
-  assert.ok(result.context.includes('很巧我也喜欢女儿'));
+  assert.equal(result.seedRouting.primaryMemoryId, 'other-quote');
+  assert.ok(result.context.includes('很巧我也喜欢女儿') && result.context.includes('[助手当时猜测/建议（非用户确认事实）] '));
   assert.equal(result.context.split('很巧我也喜欢女儿').length - 1, 1);
   assert.ok(result.graph.selectedMemoryIds.length <= DEFAULT_RETRIEVAL_OPTIONS.maximumContextMemories);
 });
 
-test('a matched source exchange shares the total budget with an independent quote', async t => {
+test('a matched source exchange respects the raw evidence cap alongside an independent quote', async t => {
   const { databasePath, repository } = fixture(t);
   add(repository, 'summary', '赵齐让白羽岚称呼自己为sensei，白羽岚答应了。', { similarity: 1, importance: 1 });
   add(repository, 'source', '你可以称呼我为sensei。', { kind: 'utterance', similarity: null, importance: 0.1 });
@@ -1179,13 +1179,11 @@ test('a matched source exchange shares the total budget with an independent quot
     indexFixtureVector(repository, id, similarity);
   }
   const result = await recall(databasePath);
-  assert.ok(result.graph.selectedMemoryIds.includes('other-quote'));
-  assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['summary', 'other-quote', 'other-reply', 'source', 'source-reply']));
-  assert.deepEqual(new Set(result.graph.evidenceMemoryIds), new Set(['other-quote', 'other-reply', 'source', 'source-reply']));
+  assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['summary', 'other-quote', 'source']));
+  assert.deepEqual(new Set(result.graph.evidenceMemoryIds), new Set(['other-quote', 'source']));
+  assert.equal(result.graph.contextSelection.slotQuota.rawCap, 2);
   assert.equal(result.context.split('你可以称呼我为sensei。').length - 1, 1);
-  assert.ok(result.context.includes('好的，sensei。'));
-  assert.ok(result.graph.selectedMemoryIds.length <= DEFAULT_RETRIEVAL_OPTIONS.maximumContextMemories);
-  assert.ok(result.context.length <= DEFAULT_RETRIEVAL_OPTIONS.maximumContextChars);
+  assert.ok(result.graph.selectedMemoryIds.length <= DEFAULT_RETRIEVAL_OPTIONS.maximumContextMemories && result.context.length <= DEFAULT_RETRIEVAL_OPTIONS.maximumContextChars);
 });
 
 test('ordinary selection respects the shared record and character limits', async t => {
@@ -1216,7 +1214,7 @@ test('source exchange selection ranks question relevance ahead of the earliest a
   }
   const result = await recall(databasePath, { maximumContextMemories: 3 });
   assert.equal(result.seedRouting.primaryMemoryId, 'summary');
-  assert.deepEqual(new Set(result.graph.evidenceMemoryIds), new Set(['new-user', 'new-agent']));
+  assert.deepEqual(new Set(result.graph.evidenceMemoryIds), new Set(['new-user']));
   assert.doesNotMatch(result.context, /院子转一转/u);
 });
 
@@ -1532,7 +1530,7 @@ test('a reply competes with its own relevance after its previous turn was alread
   assert.equal(lastSlot.audit.decisions[1].relevance, 0.90);
 });
 
-test('a low-scoring reply cannot use a redundant previous turn to crowd out an independent fact', t => {
+test('a low-scoring reply and same-source previous turn do not crowd out an independent fact', t => {
   const { repository } = fixture(t);
   const agentId = 'relevance-agent';
   const prior = '我下周去外地参加展会，住在会场旁边的旅馆。';
@@ -1546,9 +1544,9 @@ test('a low-scoring reply cannot use a redundant previous turn to crowd out an i
   for (const id of ['summary', 'prior']) repository.linkSource(id, source.id);
   repository.upsertEdge({ agentId, fromMemoryId: 'prior', toMemoryId: 'reply', relation: 'followed_by', weight: 1 });
 
-  const result = selectWithScores(repository, [['summary', 0.95], ['prior', 0.85], ['fact', 0.60], ['reply', 0.40]],
-    { maximum: 3 });
-  assert.deepEqual(result.nodes.map(node => node.id), ['summary', 'fact', 'prior']);
+  const result = selectWithScores(repository, [['summary', 0.95], ['prior', 0.85], ['fact', 0.60], ['reply', 0.40]], { maximum: 3 });
+  assert.deepEqual(result.nodes.map(node => node.id), ['summary', 'fact']);
+  assert.ok(result.audit.slotQuota.skippedByTurnDedup >= 1);
 });
 
 test('latest recall can return the preceding turn when its anchored reply was already shown', async t => {

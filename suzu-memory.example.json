@@ -28,17 +28,6 @@
       "maximumTransportAttempts": 3,
       "transportRetryDelayMs": 500
     },
-    "intervention": {
-      "type": "openai-compatible",
-      "name": "Memory intervention model",
-      "baseUrl": "https://api.example.com/v1",
-      "model": "your-small-chat-model",
-      "apiKeyEnv": "SUZU_MEMORY_INTERVENTION_API_KEY",
-      "timeoutMs": 30000,
-      "maxOutputTokens": 512,
-      "maximumTransportAttempts": 3,
-      "transportRetryDelayMs": 500
-    },
     "embedding": {
       "type": "openai-compatible",
       "name": "Memory embedding model",

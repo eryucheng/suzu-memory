@@ -10,7 +10,10 @@ const SAFE_AUTOMATIC_REPORTED_STATE_ACTIONS = new Set(["create", "reinforce"]);
 
 function isDirectSelfReport(observation) {
   const payload = observation?.payload || {};
-  if (payload.stateJudgment) return payload.stateJudgment.direct === true && payload.stateJudgment.basis === 'self_report';
+  if (payload.stateJudgment) {
+    return payload.stateJudgment.direct === true && (payload.stateJudgment.basis === 'self_report'
+      || (payload.stateJudgment.userReportedOther === true && payload.stateJudgment.basis === 'report'));
+  }
   switch (clean(observation?.state_family)) {
     case "preference":
       return payload.explicitExpression?.directness === "explicit_self_statement";
@@ -100,7 +103,9 @@ export function assessReportedStateAutoAcceptance({
   }
   const memoryId = clean(observation.memory_id || observation.memoryId);
   const detail = repository.getMemoryDetail(normalizedAgentId, memoryId);
-  const isOwnEvidence = unified ? reportedStateSpeakerMatches(detail, observation.sourceIds, proposal) : detail?.roles.some((role) => (
+  const isOwnEvidence = unified ? reportedStateSpeakerMatches(detail, observation.sourceIds, proposal, {
+    allowUserReportAboutOther: Boolean(observation.payload?.stateJudgment?.userReportedOther),
+  }) : detail?.roles.some((role) => (
     role.role === "speaker"
     && role.actor_role === proposal.subject_role
     && role.actor_key === proposal.subject_key

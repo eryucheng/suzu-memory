@@ -125,7 +125,7 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
         for (const span of value.personSpans) {
           parts.push(value.text.slice(offset, span.start_utf16));
           const { world, at, speakerEntityId } = views.get(span.entity_id);
-          const scoped = createRecallPersonProjection(repository, memory.agentId, { sourceView, at, speakerEntityId, language });
+          const scoped = createRecallPersonProjection(repository, memory.agentId, { sourceView, at, speakerEntityId, language, bindUserRole: false });
           parts.push(scoped([{ record: { world }, value: typed.slice(span.start_utf16, span.end_utf16) }]).texts[0]);
           offset = span.end_utf16;
         }
@@ -208,7 +208,13 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
       if (anchors.some(reference => !memoryIdsByReference.has(reference))) {
         throw invalid(say('anchors 只能使用本次回答已返回的记忆编号，例如 m1。', 'Use references already returned in this answer, such as m1, in anchors.'));
       }
-      const personEntityIds = [...new Set(referencesFrom(args.personRefs).map(projection.resolvePerson).filter(Boolean))].sort();
+      const refs = args.personRefs === undefined ? [] : Array.isArray(args.personRefs) ? args.personRefs : [args.personRefs];
+      const personEntityIds = [...new Set(refs.map(ref => {
+        const id = typeof ref === 'string' && ref.trim() && projection.resolvePerson(ref.trim());
+        if (!id) throw invalid(say('personRefs 只能使用本次回答已返回的人物编号，例如 P1。',
+          'Use person references already returned in this answer, such as P1, in personRefs.'));
+        return id;
+      }))].sort();
       const now = searchOptions.now ?? new Date();
       const modelTime = args.date != null || args.offset != null || args.order != null || args.time != null;
       const requestDay = modelTime || searchOptions.time != null ? dateKeyInTimeZone(now,
@@ -291,10 +297,9 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
         result.personAt, result.speakerEntityId, unfolded?.numbered);
       if (fitted.usedUnfolded) page = unfolded;
       stats.duplicateRecords += page.duplicates;
-      const records = fitted.records.map(delivered => {
-        const record = page.originals.get(delivered.memoryId);
-        return record.document ? { ...record, text: delivered.text, nextOffset: delivered.nextOffset, textOffset: delivered.textOffset } : record;
-      });
+      const records = fitted.records.map(({ document, ...delivered }) => ({
+        ...delivered, memoryId: page.originals.get(delivered.memoryId).memoryId,
+      }));
       const memoryIds = records.map(record => record.memoryId);
       const text = prefix + fitted.text + footer;
       if (!records.length) {
@@ -314,7 +319,8 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
       }
       stats.emittedRecords += records.length;
       stats.emittedChars += text.length;
-      return { status: result.status, text, memoryIds, records, result, remaining: remaining() };
+      return { status: result.status, text, evidenceText: fitted.text, personMemoryIds: fitted.personMemoryIds,
+        memoryIds, records, result, remaining: remaining() };
     },
   };
 }

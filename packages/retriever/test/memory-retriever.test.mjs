@@ -8,8 +8,8 @@ import test from "node:test";
 import { MemoryRepository, memoryRetrievalContextSourceHash, openMemoryDatabase, proposeMemoryRelation, resolveMemoryRelationProposal } from "@suzu-memory/core";
 import { closeRetrievalWorkers, collectBm25SeedScores, lexicalScore, lexicalTerms, planBm25Queries, retrieveMemories, resolveTemporalQuery } from "../src/index.mjs";
 import { fuseCandidateLanes, DEFAULT_RETRIEVAL_OPTIONS } from "../src/retriever.mjs";
-import { renderRecallOutput, joinBoundedSections, formatPrimary } from '../src/context-renderer.mjs';
-import { memoryRecordedCalendarDate, memoryWithinCalendarWindow, rankTemporalCandidates } from '../src/temporal-ranking.mjs';
+import { renderRecallOutput, joinBoundedSections, formatPrimary, fitRecallRecords, recallRecordLabel } from '../src/context-renderer.mjs';
+import { memoryRecordedCalendarDate, memoryWithinCalendarWindow, rankTemporalCandidates, temporalDueReminderCandidates } from '../src/temporal-ranking.mjs';
 import { readRelationContext } from '../src/relation-context.mjs';
 import { buildAffectiveCandidateAdjustments } from '../src/affective-ranking.mjs';
 
@@ -42,8 +42,8 @@ for (const relation of ['reason_for', 'condition_for']) test(`recall carries sco
     options: { execution: 'inline', maximumContextMemories: 1, ...extra } });
   const first = await search();
   assert.deepEqual(first.records.map(record => record.memoryId), ['pause']);
-  assert.match(first.context, /林岚两个月的夜班安排期间/u);
-  assert.match(first.context, /林岚说夜班后需要白天补觉/u);
+  assert.match(first.context, /用户（林岚）两个月的夜班安排期间/u);
+  assert.match(first.context, /用户（林岚）说夜班后需要白天补觉/u);
   assert.equal(first.graph.relations[0].relation, relation);
   assert.deepEqual(first.graph.relations[0].evidenceSourceIds, [source.id]);
   const excluded = await search({ excludedMemoryIds: ['shift'] });
@@ -119,24 +119,89 @@ test('default recall keeps long original statements and returns factual metadata
   }
 });
 
-test('relation explanations retain complete Unicode characters at their context limits', () => {
+test('relation explanations keep full text and personSpans and defer truncation to fitRecallRecords', () => {
   const { database, repository } = temporaryDatabase();
   const agentId = 'agent-test';
+  const lin = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'lin', displayName: '林晚' }).entity;
   const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'reason',
-    content: '林说下雨后屋顶漏水，所以暂停了展览。' });
-  for (const [id, content] of [['leak', '下雨后屋顶漏水。'], ['exhibition', '林暂停了展览。']]) {
+    content: '林晚说下雨后屋顶漏水，所以暂停了展览。' });
+  for (const [id, content] of [['leak', '下雨后屋顶漏水。'], ['exhibition', '林晚暂停了展览。']]) {
     repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content });
     repository.linkSource(id, source.id);
   }
-  const rationale = '原因'.repeat(119)+'因🎉后续解释';
-  const scope = '范围'.repeat(59)+'内𠮷后续范围';
-  proposeMemoryRelation(repository, { agentId, relation: 'reason_for', fromMemoryId: 'leak', toMemoryId: 'exhibition',
-    evidenceSourceIds: [source.id], weight: 1, confidence: 1, rationale, scope });
-  const [relation] = readRelationContext({ database, agentId, nodes: [repository.getMemory('exhibition')],
-    eligibleMemoryIds: new Set(['leak', 'exhibition']), options: DEFAULT_RETRIEVAL_OPTIONS });
-  assert.equal(relation.rationale, '原因'.repeat(119)+'因🎉');
-  assert.equal(relation.scope, '范围'.repeat(59)+'内𠮷');
+  const rationalePrefix = '原因'.repeat(119) + '因🎉后续解释与';
+  const rationaleText = `${rationalePrefix}林晚复盘`;
+  const scopePrefix = '范围'.repeat(59) + '内𠮷后续范围归';
+  const scopeText = `${scopePrefix}林晚负责`;
+  const rationaleSpans = [{ start_utf16: rationalePrefix.length, end_utf16: rationalePrefix.length + 2, entity_id: lin.id }];
+  const scopeSpans = [{ start_utf16: scopePrefix.length, end_utf16: scopePrefix.length + 2, entity_id: lin.id }];
+  proposeMemoryRelation(repository, {
+    agentId,
+    relation: 'reason_for',
+    fromMemoryId: 'leak',
+    toMemoryId: 'exhibition',
+    evidenceSourceIds: [source.id],
+    weight: 1,
+    confidence: 1,
+    rationale: { text: rationaleText, personSpans: rationaleSpans },
+    scope: { text: scopeText, personSpans: scopeSpans },
+  });
+  const target = repository.getMemory('exhibition');
+  const [relation] = readRelationContext({
+    database,
+    agentId,
+    nodes: [target],
+    eligibleMemoryIds: new Set(['leak', 'exhibition']),
+    options: DEFAULT_RETRIEVAL_OPTIONS,
+  });
+  assert.equal(relation.rationale, rationaleText);
+  assert.equal(relation.scope, scopeText);
+  assert.deepEqual(relation.personSpans.rationale, rationaleSpans);
+  assert.deepEqual(relation.personSpans.scope, scopeSpans);
+
+  const full = renderRecallOutput({ nodes: [target], relations: [relation] }, {
+    ...DEFAULT_RETRIEVAL_OPTIONS,
+    maximumContextChars: 2000,
+  });
+  assert.ok(full.context.includes('林晚复盘'));
+  assert.ok(full.context.includes('林晚负责'));
+  assert.equal(full.records[0].nextOffset, null);
+
+  const bounded = renderRecallOutput({ nodes: [target], relations: [relation] }, {
+    ...DEFAULT_RETRIEVAL_OPTIONS,
+    maximumContextChars: 180,
+  });
+  assert.equal(bounded.outputBudget.sectionTruncationApplied, true);
+  assert.ok(bounded.records[0].nextOffset !== null);
+  assert.ok(bounded.context.endsWith('…'));
   database.close();
+});
+
+test('temporalDueReminderCandidates excludes interrupted goals alongside other closed phases', () => {
+  const temporal = {
+    matched: true,
+    kind: 'explicit',
+    precision: 'exact',
+    coreWindow: { startDate: '2026-09-10', endDate: '2026-09-10' },
+    toleranceWindow: { startDate: '2026-09-10', endDate: '2026-09-10' },
+    ordering: 'relevance',
+  };
+  const base = {
+    kind: 'plan',
+    status: 'active',
+    state_family: 'goal',
+    event_date: '2026-09-10',
+    recorded_at: '2026-09-01T08:00:00.000Z',
+    known_at: '2026-09-01T08:00:00.000Z',
+    metadata: {},
+  };
+  const nodes = [
+    { ...base, id: 'goal-active', state_phase: 'in_progress', content: '按计划完成演示。' },
+    { ...base, id: 'goal-interrupted', state_phase: 'interrupted', content: '因生病中断的计划。' },
+    { ...base, id: 'goal-completed', state_phase: 'completed', content: '已完成的计划。' },
+  ];
+  const due = temporalDueReminderCandidates(nodes, temporal, { timeZone: 'Asia/Shanghai' });
+  assert.deepEqual(due.map(item => item.node.id), ['goal-active']);
 });
 
 test('relative goal wording retains the exact deadline and past ranking uses the record date', () => {
@@ -229,6 +294,42 @@ test('recall budgets retain complete unequal records when they fit and reuse sho
   const primary = {kind: 'event', content: 'x'.repeat(750) + 'LAST_FACT', event_date: '2026-10-31'};
   const text = formatPrimary(primary, [], {maximumContextChars: 1000});
   assert.ok(text.includes('LAST_FACT'));
+});
+
+test('fitRecallRecords accounts for truncation ellipses so records fitting the exact budget are not prematurely cut', () => {
+  const labelA = recallRecordLabel('m1', 'en');
+  const exactSingle = fitRecallRecords([
+    { memoryId: 'm1', text: '0123456789' },
+    { memoryId: 'm2', text: '0123456789' },
+  ], labelA.length + 10, undefined, 'en');
+  assert.equal(exactSingle.records.length, 1);
+  assert.equal(exactSingle.records[0].text, labelA + '0123456789');
+  assert.equal(exactSingle.records[0].nextOffset, null);
+  assert.equal(exactSingle.text.length, labelA.length + 10);
+
+  const labelB = recallRecordLabel('m2', 'en');
+  const multiBudget = labelA.length + 5 + 2 + labelB.length + 5;
+  const exactMulti = fitRecallRecords([
+    { memoryId: 'm1', text: 'abcde' },
+    { memoryId: 'm2', text: 'fghij' },
+    { memoryId: 'm3', text: 'klmno' },
+  ], multiBudget, undefined, 'en');
+  assert.equal(exactMulti.records.length, 2);
+  assert.equal(exactMulti.records[0].text, labelA + 'abcde');
+  assert.equal(exactMulti.records[0].nextOffset, null);
+  assert.equal(exactMulti.records[1].text, labelB + 'fghij');
+  assert.equal(exactMulti.records[1].nextOffset, null);
+  assert.equal(exactMulti.text.length, multiBudget);
+
+  // Even when the 1-char + ellipsis minimum already fills the entire budget,
+  // a 2-char body fits completely once its ellipsis disappears.
+  const exactTwoChar = fitRecallRecords([
+    { memoryId: 'm1', text: 'ab' },
+    { memoryId: 'm2', text: 'cd' },
+  ], labelA.length + 2, undefined, 'en');
+  assert.equal(exactTwoChar.records.length, 1);
+  assert.equal(exactTwoChar.records[0].text, labelA + 'ab');
+  assert.equal(exactTwoChar.records[0].nextOffset, null);
 });
 
 function temporaryDatabase() {

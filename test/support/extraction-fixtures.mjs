@@ -18,24 +18,29 @@ function candidate(value) {
   if (!value || !Object.hasOwn(value, 'kind')) return value;
   const category = value.stateFamily && !['goal', 'not_applicable'].includes(value.stateFamily)
     ? value.stateFamily : value.kind;
-  const classification = { category };
-  if (value.kind !== 'event') classification.key = value.canonicalKey;
-  if (!['event', 'reflection'].includes(value.kind)) classification.label = value.stateLabel;
+  const flat = { category };
+  if (value.kind !== 'event') flat.key = value.canonicalKey;
+  if (!['event', 'reflection'].includes(value.kind)) flat.label = value.stateLabel;
   if (value.stateTarget) {
     const target = value.stateTarget;
-    if (value.stateFamily === 'identity') classification.target = { ...target };
-    else {
-      const prefix = value.stateFamily === 'belief' ? 'object' : value.stateFamily === 'relationship' ? 'counterpart' : 'trigger';
-      classification.target = { [prefix]: target[`${prefix}Role`] === 'world'
-        ? { world: target[`${prefix}Name`] } : person(target[`${prefix}Role`], target[`${prefix}Name`]),
-        ...(value.stateFamily === 'relationship' ? { dimension: target.relationshipDimension || 'other',
-          ...(target.roleCode && { roleCode: target.roleCode }),
-          ...(value.relationshipJudgment && { judgment: value.relationshipJudgment }) } : {}) };
+    if (value.stateFamily === 'identity') flat.target = { ...target };
+    else if (value.stateFamily === 'relationship') {
+      flat.target = {
+        counterpart: target.counterpartRole === 'world'
+          ? { world: target.counterpartName } : person(target.counterpartRole, target.counterpartName),
+        dimension: target.relationshipDimension || 'other',
+        ...(target.roleCode && { roleCode: target.roleCode }),
+        ...(value.relationshipJudgment && { judgment: value.relationshipJudgment }),
+      };
+    } else {
+      const prefix = value.stateFamily === 'belief' || value.kind === 'reflection' ? 'object' : 'trigger';
+      flat.target = target[`${prefix}Role`] === 'world'
+        ? { world: target[`${prefix}Name`] } : person(target[`${prefix}Role`], target[`${prefix}Name`]);
     }
   }
   const result = Object.fromEntries(['title', 'content', 'reality', 'evidenceMode', 'temporalState', 'revisionAction',
     'confidence', 'importance', 'sourceRefs'].filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
-  return { ...result, classification, subject: person(value.subjectRole, value.subjectName),
+  return { ...result, ...flat, subject: person(value.subjectRole, value.subjectName),
     actors: (value.actorRoles || []).map(actor => ({ role: actor.role, person: person(actor.actorRole, actor.actorName), confidence: actor.confidence })),
     time: value.eventDate || value.eventStart || value.eventEnd ? {
       ...(value.eventDate ? { date: value.eventDate } : {}), ...(value.eventStart ? { start: value.eventStart } : {}),

@@ -23,11 +23,16 @@ import {
   memoryEdgeMethods,
 } from './repository-memories.mjs';
 import { personMethods } from './repository-people.mjs';
-import {
-  retrievalLearningMethods,
-  retrievalContextAndEmbeddingMethods,
-  searchIndexMethods,
-} from './repository-retrieval.mjs';
+import { retrievalTraceMethods } from './repository-retrieval-traces.mjs';
+import { retrievalUsageMethods } from './repository-retrieval-usage.mjs';
+import { rewardObservationMethods } from './repository-reward-observations.mjs';
+import { retrievalStatsMethods } from './repository-retrieval-stats.mjs';
+import { learningStateMethods } from './repository-learning-state.mjs';
+import { rewardApplicationMethods } from './repository-reward-applications.mjs';
+import { plasticityMethods } from './repository-plasticity.mjs';
+import { affectiveActivationMethods } from './repository-affective-activation.mjs';
+import { retrievalContextAndEmbeddingMethods } from './repository-retrieval-context.mjs';
+import { searchIndexMethods } from './repository-search-index.mjs';
 import {
   stateMethods,
   canonicalStateMethods,
@@ -201,7 +206,14 @@ for (const methods of [
   memoryMethods,
   stateMethods,
   ingestionDecisionMethods,
-  retrievalLearningMethods,
+  retrievalTraceMethods,
+  retrievalUsageMethods,
+  rewardObservationMethods,
+  retrievalStatsMethods,
+  learningStateMethods,
+  rewardApplicationMethods,
+  plasticityMethods,
+  affectiveActivationMethods,
   memoryRecordMethods,
   canonicalStateMethods,
   eventContinuityMethods,

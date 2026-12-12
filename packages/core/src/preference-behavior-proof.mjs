@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { calendarDateKey, dateKeyInTimeZone, modelCalendarFields, sourceCalendarTimeKnown } from './calendar-time.mjs';
-import { isCurrentEvidenceSource } from './memory-input.mjs';
+import { isCurrentEvidenceSource } from './evidence-source-helpers.mjs';
 import { PREFERENCE_BEHAVIOR_SIGNALS } from './state-evidence-memory.mjs';
 
 function stableSourceGroup(sourceIds) {

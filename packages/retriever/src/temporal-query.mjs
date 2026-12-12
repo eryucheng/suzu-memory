@@ -22,8 +22,26 @@ export function resolveStructuredTemporalQuery(query, time, now, timeZone) {
   };
 }
 
+const ZH_SCHEDULE_OVERVIEW_PATTERNS = [
+  /^(?:我(?:们)?|咱(?:们)?)?(?:还)?(?:有(?:没有)?|需要|要)(?:哪些|什么|啥)?(?:(?:需要|要)?(?:提醒(?:我(?:们)?|咱(?:们)?)?|(?:我(?:们)?|咱(?:们)?)?(?:记得|注意|办|做|处理))的?)?(?:安排|计划|日程|行程|待办(?:事项)?|提醒(?:事项)?|事项|备忘)(?:吗|呢|啊|呀|吧)?$/u,
+  /^(?:我(?:们)?|咱(?:们)?)?(?:还)?(?:有(?:哪些|什么|啥)|有没有)(?:(?:需要|要)?(?:提醒(?:我(?:们)?|咱(?:们)?)?|(?:我(?:们)?|咱(?:们)?)?(?:记得|注意|办|做|处理))的?)?事(?:情)?(?:吗|呢|啊|呀|吧)?$/u,
+  /^(?:我(?:们)?|咱(?:们)?)?(?:还)?(?:有(?:没有)?|需要|要)(?:哪些|什么|啥)?(?:需要|要)(?:提醒(?:我(?:们)?|咱(?:们)?)?|(?:我(?:们)?|咱(?:们)?)?(?:记得|注意|办|做|处理))的?事(?:情)?(?:吗|呢|啊|呀|吧)?$/u,
+  /^(?:我(?:们)?|咱(?:们)?)?(?:还)?(?:需要|要)(?:提醒(?:我(?:们)?|咱(?:们)?)?|记得|注意|办|做|处理)(?:哪些|什么|啥)(?:事(?:情)?)?(?:吗|呢|啊|呀|吧)?$/u,
+  /^(?:(?:我(?:们)?|咱(?:们)?)?的?)?(?:安排|计划|日程|行程|待办(?:事项)?|提醒(?:事项)?|事项|备忘)(?:有(?:哪些|什么|啥)|是什么)(?:吗|呢|啊|呀|吧)?$/u,
+];
+
+const EN_SCHEDULE_OVERVIEW_PATTERNS = [
+  /^what(?:'s|’s|\s+is|\s+are)?\s+(?:(?:my|our|the|any|upcoming|open|pending)\s+)*(?:schedule|plans?|agenda|reminders?|to-?dos?|tasks?|errands?)(?:\s+(?:do\s+(?:i|we)\s+have|are\s+there|for|on|in))*$/iu,
+  /^(?:(?:do\s+(?:i|we)\s+have|are\s+there|is\s+there)\s+)?(?:any\s+)?(?:(?:upcoming|open|pending)\s+)?(?:reminders?|plans?|tasks?|to-?dos?|errands?|schedule|agenda)(?:\s+(?:due|scheduled|planned|coming\s+up|to\s+do|to\s+remember|to\s+handle|arriving|expected|for|on|in))*$/iu,
+  /^(?:what(?:'s|’s|\s+is|\s+are)|(?:is\s+there\s+)?anything)\s+(?:due|scheduled|planned|coming\s+up|to\s+do|to\s+remember|to\s+handle|arriving|expected)(?:\s+(?:for|on|in))?$/iu,
+];
+
 export function isScheduleOverview(query) {
-  return /^(?:有(?:哪些|什么)(?:安排|计划)|(?:安排|计划)有哪些)$/u.test(query.trim().replace(/[？?。！!]+$/u, '').trim());
+  const normalized = String(query || '').trim().replace(/[？?。！!]+$/u, '').replace(/\s+/gu, ' ').trim();
+  if (!normalized) return false;
+  const compactZh = normalized.replace(/\s+/gu, '');
+  return ZH_SCHEDULE_OVERVIEW_PATTERNS.some(pattern => pattern.test(compactZh))
+    || EN_SCHEDULE_OVERVIEW_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
 export function resolveTemporalQuery(query, now = new Date(), timeZone = DEFAULT_MEMORY_TIME_ZONE) {

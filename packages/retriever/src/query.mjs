@@ -75,7 +75,6 @@ export function normalizedBoundedOccurrences(searchText, term) {
   return indexes;
 }
 
-export function requestedQueryText(query) { return normalizeQuery(query); }
 export function retrievalQueryText(query) { return String(query || '').trim(); }
 
 const ENGLISH_STOP_WORDS = new Set([

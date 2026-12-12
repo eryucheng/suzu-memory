@@ -320,6 +320,24 @@ test("HTTP search forwards an explicit world scope without forcing one for calle
     body: JSON.stringify({ query: "普通查询" }),
   }));
   assert.equal(calls[1].options.world, undefined, "An omitted world is left for the service to resolve.");
+  assert.equal(calls[1].options.personEntityIds, undefined);
+
+  const withPeople = await json(await fetch(address.baseUrl + "/v1/search", {
+    method: "POST", headers: { authorization: "Bearer test-key", "content-type": "application/json" },
+    body: JSON.stringify({ query: "防潮箱", personEntityIds: [" entity-1 ", "entity-2"] }),
+  }));
+  assert.equal(withPeople.status, "success");
+  assert.deepEqual(calls[2].options.personEntityIds, ["entity-1", "entity-2"]);
+
+  for (const invalid of ["entity-1", [123], [""], ["  "]]) {
+    const rejected = await fetch(address.baseUrl + "/v1/search", {
+      method: "POST", headers: { authorization: "Bearer test-key", "content-type": "application/json" },
+      body: JSON.stringify({ query: "防潮箱", personEntityIds: invalid }),
+    });
+    assert.equal(rejected.status, 400);
+    const body = await rejected.json();
+    assert.equal(body.error.code, "INVALID_PERSON_ENTITY_IDS");
+  }
 });
 
 test("HTTP event endpoint is idempotent and exposes pending input without running a model", async (context) => {

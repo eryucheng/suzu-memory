@@ -72,13 +72,13 @@ export function sanitizePriceRevisions(revisions, catalog = DEFAULT_PRICE_CATALO
   return normalized;
 }
 
-function revisionsForModel(modelId, model, customRevisions) {
+function revisionsForModel(modelId, model, customRevisions, catalog) {
   const defaults = (model.revisions || []).map((revision) => ({
     ...revision,
     effectiveFrom: validDate(revision.effectiveFrom),
     origin: "default",
   }));
-  const custom = sanitizePriceRevisions(customRevisions)
+  const custom = sanitizePriceRevisions(customRevisions, catalog)
     .filter((revision) => revision.modelId === modelId)
     .map((revision) => ({ ...revision, origin: "custom" }));
   return [...defaults, ...custom]
@@ -98,7 +98,7 @@ export function resolvePriceRevision({
   const resolved = resolveCatalogModel(catalog, modelName);
   if (!resolved) return null;
   const at = validDate(timestamp) || new Date().toISOString();
-  const revisions = revisionsForModel(resolved.id, resolved.model, customRevisions);
+  const revisions = revisionsForModel(resolved.id, resolved.model, customRevisions, catalog);
   const applicable = revisions.filter((revision) => revision.effectiveFrom <= at);
   const selected = applicable.at(-1) || revisions[0];
   if (!selected) return null;

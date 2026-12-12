@@ -284,7 +284,7 @@ export function planMemoryConsolidation({ metadata = {}, policyVersion = CONSOLI
     organizationInput: { version: organizationInput.version, memories: organizationInput.memories, hash: organizationInput.hash },
     ...(organizeNewMemories ? { organizationMode } : {}),
     ...(newMemoryPlan ? { newMemoryPlan } : organizeNewMemories ? { nearbyContainerIds,
-      containerInput: readOrganizationInput(repository, normalizedAgentId, containers.flatMap(container => [container.id, ...container.memberIds])) } : {}),
+      containerInput: readOrganizationInput(repository, normalizedAgentId, containers.map(container => container.id)) } : {}),
     selectionPolicy,
     ...(excludeNewMemoryIds.length ? { excludeNewMemoryIds } : {}),
     // A child can discover evidence outside the initial candidate list. An edit

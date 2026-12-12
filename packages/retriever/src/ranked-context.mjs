@@ -1,9 +1,11 @@
-import { fuseCandidateLanes } from './candidate-selection.mjs';
-import { lexicalTerms } from './query.mjs';
+import { fuseCandidateLanes, isRawEvidenceMemory, resolveRecallSlotQuota } from './candidate-selection.mjs';
+import { lexicalTerms, segmentedRecallTerms } from './query.mjs';
 import { utteranceStatements } from './query-text.mjs';
 import { createSeedLexicalScorer } from './seed-routes.mjs';
 import { closedStateLabel, goalCalendarLabel, stateStatusLabel } from './context-renderer.mjs';
-import { hasLeadingDialogueReference, memoryWorldsCompatible, reportedStateEvidenceAvailable } from '@suzu-memory/core';
+import { createEvidenceCoverage } from './evidence-coverage.mjs';
+import { createClusterDecayResolver } from './cluster-decay.mjs';
+import { BIG_NEURON_KINDS, hasLeadingDialogueReference, memoryWorldsCompatible, reportedStateEvidenceAvailable } from '@suzu-memory/core';
 
 const normalize = value => String(value || '').normalize('NFKC').toLowerCase();
 const clean = value => normalize(value).trim();
@@ -42,70 +44,6 @@ function verbatimReportRepresentatives(candidates, nodeById, selectable, stateVi
     }
   }
   return { copies, reports };
-}
-
-function createEvidenceCoverage(database, agentId, eligibleMemoryIds, allowsSource, options) {
-  const depthLimit = Math.max(1, Math.trunc(Number(options.maximumChainDepth) || 3));
-  const children = new Map(), direct = new Map(), resolved = new Map();
-  const stats = { queries: 0, edgeRows: 0, sourceRows: 0 };
-  let read;
-  function load(ids, withChildren) {
-    const sourceIds = ids.filter(id => !direct.has(id));
-    const edgeIds = withChildren ? ids.filter(id => !children.has(id)) : [];
-    if (!sourceIds.length && !edgeIds.length) return;
-    read ||= database.prepare(`
-      SELECT memory_id AS parent, source_id AS target, 0 AS is_edge FROM memory_sources link
-        WHERE memory_id IN (SELECT value FROM json_each(?)) AND ${reportedStateEvidenceAvailable('link')}
-      UNION ALL
-      SELECT from_memory_id, to_memory_id, 1 FROM memory_edges edge INDEXED BY memory_edges_from
-        WHERE agent_id = ? AND from_memory_id IN (SELECT value FROM json_each(?)) AND relation = 'supported_by'
-          AND ${reportedStateEvidenceAvailable('edge')}
-      UNION ALL
-      SELECT to_memory_id, from_memory_id, 1 FROM memory_edges INDEXED BY memory_edges_to
-        WHERE agent_id = ? AND to_memory_id IN (SELECT value FROM json_each(?)) AND relation IN ('supports_topic', 'part_of_episode')
-    `);
-    const edges = JSON.stringify(edgeIds);
-    const rows = read.all(JSON.stringify(sourceIds), agentId, edges, agentId, edges);
-    stats.queries++;
-    for (const id of sourceIds) direct.set(id, new Set());
-    for (const id of edgeIds) children.set(id, new Set());
-    for (const row of rows) {
-      if (!row.is_edge) {
-        stats.sourceRows++;
-        if (!allowsSource || allowsSource(row.parent, row.target)) direct.get(row.parent).add(row.target);
-      } else {
-        stats.edgeRows++;
-        if (eligibleMemoryIds.has(row.target)) children.get(row.parent).add(row.target);
-      }
-    }
-  }
-  return { stats, direct, resolved,
-    sourcesFor(ids) {
-      const pending = [...new Set(ids)].filter(id => eligibleMemoryIds.has(id) && !resolved.has(id))
-        .map(id => ({ id, frontier: [id], seen: new Set([id]), sources: new Set() }));
-      // Resolve each root to the same depth, independent of other candidates
-      // or cache warm-up order. Shared rows are read only once per selection.
-      for (let depth = 0; depth <= depthLimit && pending.some(item => item.frontier.length); depth++) {
-        const frontier = [...new Set(pending.flatMap(item => item.frontier))];
-        load(frontier, depth < depthLimit);
-        for (const item of pending) {
-          const next = [];
-          for (const id of item.frontier) {
-            for (const source of direct.get(id)) item.sources.add(source);
-            if (depth === depthLimit) continue;
-            for (const child of children.get(id)) {
-              if (item.seen.has(child)) continue;
-              item.seen.add(child);
-              next.push(child);
-            }
-          }
-          item.frontier = next;
-        }
-      }
-      for (const item of pending) resolved.set(item.id, item.sources);
-      return ids.map(id => resolved.get(id) || new Set());
-    }
-  };
 }
 
 function overlap(left, right, denominator = Math.max) {
@@ -174,7 +112,9 @@ export function selectRankedContext({
         identityKnown: Boolean((node.subject_role && node.subject_role !== 'unknown' && node.subject_key)
           || (node.kind === 'utterance' && node.metadata?.speaker)),
         world: [node.world_id, node.world_frame].join('\u001f'),
-        terms: new Set(lexicalTerms(text)), vector: embeddingVectors.get(node.id) });
+        terms: new Set(lexicalTerms(text)),
+        topicTerms: new Set(segmentedRecallTerms(text)),
+        vector: embeddingVectors.get(node.id) });
     }
     return features.get(node.id);
   };
@@ -214,7 +154,8 @@ export function selectRankedContext({
     if (node.kind !== 'utterance') {
       const counterparts = disputeSides(node.id);
       if (counterparts.length) {
-        units.push({ nodes: [node, ...counterparts].slice(0, maximum), focusId: node.id, relevance: candidate.score });
+        units.push({ nodes: [node, ...counterparts].slice(0, maximum), focusId: node.id, relevance: candidate.score,
+          continuationAnchor: Boolean(candidate.continuationAnchor) });
         continue;
       }
       const revision = revisions?.get(node.id);
@@ -228,6 +169,7 @@ export function selectRankedContext({
         : [node];
       units.push({ nodes: versions,
         focusId: hasCurrent ? current.id : node.id, relevance: candidate.score,
+        continuationAnchor: Boolean(candidate.continuationAnchor),
         ...(revision && hasCurrent && { revision, anchorId: node.id }) });
       continue;
     }
@@ -237,7 +179,8 @@ export function selectRankedContext({
     const needsPredecessor = !needsReply && maximum > 1
       && (node.subject_role === 'agent' || hasLeadingDialogueReference(node.content));
     if (!needsReply && !needsPredecessor) {
-      units.push({ nodes: [node], focusId: node.id, relevance: candidate.score });
+      units.push({ nodes: [node], focusId: node.id, relevance: candidate.score,
+        continuationAnchor: Boolean(candidate.continuationAnchor) });
       continue;
     }
     replyReads.add(node.id);
@@ -250,14 +193,16 @@ export function selectRankedContext({
     if (!reply) {
       // Original wording can itself be requested. Preserve speaker and
       // punctuation so the reader can interpret the utterance.
-      units.push({ nodes: [node], focusId: node.id, relevance: candidate.score });
+      units.push({ nodes: [node], focusId: node.id, relevance: candidate.score,
+        continuationAnchor: Boolean(candidate.continuationAnchor) });
       continue;
     }
     const parsed = byId.get(reply.id)?.node || { ...reply, metadata: JSON.parse(reply.metadata_json || '{}') };
     // With a one-record budget, retain the available answer rather than
     // spending the only slot on the question we already have in the query.
     units.push({ nodes: maximum === 1 ? [parsed] : needsPredecessor ? [parsed, node] : [node, parsed],
-      focusId: needsPredecessor ? node.id : parsed.id, relevance: candidate.score, predecessor: needsPredecessor });
+      focusId: needsPredecessor ? node.id : parsed.id, relevance: candidate.score, predecessor: needsPredecessor,
+      continuationAnchor: Boolean(candidate.continuationAnchor) });
   }
   // Resolve the displayed record after forming dialogue units so paired turns
   // and standalone matches spend the same slot for a verbatim report.
@@ -307,21 +252,167 @@ export function selectRankedContext({
     similarities.set(key, value);
     return value;
   };
+  const clusterDecay = createClusterDecayResolver({
+    database, agentId, eligibleMemoryIds, describe, disputeSides, cosine, options,
+  });
   const preferredId = representativeId(copies.get(preferredMemoryId)?.id || preferredMemoryId);
   const preferredUnit = preferredId && !excluded.has(preferredId)
     ? [...remaining].find(unit => unit.revision ? unit.anchorId === preferredId
       : unit.predecessor ? unit.focusId === preferredId
       : unit.nodes.some(node => node.id === preferredId)) : null;
+  const hasAnyDistilled = [...remaining].some(unit =>
+    Number.isFinite(unit.relevance)
+    && unit.nodes.some(node => !excluded.has(node.id) && !isRawEvidenceMemory(node)),
+  );
+  const quota = resolveRecallSlotQuota(maximum, options);
+  const quotaActive = hasAnyDistilled;
+  let selectedDistilledCount = 0;
+  let selectedRawCount = 0;
+  let clusterWarmed = false;
+  const skippedByQuotaUnits = new Set();
+  const skippedByTurnDedupUnits = new Set();
+  const clusterDecayedIds = new Set();
+  const distilledTurnKeys = new Set();
+  const rawEvidenceTurnKeys = new Set();
+  const PENDING_DISTILLED_MIN_RATIO = 0.5;
+  let turnIndexedCount = 0;
+  let pendingDistilledTurnKeys = null;
+  let pendingDistilledLimit = null;
+
+  const hasAllKeysIn = (keys, targetSet) => keys.size > 0 && [...keys].every(key => targetSet.has(key));
+
+  function syncSelectedTurnKeys() {
+    if (turnIndexedCount >= selected.size) return;
+    const added = [...selected.values()].slice(turnIndexedCount);
+    const addedDistilled = added.filter(node => !isRawEvidenceMemory(node) && !BIG_NEURON_KINDS.includes(node.kind));
+    const addedRaw = added.filter(isRawEvidenceMemory);
+    if (addedDistilled.length) {
+      for (const keys of coverage.turnKeysFor(addedDistilled)) {
+        for (const key of keys) distilledTurnKeys.add(key);
+      }
+    }
+    if (addedRaw.length) {
+      for (const keys of coverage.turnKeysFor(addedRaw)) {
+        for (const key of keys) rawEvidenceTurnKeys.add(key);
+      }
+    }
+    turnIndexedCount = selected.size;
+  }
+
+  function unitFreshNodes(unit, limit) {
+    let fresh = unit.nodes.filter(node => !selected.has(node.id) && !excluded.has(node.id));
+    if (selected.size + fresh.length > limit) fresh = fresh.filter(node => node.id === unit.focusId);
+    if (!fresh.length || (unit.predecessor && !fresh.some(node => node.id === unit.focusId))) return null;
+    return fresh;
+  }
+
+  function unitRelevance(unit, fresh) {
+    return unit.predecessor || unit.revision && fresh.some(node => node.id === unit.focusId) ? unit.relevance
+      : Math.max(...fresh.map(node => relevanceById.get(node.id)
+        ?? (node.id === unit.focusId ? unit.relevance : -Infinity)));
+  }
+
+  function isDuplicateUnit(unit, fresh) {
+    return !unit.versionPair && fresh.every(node => [...selected.values()].some(other => {
+      const a = describe(node), b = describe(other);
+      if (a.world !== b.world || !sameBody(node, other, a, b)) return false;
+      const sameHolder = node.subject_role !== 'unknown' && node.subject_role === other.subject_role && node.subject_key === other.subject_key;
+      if (sameHolder && quotedByState(other, node)) return !carriesStateFrame(node, stateView, options);
+      return a.identityKnown && a.key === b.key || sameHolder && quotedByState(node, other)
+        || (node.metadata?.stateEvidence || node.metadata?.preferenceEvidence)
+        && (other.metadata?.stateEvidence || other.metadata?.preferenceEvidence)
+        && overlap(...coverage.sourcesFor([node.id, other.id])) === 1;
+    }));
+  }
+
+  function hasRemainingDistilledUnit(limit) {
+    for (const unit of remaining) {
+      const fresh = unitFreshNodes(unit, limit);
+      if (!fresh) continue;
+      if (!fresh.some(node => !isRawEvidenceMemory(node))) continue;
+      if (!Number.isFinite(unitRelevance(unit, fresh))) continue;
+      if (isDuplicateUnit(unit, fresh)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function ensurePendingDistilledTurnKeys(limit) {
+    if (pendingDistilledTurnKeys && pendingDistilledLimit === limit) return pendingDistilledTurnKeys;
+    const slotsLeft = Math.max(0, limit - selected.size);
+    const keyScores = new Map();
+    if (slotsLeft > 0) {
+      const rankedDistilled = [];
+      for (const unit of remaining) {
+        const fresh = unitFreshNodes(unit, limit);
+        if (!fresh) continue;
+        const distilled = fresh.filter(node => !isRawEvidenceMemory(node));
+        if (!distilled.length) continue;
+        const relevance = unitRelevance(unit, fresh);
+        if (!Number.isFinite(relevance)) continue;
+        if (isDuplicateUnit(unit, fresh)) continue;
+        const nonBigDistilled = distilled.filter(node => !BIG_NEURON_KINDS.includes(node.kind));
+        rankedDistilled.push({ relevance, nonBigDistilled });
+      }
+      rankedDistilled.sort((left, right) => right.relevance - left.relevance);
+      const cutoff = rankedDistilled.length > slotsLeft ? rankedDistilled[slotsLeft - 1].relevance : -Infinity;
+      const competitive = rankedDistilled.filter(entry => entry.relevance >= cutoff && entry.nonBigDistilled.length > 0);
+      const nodes = competitive.flatMap(entry => entry.nonBigDistilled);
+      if (nodes.length) {
+        const allTurnKeys = coverage.turnKeysFor(nodes);
+        let offset = 0;
+        for (const entry of competitive) {
+          for (let index = 0; index < entry.nonBigDistilled.length; index++) {
+            for (const key of allTurnKeys[offset + index]) {
+              keyScores.set(key, Math.max(keyScores.get(key) ?? -Infinity, entry.relevance));
+            }
+          }
+          offset += entry.nonBigDistilled.length;
+        }
+      }
+    }
+    pendingDistilledTurnKeys = keyScores;
+    pendingDistilledLimit = limit;
+    return keyScores;
+  }
+
   function rankUntil(limit) {
+    pendingDistilledTurnKeys = null;
     while (remaining.size && selected.size < limit) {
       let best = null;
       for (const unit of !selected.size && preferredUnit ? [preferredUnit] : remaining) {
-        let fresh = unit.nodes.filter(node => !selected.has(node.id) && !excluded.has(node.id));
-        if (selected.size + fresh.length > limit) fresh = fresh.filter(node => node.id === unit.focusId);
-        if (!fresh.length || (unit.predecessor && !fresh.some(node => node.id === unit.focusId))) continue;
-        const relevance = unit.predecessor || unit.revision && fresh.some(node => node.id === unit.focusId) ? unit.relevance
-          : Math.max(...fresh.map(node => relevanceById.get(node.id)
-            ?? (node.id === unit.focusId ? unit.relevance : -Infinity)));
+        let fresh = unitFreshNodes(unit, limit);
+        if (!fresh) continue;
+        const bypassPolicy = (!selected.size && unit === preferredUnit) || unit.continuationAnchor;
+        if (quotaActive && !bypassPolicy) {
+          let rawAdd = fresh.filter(isRawEvidenceMemory).length;
+          if (rawAdd > 0) {
+            if (selectedRawCount >= quota.rawCap) {
+              skippedByQuotaUnits.add(unit);
+              continue;
+            }
+            if (selectedRawCount + rawAdd > quota.rawCap) {
+              if (unit.predecessor) {
+                skippedByQuotaUnits.add(unit);
+                continue;
+              }
+              fresh = fresh.filter(node => node.id === unit.focusId);
+              rawAdd = fresh.filter(isRawEvidenceMemory).length;
+              if (!fresh.length || selectedRawCount + rawAdd > quota.rawCap) {
+                skippedByQuotaUnits.add(unit);
+                continue;
+              }
+            }
+            const distilledAdd = fresh.length - rawAdd;
+            const neededDistilled = Math.max(0, quota.distilledFloor - (selectedDistilledCount + distilledAdd));
+            if (selected.size < maximum && selected.size + fresh.length + neededDistilled > maximum
+              && hasRemainingDistilledUnit(limit)) {
+              skippedByQuotaUnits.add(unit);
+              continue;
+            }
+          }
+        }
+        const relevance = unitRelevance(unit, fresh);
         if (!Number.isFinite(relevance)) continue;
         // Redundancy only lowers nonnegative relevance. Keep equal upper
         // bounds in the comparison so the existing tie order stays intact.
@@ -329,30 +420,64 @@ export function selectRankedContext({
           prunedComparisons++;
           continue;
         }
+        if (!bypassPolicy && fresh.every(isRawEvidenceMemory)) {
+          syncSelectedTurnKeys();
+          const unitTurnKeys = coverage.turnKeysFor(unit.nodes);
+          if (unitTurnKeys.some(keys => hasAllKeysIn(keys, distilledTurnKeys))) {
+            skippedByTurnDedupUnits.add(unit);
+            remaining.delete(unit);
+            continue;
+          }
+          const freshTurnKeys = fresh.length === unit.nodes.length
+            ? unitTurnKeys
+            : coverage.turnKeysFor(fresh);
+          if (freshTurnKeys.every(keys => hasAllKeysIn(keys, rawEvidenceTurnKeys))) {
+            skippedByTurnDedupUnits.add(unit);
+            remaining.delete(unit);
+            continue;
+          }
+          const pendingKeyScores = ensurePendingDistilledTurnKeys(limit);
+          const minDistilledRelevance = relevance > 0 ? relevance * PENDING_DISTILLED_MIN_RATIO : relevance;
+          if (unitTurnKeys.some(keys => keys.size > 0
+            && [...keys].every(key => (pendingKeyScores.get(key) ?? -Infinity) >= minDistilledRelevance))) {
+            skippedByTurnDedupUnits.add(unit);
+            continue;
+          }
+        }
         // Identical wording for the same holder/world adds no new information.
         // Other overlap only lowers priority; different facts are never deleted.
-        const duplicate = !unit.versionPair && fresh.every(node => [...selected.values()].some(other => {
-          const a = describe(node), b = describe(other);
-          if (a.world !== b.world || !sameBody(node, other, a, b)) return false;
-          const sameHolder = node.subject_role !== 'unknown' && node.subject_role === other.subject_role && node.subject_key === other.subject_key;
-          if (sameHolder && quotedByState(other, node)) return !carriesStateFrame(node, stateView, options);
-          return a.identityKnown && a.key === b.key || sameHolder && quotedByState(node, other)
-            || (node.metadata?.stateEvidence || node.metadata?.preferenceEvidence)
-            && (other.metadata?.stateEvidence || other.metadata?.preferenceEvidence)
-            && overlap(...coverage.sourcesFor([node.id, other.id])) === 1;
-        }));
-        if (duplicate) continue;
+        if (isDuplicateUnit(unit, fresh)) continue;
         const redundancy = fresh.reduce((sum, node) => sum + Math.max(0,
           ...[...selected.values()].map(other => similarity(node, other))), 0) / fresh.length;
-        const utility = relevance * (1 - redundancy / 2) * sourcePressure(fresh);
-        if (!best || utility > best.utility) best = { unit, fresh, relevance, redundancy, utility };
+        if (!bypassPolicy && selected.size > 0 && !clusterWarmed) {
+          clusterWarmed = true;
+          const batch = [...selected.values()];
+          for (const candidateUnit of remaining) {
+            for (const candidateNode of candidateUnit.nodes) batch.push(candidateNode);
+          }
+          clusterDecay.preload(batch);
+        }
+        const cluster = bypassPolicy ? 1 : clusterDecay.clusterPressure(fresh, selected);
+        if (cluster < 1) {
+          for (const node of fresh) clusterDecayedIds.add(node.id);
+        }
+        const utility = relevance * (1 - redundancy / 2) * sourcePressure(fresh) * cluster;
+        if (!best || utility > best.utility) best = { unit, fresh, relevance, redundancy, cluster, utility };
       }
       if (!best) break;
       remaining.delete(best.unit);
-      for (const node of best.fresh) selected.set(node.id, node);
+      skippedByQuotaUnits.delete(best.unit);
+      skippedByTurnDedupUnits.delete(best.unit);
+      pendingDistilledTurnKeys = null;
+      for (const node of best.fresh) {
+        selected.set(node.id, node);
+        if (isRawEvidenceMemory(node)) selectedRawCount++;
+        else selectedDistilledCount++;
+      }
       const { revision, anchorId } = best.unit;
       decisions.push({ memoryIds: best.fresh.map(node => node.id), relevance: best.relevance,
         redundancy: best.redundancy, utility: best.utility,
+        ...(best.cluster < 1 && { clusterPressure: best.cluster }),
         ...(revision && best.fresh.some(node => node.id === revision.node.id) && {
           revision: { anchorMemoryId: anchorId, memoryId: revision.node.id, edges: revision.path },
         }) });
@@ -361,7 +486,18 @@ export function selectRankedContext({
       candidateCount: pool.length, unitCount: units.length, selectedRecordCount: selected.size,
       coverageQueries: coverage.stats.queries, coverageEdgeRows: coverage.stats.edgeRows, coverageSourceRows: coverage.stats.sourceRows,
       coverageMemoryCount: coverage.direct.size, coverageRootCount: coverage.resolved.size, prunedComparisons,
+      clusterDecayedCount: clusterDecayedIds.size,
       replyLookupCount: replyReads.size, replyRows, decisions: [...decisions],
+      slotQuota: {
+        maximum,
+        distilledFloor: quota.distilledFloor,
+        rawCap: quota.rawCap,
+        quotaApplied: quotaActive,
+        selectedDistilledCount,
+        selectedRawCount,
+        skippedByQuota: skippedByQuotaUnits.size,
+        skippedByTurnDedup: skippedByTurnDedupUnits.size,
+      },
     } };
   }
   return { ...rankUntil(maximum), rankUntil };

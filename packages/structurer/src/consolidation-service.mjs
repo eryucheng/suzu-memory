@@ -1,8 +1,7 @@
-import { resolveModelOutput, markDecodedModelOutput } from '@suzu-memory/core';
 import { randomUUID } from "node:crypto";
 import { assertEventSourceExecutionCurrent, organizationInputIsCurrent, assertOrganizationInputCurrent, organizationInputMatchesEarlierLinks,
   DIRECT_INGESTION_MEMORY_KINDS, readOrganizationInput, readOrganizationWorkInput, prepareModelRequest,
-  updateAssociationGraph } from '@suzu-memory/core';
+  updateAssociationGraph, resolveModelOutput, markDecodedModelOutput, truncatedModelReceipt } from '@suzu-memory/core';
 import { applyEventContinuity, findOrganizationHistoryCandidates, syncOrganizationCandidateEmbeddings } from '@suzu-memory/analysis';
 
 import { proposeRelationsForBatch, prepareRelationGeneration } from "./relation-service.mjs";
@@ -12,10 +11,9 @@ import { createConsolidationGenerationBatch, prepareConsolidationGeneration } fr
 import { runBudgetedMemoryParts, blockedMemoryPartsError, memoryBudgetError } from "./budgeted-parts.mjs";
 import { consolidationProgress, structureContextForPart, partitionConsolidationPart, sharesAnchorPrefix } from './consolidation-parts.mjs';
 import { planMemoryConsolidation, selectConsolidationContext } from './consolidation-planner.mjs';
-import { prepareStructureMemberships, stageStructureMemberships, finalizeStructurePlans,
-  } from './structure-plans.mjs';
+import { prepareStructureMemberships, stageStructureMemberships, finalizeStructurePlans } from './structure-plans.mjs';
 import { ORGANIZATION_PLAN_VERSION, organizationBudget, planNewMemoryGroups, newOrganizationPart,
-  partitionOrganizationPart, prepareOrganizationPart } from './organization-token-budget.mjs';
+  partitionOrganizationPart, prepareOrganizationPart, resolveOrganizationHistoryPrefix } from './organization-token-budget.mjs';
 
 const NON_RETRYABLE_CONSOLIDATION_ERROR_CODES = new Set([
   "MEMORY_STRUCTURE_INPUT_TOO_LARGE",
@@ -41,12 +39,48 @@ function isRetryableStructurePlanFailure(group) {
     && isRetryableConsolidationErrorCode(group.failure.code));
 }
 
+function hasRetryableStaleOutput(report) {
+  if (report?.status !== "partial-failure") return false;
+  return Boolean(
+    report.rejected?.some(item => item.category === "stale-input" && item.retryable)
+    || report.expiredMemoryIds?.length > 0,
+  );
+}
+
 function retryableStaleOutputs(part) {
   if (part.status !== "completed" || part.result?.status !== "partial-failure") return [];
   const covered = new Set([...(part.coveredOutputs || []), ...(part.completedOutputs || [])]);
   return ["structure", "relations", "continuity"].filter(key =>
-    !covered.has(key) && part[key]?.status === "partial-failure"
-    && part[key].rejected?.some(item => item.category === "stale-input" && item.retryable));
+    !covered.has(key) && hasRetryableStaleOutput(part[key]));
+}
+
+function stalePartialAnchorIds(part, triggerIds) {
+  const anchors = part.relationContext?.anchorMemoryIds || [];
+  const anchorSet = new Set(anchors.length ? anchors : triggerIds);
+  const affected = [];
+  for (const key of retryableStaleOutputs(part)) {
+    const report = part[key];
+    if (key === "continuity") {
+      for (const id of report?.expiredMemoryIds || []) {
+        if (anchorSet.has(id)) affected.push(id);
+      }
+      continue;
+    }
+    for (const item of report?.rejected || []) {
+      if (item.category !== "stale-input" || !item.retryable) continue;
+      const candidate = item.candidate;
+      const candidateIds = candidate && typeof candidate === "object"
+        ? [
+          ...(Array.isArray(candidate.memberIds) ? candidate.memberIds : []),
+          ...(candidate.fromMemoryId ? [candidate.fromMemoryId] : []),
+          ...(candidate.toMemoryId ? [candidate.toMemoryId] : []),
+        ].filter(id => anchorSet.has(id))
+        : [];
+      if (candidateIds.length) affected.push(...candidateIds);
+      else affected.push(...anchors);
+    }
+  }
+  return affected;
 }
 
 function resumeRetryablePlannedWork(progress) {
@@ -55,6 +89,10 @@ function resumeRetryablePlannedWork(progress) {
       const covered = [...new Set([...(part.coveredOutputs || []), ...(part.completedOutputs || [])])];
       if (covered.length) part.coveredOutputs = covered;
       else delete part.coveredOutputs;
+      const coveredSet = new Set(covered);
+      for (const key of ["structure", "relations", "continuity"]) {
+        if (!coveredSet.has(key) && hasRetryableStaleOutput(part[key])) delete part[key];
+      }
       part.status = "pending";
       delete part.outputRetried;
       delete part.error;
@@ -101,11 +139,8 @@ export async function runMemoryConsolidation({
   leaseSeconds = 900,
 } = {}) {
   if (!repository) throw new Error("Memory consolidation requires a repository.");
-  const normalizedAgentId = clean(agentId);
-  const normalizedRunId = clean(runId);
-  if (!normalizedAgentId || !normalizedRunId) {
-    throw new Error("Memory consolidation requires agentId and runId.");
-  }
+  const normalizedAgentId = clean(agentId), normalizedRunId = clean(runId);
+  if (!normalizedAgentId || !normalizedRunId) throw new Error("Memory consolidation requires agentId and runId.");
   let run = repository.getConsolidationRun(normalizedAgentId, normalizedRunId);
   if (!run) throw new Error("Consolidation run does not exist for this Agent.");
   const unified = run.metadata.organizationMode === 'unified-v1';
@@ -132,7 +167,7 @@ export async function runMemoryConsolidation({
       const replannedInputHash = split ? read(repository, normalizedAgentId, split.memories.map(memory => memory.id)).hash : '';
       const savedPlan = run.metadata.newMemoryPlan;
       const newMemoryPlan = savedPlan && planNewMemoryGroups({ repository, agentId: normalizedAgentId,
-        memoryIds: triggerMemoryIds, generator: structureGenerator, tokenBudget: organizationTokenBudget });
+        memoryIds: triggerMemoryIds, generator: structureGenerator, tokenBudget: organizationTokenBudget, embeddingModel: embeddingProvider?.model });
       replacement = planMemoryConsolidation({ repository, agentId: normalizedAgentId,
         triggerMemoryIds, ...run.metadata.selectionPolicy, excludeNewMemoryIds: run.metadata.excludeNewMemoryIds,
         metadata: { replannedFrom: run.id, ...(replannedInputHash ? { replannedInputHash } : {}),
@@ -206,7 +241,7 @@ export async function runMemoryConsolidation({
     const memoryIds = [...anchorMemoryIds, ...candidateMemoryIds];
     const localStructure = unified && type === 'structure' && part.nearbyContainerIds !== undefined;
     return { ...options, ...(type === 'relations' && part.requiresFullRelationEvidence && { useSourceExcerpts: false }),
-      ...(planned ? { sharedNewFirst: true,
+      ...(planned ? { historicalPrefix: true, sharedNewFirst: false,
         ...(type === 'relations' ? { useSourceExcerpts: false, maximumProposals: null } : {}) } : {}),
       repository, agentId: normalizedAgentId, batchId: `${part.id}:${type}`,
       memoryIds,
@@ -349,15 +384,22 @@ export async function runMemoryConsolidation({
           part.relationContext.anchorMemoryIds = active;
         }
         if (!active.length) return { prepared: {} };
+        const historyPrefix = resolveOrganizationHistoryPrefix({
+          repository, agentId: normalizedAgentId, runId: run.id, parts: progress.parts, index,
+          selectionPolicy: run.metadata.selectionPolicy, excludedIds: run.metadata.excludeNewMemoryIds || [],
+          embeddingModel: embeddingProvider?.model, includeContinuity: Boolean(fixed),
+        });
         const { request, prepared, budgetFailure, budgetOverflow, inputTokens, reservedOutputTokens, totalTokens,
-          relationContext, nearbyContainerIds, plannedStructureIds, continuitySelection, associationMemoryIds } = prepareOrganizationPart(part, {
+          relationContext, historicalOrder, historicalMemoryDefaults, nearbyContainerIds, plannedStructureIds, continuitySelection, associationMemoryIds } = prepareOrganizationPart(part, {
           repository, agentId: normalizedAgentId, budget, selectionPolicy: run.metadata.selectionPolicy,
           structurePlans: progress.structurePlans, structureOptions, relationOptions, earlierMemoryIds,
-          includeContinuity: Boolean(fixed),
+          includeContinuity: Boolean(fixed), ...historyPrefix,
           excludedIds: [...(run.metadata.excludeNewMemoryIds || []), ...laterIds], embeddingModel: embeddingProvider?.model,
         });
         delete part.materialTokens;
-        Object.assign(part, { relationContext, nearbyContainerIds, plannedStructureIds, continuitySelection,
+        Object.assign(part, { relationContext, historicalOrder,
+          ...(historicalMemoryDefaults ? { historicalMemoryDefaults } : {}),
+          nearbyContainerIds, plannedStructureIds, continuitySelection,
           requestTokens: { input: inputTokens, output: reservedOutputTokens, total: totalTokens,
             ...(budgetOverflow && { target: budget.maximumRequestTokens }) } });
         if (budgetFailure) throw memoryBudgetError(budgetFailure);
@@ -392,8 +434,8 @@ export async function runMemoryConsolidation({
             generation = receipt = await structureGenerator(request);
           } catch (error) {
             receipt = error;
-            settleAssociations();
-            throw error;
+            generation = truncatedModelReceipt(request, error);
+            if (!generation) { settleAssociations(); throw error; }
           } finally {
             if (receipt) await recordUsage({ generation: receipt, agentId: normalizedAgentId, batchId: part.id,
               usageLedgerPath: structureOptions.usageLedgerPath, warnings: [], feature: 'memory-organization-membership' });
@@ -430,7 +472,11 @@ export async function runMemoryConsolidation({
           if (result.status === 'fulfilled') {
             const { snapshot, ...report } = result.value;
             part[key] = report;
-            if (planned) part.completedOutputs = [...new Set([...(part.completedOutputs || []), key])];
+            const hasStaleRejection = report.rejected?.some(item => item.category === 'stale-input' && item.retryable);
+            const hasExpiredMemories = report.expiredMemoryIds?.length > 0;
+            if (planned && report.status !== 'partial-failure' && !hasStaleRejection && !hasExpiredMemories) {
+              part.completedOutputs = [...new Set([...(part.completedOutputs || []), key])];
+            }
           } else if (planned && result.reason.category === 'stale-input') {
             part[key] = { status: 'partial-failure',
               rejected: [{ code: result.reason.code, category: result.reason.category, error: result.reason.message, retryable: true }] };
@@ -482,7 +528,7 @@ export async function runMemoryConsolidation({
       if (changed.length) {
         const incompleteIds = [
           ...retryableBlockedParts.flatMap(part => part.relationContext?.anchorMemoryIds || []),
-          ...retryablePartialParts.flatMap(part => part.relationContext?.anchorMemoryIds || []),
+          ...retryablePartialParts.flatMap(part => stalePartialAnchorIds(part, run.triggerIds)),
           ...retryablePlanFailures.flatMap(group => group.memberIds || []),
         ];
         return replan([...new Set([...changed, ...incompleteIds])]);

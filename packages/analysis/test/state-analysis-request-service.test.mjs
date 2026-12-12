@@ -3,6 +3,7 @@ import test from 'node:test';
 import os from 'node:os';
 import path from 'node:path';
 import { createTestDirectory } from '../../../test/support/suite-resources.mjs';
+import { modelOutputContract } from '../../../test/support/model-output-fields.mjs';
 import {
   MemoryRepository, openMemoryDatabase, readReportedStateDraft, resolveReportedStateProposal, resolvePreferenceStateProposal,
   measureModelInputTokens, MEMORY_STATE_FAMILIES, MODEL_TOKEN_BUDGETS,
@@ -12,7 +13,7 @@ import { withUsageRecorder } from '@suzu-memory/usage-ledger';
 import { runSemanticMemoryMaintenance } from '@suzu-memory/maintenance';
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
 import { retrieveMemories } from '@suzu-memory/retriever';
-import { STATE_JUDGMENT_SCHEMAS, processStateAnalysisRequest, processPendingStateAnalysisRequests } from '../src/index.mjs';
+import { STATE_JUDGMENT_SCHEMAS, stateJudgmentSchema, inspectStateJudgmentResults, processStateAnalysisRequest, processPendingStateAnalysisRequests } from '../src/index.mjs';
 import { createStateJudgmentBatch } from '../src/state-judgment-batch.mjs';
 import { applyPreferenceJudgment } from '../src/state-judgment-engine.mjs';
 import { stateJudgmentFixture, taskEvidence } from './state-judgment-fixture.mjs';
@@ -262,9 +263,10 @@ function add(fixture, options) {
 
 function seedComparisonStates({ repository, request }, count, embeddingModel) {
   const family = request.state_family;
+  const kind = { goal: 'plan', habit: 'belief_state', preference: 'preference' }[family] || 'fact';
   for (let index = 0; index < count; index++) {
     const id = `${family}-${request.subject_key}-history-${index}`;
-    repository.upsertMemory({ id, agentId, kind: family === 'goal' ? 'plan' : 'fact',
+    repository.upsertMemory({ id, agentId, kind,
       layer: 'semantic', title: id, content: 'Earlier state', canonicalKey: id,
       subjectRole: request.subject_role, subjectKey: request.subject_key,
       stateFamily: family, representationLayer: 'reported' });
@@ -398,7 +400,6 @@ test('the rendered general system message is byte-identical across task subsets 
     const root = setupRequest({ batchId: 'first-subset', stateFamily: 'goal', content });
     t.after(() => root.database.close());
     add(root, { batchId: 'first-subset', stateFamily: 'habit', suffix: '2', content });
-    add(root, { batchId: 'second-subset', stateFamily: 'condition', suffix: '3', content });
     const messages = [];
     let pendingOutput;
     const provider = createOpenAiCompatibleStructuredGenerator({
@@ -409,13 +410,16 @@ test('the rendered general system message is byte-identical across task subsets 
           message: { content: JSON.stringify(pendingOutput) } }] }), { status: 200 });
       },
     });
-    await processPendingStateAnalysisRequests({ repository: root.repository, agentId, firstStageBatchOptions: { concurrency: 1 },
+    const run = () => processPendingStateAnalysisRequests({ repository: root.repository, agentId, firstStageBatchOptions: { concurrency: 1 },
       generator: call => {
         assert.equal(call.promptLanguage, language);
         pendingOutput = stateJudgmentFixture(call, () => ({ observations: [] })).output;
         return provider(call);
       },
     });
+    await run();
+    add(root, { batchId: 'second-subset', stateFamily: 'condition', suffix: '3', content });
+    await run();
     assert.equal(messages.length, 2);
     assert.equal(messages[0], messages[1]);
     prompts.set(language, messages[0]);
@@ -533,14 +537,15 @@ test('a truncated batch refreshes the successor after its predecessor settles an
   const { database, repository } = setupRequest({ stateFamily: 'goal' });
   t.after(() => database.close());
   const calls = [];
-  const ids = ['first', 'second', 'sibling'];
+  const ids = ['first', 'second'];
   const batch = createStateJudgmentBatch({ agentId, requestIds: ids, generator: async call => {
     const tasks = call.stateAnalysisTasks;
     calls.push(tasks.map(task => task.stateAnalysisRequestId));
-    const truncated = calls.length === 1;
-    const results = tasks.filter(task => !truncated || task.stateAnalysisRequestId === 'sibling')
-      .map(({ taskId, family }) => ({ taskId, family, matchRef: '', observations: [], links: [] }));
-    return { output: { results }, metadata: { outputTruncated: truncated } };
+    if (calls.length === 1) {
+      throw Object.assign(new Error('Output truncated'), { code: 'MAX_TOKENS', outputTruncated: true, partialOutput: { results: [] }, metadata: { outputTruncated: true } });
+    }
+    const results = tasks.map(({ taskId, family }) => ({ taskId, family, matchRef: '', observations: [], links: [] }));
+    return { output: { results } };
   } });
   const paid = { requestId: 'already-paid', output: { observations: [] } };
   let predecessorSettled = false;
@@ -896,28 +901,26 @@ test('a truncated response retries the missing predecessor before its same-subje
     processPendingStateAnalysisRequests({ repository, agentId, usageLedgerPath: 'test-usage.jsonl', generator: async call => {
     const ids = call.stateAnalysisTasks.map(task => task.stateAnalysisRequestId);
     calls.push(ids);
-    if (calls.length === 1) return {
-      ...stateJudgmentFixture(call, task => task.target.stateLabel === '交初稿' ? null
-        : { matchRef: task.earlierTaskIds[0] ?? '' }),
-      metadata: { outputTruncated: true }, usage: { prompt_tokens: 32 },
-    };
-    if (ids[0] === root.request.id) {
-      assert.equal(repository.getStateAnalysisRequest(agentId, sibling.request.id).status, 'completed');
-      return { ...stateJudgmentFixture(call, () => ({ row: { intent: 'commitment' } })), usage: { prompt_tokens: 32 } };
+    if (calls.length === 1) {
+      const partial = stateJudgmentFixture(call, task => task.target.stateLabel === '交初稿' ? null
+        : { matchRef: task.earlierTaskIds[0] ?? '' });
+      throw Object.assign(new Error('Output truncated'), partial, {
+        code: 'MAX_TOKENS', outputTruncated: true, partialOutput: partial.output,
+        metadata: { outputTruncated: true }, usage: { prompt_tokens: 32 },
+      });
     }
-    const predecessor = repository.getStateAnalysisRequest(agentId, root.request.id);
-    assert.equal(predecessor.status, 'completed');
-    assert.ok(predecessor.metadata.stateJudgmentResult.stateId);
-    return stateJudgmentFixture(call, task => {
-      assert.deepEqual(task.earlierTaskIds, []);
-      const [candidate] = task.candidateIds;
-      assert.ok(candidate);
-      return { matchRef: candidate, row: { stance: 'deny', phase: 'cancelled', change: 'cancel', intent: 'commitment' },
-        links: [{ from: task.memoryIds[0], to: candidate, relation: 'replaces', overlap: 'exact' }] };
-    });
+    assert.equal(repository.getStateAnalysisRequest(agentId, sibling.request.id).status, 'completed');
+    assert.equal(repository.getStateAnalysisRequest(agentId, later.request.id).status, 'pending');
+    return {
+      ...stateJudgmentFixture(call, task => task.target.stateLabel === '交初稿'
+        ? { row: { intent: 'commitment' } }
+        : { matchRef: task.earlierTaskIds[0], row: { stance: 'deny', phase: 'cancelled', change: 'cancel', intent: 'commitment' },
+          links: [{ from: task.memoryIds[0], to: task.earlierTaskIds[0], relation: 'replaces', overlap: 'exact' }] }),
+      usage: { prompt_tokens: 32 },
+    };
   } }));
   assert.deepEqual(new Set(calls[0]), new Set([root.request.id, later.request.id, sibling.request.id]));
-  assert.deepEqual(calls.slice(1), [[root.request.id], [later.request.id]]);
+  assert.deepEqual(calls.slice(1), [[root.request.id, later.request.id]]);
   const first = charges[0].metadata.stateJudgmentBatch;
   const taskId = id => first.tasks.find(task => task.stateAnalysisRequestId === id).taskId;
   assert.deepEqual(first.retryReasons, {
@@ -1013,7 +1016,7 @@ for (const fault of ['missing', 'invalid', 'save', 'apply', 'prepare', 'refresh'
           return { row, matchRef: candidate.id, links: [{ from: task.memoryIds[0], to: candidate.id,
             relation: 'replaces', overlap: 'exact' }] };
         }
-        if (ids[index] === third.request.id && calls.length > 1) assert.equal(current(next).status, 'completed');
+        if (ids[index] === third.request.id && !ids.includes(next.request.id)) assert.equal(current(next).status, 'completed');
         return {};
       });
       return { ...result, requestId: 'ordered-'+calls.length, usage: { prompt_tokens: 20 },
@@ -1219,21 +1222,23 @@ test('duplicate observations keep the best cited judgment for a memory and redac
 });
 
 test('state judgment binds empty citations only for a memory with exactly one source', async t => {
-  for (const [primary, secondary, rule] of [
-    ['I am working night shifts this week.', 'My schedule confirms the night shifts.', /exactly one source, \[\] refers to that source/u],
-    ['我这几天在值夜班。', '排班表也确认了这几天的夜班。', /记忆只有一个来源时，\[\] 指代该来源/u],
+  for (const [primary, secondary, expectedLanguage, omitSingle] of [
+    ['I am working night shifts this week.', 'My schedule confirms the night shifts.', 'en', true],
+    ['我这几天在值夜班。', '排班表也确认了这几天的夜班。', 'zh', false],
   ]) {
     const other = setupRequest({ suffix: '2', stateFamily: 'condition', content: secondary });
     t.after(() => other.database.close());
     const f = add(other, { stateFamily: 'condition', content: primary, additionalEvidence: [other] });
     f.repository.linkSource(f.memory.id, other.source.id, 'verbatim');
     const result = await analyze(f, async call => {
-      assert.match(call.systemPrompt, rule);
+      assert.equal(call.promptLanguage, expectedLanguage);
+      assert.equal(/\p{Script=Han}/u.test(call.systemPrompt), expectedLanguage !== 'en');
+      assert.equal(call.modelSchema.properties.results.items.properties.observations.items.required.includes('sourceIds'), false);
       const response = stateJudgmentFixture(call);
       const observations = response.output.results[0].observations;
-      const multiple = observations.find(row => row.sourceIds.length === 2);
-      const material = JSON.parse(call.input);
-      const citation = material.sourceRecords.find(source => source.content === primary).id;
+      if (omitSingle) delete observations.find(row => row.sourceIds.length === 0)?.sourceIds;
+      const multiple = observations.find(row => row.sourceIds?.length === 2);
+      const citation = JSON.parse(call.input).sourceRecords.find(source => source.content === primary).id;
       observations.push({ ...multiple, sourceIds: [] });
       multiple.sourceIds = [citation];
       return response;
@@ -2318,4 +2323,868 @@ test('two preference subcategory exceptions keep independent keys under the same
   assert.equal(f.repository.getMemory(exceptions[0].exception.id).status, 'deleted');
   assert.equal(f.repository.getMemory(exceptions[1].exception.id).status, 'active');
   assert.equal(f.repository.getMemory(root.id).status, 'active');
+});
+
+test('conflict-free requests across batch_ids merge by lane, deduplicate shared pools, and batch draft embeddings', async t => {
+  const userSpeaker = { speakerIdentity: { actorRole: 'user', actorKey: 'user' } };
+  const zhouSpeaker = { speakerIdentity: { actorRole: 'other', actorKey: 'zhou' } };
+  const b1Goal = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'goal', targetLabel: '完成春季画展',
+    content: '我计划完成春季画展，也习惯周末去画室。', sourceAt: '2026-07-10T10:00:00Z', sourceMetadata: userSpeaker });
+  t.after(() => b1Goal.database.close());
+  const { repository } = b1Goal;
+  repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'user', displayName: '小林' });
+  repository.ensureActorEntity({ agentId, actorRole: 'other', actorKey: 'zhou', displayName: '小周' });
+  repository.upsertMemoryRole({ agentId, memoryId: b1Goal.memory.id, role: 'participant', actorRole: 'other', actorKey: 'zhou' });
+  const b2Habit = add(b1Goal, { batchId: 'B2', suffix: '2', stateFamily: 'habit', targetLabel: '周末去画室',
+    sharedEvidence: b1Goal });
+  const b3Condition = add(b1Goal, { batchId: 'B3', suffix: '3', stateFamily: 'condition',
+    subjectRole: 'other', subjectKey: 'zhou', targetLabel: '手腕酸痛', content: '我最近手腕酸痛，画画要歇着来。',
+    sourceAt: '2026-07-10T11:00:00Z', sourceMetadata: zhouSpeaker, requestMetadata: { subjectName: '小周' },
+    additionalEvidence: [{ memory: b1Goal.memory, source: b1Goal.source }] });
+  const b1Pref = add(b1Goal, { batchId: 'B1', suffix: '4', stateFamily: 'preference', targetLabel: '冷萃咖啡',
+    content: '我一直很喜欢冷萃咖啡。', sourceAt: '2026-07-10T10:05:00Z', sourceMetadata: userSpeaker });
+  const b2Pref = add(b1Goal, { batchId: 'B2', suffix: '5', stateFamily: 'preference',
+    subjectRole: 'other', subjectKey: 'zhou', targetLabel: '乌龙茶', content: '我平时最喜欢喝乌龙茶。',
+    sourceAt: '2026-07-10T10:10:00Z', sourceMetadata: zhouSpeaker, requestMetadata: { subjectName: '小周' } });
+  const embedBatches = [];
+  const embeddingProvider = Object.assign(async () => assert.fail('Use embedMany for cross-batch drafts.'), {
+    model: 'cross-batch-embed', dimensions: 2,
+    async embedMany(texts) {
+      embedBatches.push(texts);
+      return { model: 'cross-batch-embed', vectors: texts.map(() => [1, 0]) };
+    },
+  });
+  for (const fixture of [b1Goal, b2Habit, b3Condition, b1Pref, b2Pref]) seedComparisonStates(fixture, 7, embeddingProvider.model);
+  const calls = [];
+  const result = await processPendingStateAnalysisRequests({ repository, agentId, embeddingProvider, generator: async call => {
+    const input = JSON.parse(call.input);
+    calls.push({ lane: call.stateFamily, taskCount: input.tasks.length, input, tasks: call.stateAnalysisTasks });
+    return stateJudgmentFixture(call, task => {
+      if (task.family === 'condition') {
+        const own = task.memoryIds.find(id => {
+          const memory = input.memories.find(m => m.id === id);
+          const text = memory?.content || input.sourceRecords.find(s => s.id === memory?.contentSourceId)?.content || '';
+          return text.includes('手腕酸痛');
+        });
+        return { observations: [{ memoryId: own, sourceIds: [], verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same',
+          basis: 'self_report', stance: 'affirm', time: 'current', change: 'none', value: '手腕酸痛', scope: '',
+          confidence: 0.96, reason: '小周本人陈述。', conditionKind: 'health', effect: 'constrains' }] };
+      }
+      return {};
+    });
+  } });
+  assert.equal(calls.length, 2);
+  const general = calls.find(item => item.lane === 'general');
+  const pref = calls.find(item => item.lane === 'preference');
+  assert.equal(general.taskCount, 3);
+  assert.equal(pref.taskCount, 2);
+  assert.equal(general.input.sourceRecords.length, 2);
+  assert.equal(general.input.memories.length, 3);
+  const byGeneralReq = new Map(general.tasks.map(({ taskId, stateAnalysisRequestId }) =>
+    [stateAnalysisRequestId, general.input.tasks.find(item => item.taskId === taskId)]));
+  assert.deepEqual(byGeneralReq.get(b1Goal.request.id).memoryIds, byGeneralReq.get(b2Habit.request.id).memoryIds);
+  assert.deepEqual(byGeneralReq.get(b1Goal.request.id).sourceIds, byGeneralReq.get(b2Habit.request.id).sourceIds);
+  assert.ok(byGeneralReq.get(b3Condition.request.id).sourceIds.includes(byGeneralReq.get(b1Goal.request.id).sourceIds[0]));
+  assert.equal(Object.keys(general.input.people).length, 2);
+  assert.deepEqual(embedBatches.map(batch => batch.length), [5]);
+  assert.equal(result.results.length, 5);
+  for (const item of result.results) {
+    assert.equal(item.request.status, 'completed');
+    assert.ok(item.proposal, item.reason);
+    assert.equal(repository.listStateAnalysisRuns(agentId, { analysisRequestId: item.request.id }).length, 1);
+  }
+});
+
+test('same-subject cross-batch goal and multi-item identity evolutions merge in chronological order', async t => {
+  const b1Goal = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'goal', targetLabel: '交初稿',
+    content: '我接下了初稿，周五前交。', sourceAt: '2026-07-10T10:00:00Z' });
+  t.after(() => b1Goal.database.close());
+  const { repository } = b1Goal;
+  seedComparisonStates(b1Goal, 1);
+  const b2Goal = add(b1Goal, { batchId: 'B2', suffix: '2', stateFamily: 'goal', targetLabel: '取消初稿',
+    content: '初稿不用交了，我取消了。', sourceAt: '2026-07-10T12:00:00Z' });
+  const aliasSpec = { identityField: 'alias', fieldCardinality: 'multi_item' };
+  const b1Alias = add(b1Goal, { batchId: 'B1', suffix: '3', stateFamily: 'identity', targetSpec: aliasSpec,
+    targetLabel: '称呼', content: '家里叫我甲，画室叫我乙。', sourceAt: '2026-07-10T10:00:00Z' });
+  const b2Alias = add(b1Goal, { batchId: 'B2', suffix: '4', stateFamily: 'identity', targetSpec: aliasSpec,
+    targetLabel: '称呼', content: '画室现在改叫我丙，不再用乙了。', sourceAt: '2026-07-10T12:00:00Z' });
+  const value = (val, scope, change = 'add', priorValueRef = '') => ({ value: val, scope, stance: 'affirm', sourceIds: [], change, priorValueRef });
+  const calls = [];
+  const result = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+    const input = JSON.parse(call.input);
+    calls.push({ lane: call.stateFamily, taskCount: input.tasks.length });
+    if (call.stateFamily === 'general') {
+      assert.equal(input.tasks.length, 2);
+      assert.deepEqual(input.tasks[0].candidateIds, input.tasks[1].candidateIds);
+      assert.equal(input.candidates.length, 1);
+      assert.deepEqual(input.tasks[0].earlierTaskIds, []);
+      assert.deepEqual(input.tasks[1].earlierTaskIds, ['t1']);
+      return stateJudgmentFixture(call, (task, _data, index) => index === 0
+        ? { row: { intent: 'commitment' } }
+        : { matchRef: 't1', row: { stance: 'deny', phase: 'cancelled', change: 'cancel', intent: 'commitment' },
+          links: [{ from: task.memoryIds[0], to: 't1', relation: 'replaces', overlap: 'exact' }] });
+    }
+    assert.equal(call.stateFamily, 'identity');
+    assert.equal(input.tasks.length, 2);
+    assert.deepEqual(input.tasks[1].earlierTaskIds, ['t1']);
+    return stateJudgmentFixture(call, (task, _data, index) => index === 0
+      ? { row: { value: '', values: [value('甲', '家里'), value('乙', '画室')] } }
+      : { matchRef: 't1', row: { value: '', change: 'update', values: [value('丙', '画室', 'replace', 't1.v2')] },
+        links: [{ from: task.memoryIds[0], to: 't1', relation: 'replaces', overlap: 'partial' }] });
+  } });
+  assert.deepEqual(calls.map(c => [c.lane, c.taskCount]).sort(), [['general', 2], ['identity', 2]]);
+  const byId = new Map(result.results.map(item => [item.request.id, item]));
+  assert.equal(byId.get(b1Goal.request.id).proposal.action, 'create');
+  assert.equal(byId.get(b2Goal.request.id).proposal.action, 'cancel');
+  assert.equal(repository.getMemory(byId.get(b1Goal.request.id).proposal.resultMemoryId).state_phase, 'cancelled');
+  const updatedAlias = repository.getMemory(byId.get(b2Alias.request.id).proposal.resultMemoryId);
+  assert.deepEqual(readReportedStateDraft(updatedAlias).identityClaim.values.map(item => item.valueText), ['甲', '丙']);
+  resolveReportedStateProposal(repository, { agentId, proposalId: byId.get(b2Alias.request.id).proposal.id, action: 'dismiss' });
+  const originalAlias = repository.getMemory(byId.get(b1Alias.request.id).proposal.resultMemoryId);
+  assert.equal(originalAlias.status, 'active');
+  assert.deepEqual(readReportedStateDraft(originalAlias).identityClaim.values.map(item => item.valueText), ['甲', '乙']);
+});
+
+test('cross-batch evidence-only predecessors bind third-party reports and form inferred preferences in one batch', async t => {
+  const b1Report = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'condition', targetLabel: '偏头痛',
+    content: '小周说用户最近经常偏头痛。', sourceAt: '2026-07-10T10:00:00Z', hasSpeakerRole: false,
+    sourceMetadata: { speakerIdentity: { actorRole: 'other', actorKey: 'zhou' } } });
+  t.after(() => b1Report.database.close());
+  const { repository } = b1Report;
+  const b2Self = add(b1Report, { batchId: 'B2', suffix: '2', stateFamily: 'condition', targetLabel: '偏头痛',
+    content: '我自己确实一直偏头痛，影响工作。', sourceAt: '2026-07-10T12:00:00Z',
+    sourceMetadata: { speakerIdentity: { actorRole: 'user', actorKey: 'user' } } });
+  const b1Choice = add(b1Report, { batchId: 'B1', suffix: '3', stateFamily: 'preference', representationLayer: 'inferred',
+    evidenceMode: 'observed', targetLabel: '手冲耶加雪菲', content: '午饭后我特意选了手冲耶加雪菲。',
+    sourceAt: '2026-07-10T10:30:00Z', sourceMetadata: { eventMetadata: { host: { sessionId: 'lunch-ctx' } } } });
+  const b2Choice = add(b1Report, { batchId: 'B2', suffix: '4', stateFamily: 'preference', representationLayer: 'inferred',
+    evidenceMode: 'observed', targetLabel: '手冲耶加雪菲', content: '晚饭后我又主动挑了手冲耶加雪菲。',
+    sourceAt: '2026-07-10T18:30:00Z', sourceMetadata: { eventMetadata: { host: { sessionId: 'dinner-ctx' } } } });
+  const calls = [];
+  const result = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+    const input = JSON.parse(call.input);
+    calls.push([call.stateFamily, input.tasks.length]);
+    if (call.stateFamily === 'general') {
+      assert.deepEqual(input.tasks[1].earlierTaskIds, ['t1']);
+      return stateJudgmentFixture(call, (_task, _data, index) => index === 0
+        ? { row: { verdict: 'evidence', basis: 'report' } }
+        : { matchRef: 't1', row: { verdict: 'assertion', basis: 'self_report' } });
+    }
+    assert.equal(call.stateFamily, 'preference');
+    assert.deepEqual(input.tasks[1].earlierTaskIds, ['t1']);
+    const firstMemoryId = input.tasks[0].memoryIds[0];
+    return stateJudgmentFixture(call, (task, _data, index) => index === 0
+      ? { row: { verdict: 'evidence', basis: 'observation', signal: 'active_choice' } }
+      : { matchRef: 't1', row: { verdict: 'evidence', basis: 'observation', signal: 'active_choice' },
+        formation: [{ level: 'selection_tendency', supportIds: [firstMemoryId, task.memoryIds[0]],
+          oppositionIds: [], reason: '午晚餐两个独立情境均主动选择。' }] });
+  } });
+  assert.deepEqual(calls.sort(), [['general', 2], ['preference', 2]]);
+  const byId = new Map(result.results.map(item => [item.request.id, item]));
+  const reportResult = byId.get(b1Report.request.id);
+  const selfResult = byId.get(b2Self.request.id);
+  assert.equal(reportResult.request.status, 'completed');
+  assert.equal(reportResult.proposal, null);
+  assert.equal(selfResult.proposal?.action, 'create', selfResult.reason);
+  assert.equal(selfResult.request.canonical_key, reportResult.request.canonical_key);
+  const prefFirst = byId.get(b1Choice.request.id);
+  const prefSecond = byId.get(b2Choice.request.id);
+  assert.equal(prefFirst.request.status, 'completed');
+  assert.equal(prefSecond.request.status, 'completed');
+  assert.equal(prefSecond.request.canonical_key, prefFirst.request.canonical_key);
+  assert.equal(prefSecond.preferenceProposal?.proposed_level, 'selection_tendency');
+  assert.equal(prefSecond.preferenceProposal?.metrics.distinctSupportContexts, 2);
+});
+
+test('cross-batch preference layer switches refresh candidates and fixed-target requests stay isolated', async t => {
+  // Part A: preference reported -> inferred cross-layer boundary with sibling reported across batch_id.
+  const b1Reported = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'preference', representationLayer: 'reported',
+    evidenceMode: 'explicit', targetLabel: '黑芝麻拿铁', content: '我特别喜欢黑芝麻拿铁。', sourceAt: '2026-07-10T10:00:00Z' });
+  t.after(() => b1Reported.database.close());
+  const b2OtherReported = add(b1Reported, { batchId: 'B2', suffix: '2', stateFamily: 'preference', representationLayer: 'reported',
+    evidenceMode: 'explicit', subjectRole: 'other', subjectKey: 'zhou', targetLabel: '抹茶拿铁',
+    content: '我平时很喜欢抹茶拿铁。', sourceAt: '2026-07-10T11:00:00Z',
+    sourceMetadata: { speakerIdentity: { actorRole: 'other', actorKey: 'zhou' } }, requestMetadata: { subjectName: '小周' } });
+  const b2Inferred = add(b1Reported, { batchId: 'B2', suffix: '3', stateFamily: 'preference', representationLayer: 'inferred',
+    evidenceMode: 'observed', targetLabel: '黑芝麻拿铁', content: '今天下午我又点了黑芝麻拿铁。', sourceAt: '2026-07-10T12:00:00Z' });
+  const prefCalls = [];
+  const layerRun = await processPendingStateAnalysisRequests({ repository: b1Reported.repository, agentId,
+    firstStageBatchOptions: { concurrency: 1 },
+    generator: async call => {
+      const input = JSON.parse(call.input);
+      prefCalls.push(input.tasks.map(task => ({ id: call.stateAnalysisTasks.find(t => t.taskId === task.taskId).stateAnalysisRequestId,
+        layer: task.representationLayer, candidateCount: task.candidateIds.length, earlierTaskIds: task.earlierTaskIds })));
+      return stateJudgmentFixture(call, task => task.representationLayer === 'inferred'
+        ? { matchRef: task.candidateIds[0], row: { verdict: 'evidence', basis: 'observation', signal: 'active_choice' } }
+        : {});
+    } });
+  assert.equal(prefCalls.length, 2);
+  assert.deepEqual(new Set(prefCalls[0].map(t => t.id)), new Set([b1Reported.request.id, b2OtherReported.request.id]));
+  assert.equal(prefCalls[1].length, 1);
+  assert.equal(prefCalls[1][0].id, b2Inferred.request.id);
+  assert.equal(prefCalls[1][0].candidateCount, 1);
+  assert.deepEqual(prefCalls[1][0].earlierTaskIds, []);
+  const layerById = new Map(layerRun.results.map(item => [item.request.id, item]));
+  assert.equal(layerById.get(b2Inferred.request.id).request.canonical_key, layerById.get(b1Reported.request.id).request.canonical_key);
+
+  // Part B1: stateJudgmentRecovery shares preference/inferred batch without receiving earlierTaskIds.
+  const b1OrdinaryPref = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'preference', representationLayer: 'inferred',
+    evidenceMode: 'observed', targetLabel: '冰美式', content: '上午我选了冰美式。', sourceAt: '2026-07-10T10:00:00Z' });
+  t.after(() => b1OrdinaryPref.database.close());
+  const recoveryPref = add(b1OrdinaryPref, { batchId: 'preference-recheck-B2', suffix: '2', stateFamily: 'preference',
+    representationLayer: 'inferred', evidenceMode: 'inferred', targetLabel: '手冲咖啡', content: '下午我又喝了手冲咖啡。',
+    sourceAt: '2026-07-10T12:00:00Z',
+    requestMetadata: { stateJudgmentRecovery: { world: { reality: 'real', worldId: 'primary', worldFrame: 'unknown' } } } });
+  let recoveryCalls = 0;
+  const recoveryRun = await processPendingStateAnalysisRequests({ repository: b1OrdinaryPref.repository, agentId, generator: async call => {
+    recoveryCalls++;
+    const input = JSON.parse(call.input);
+    assert.equal(input.tasks.length, 2);
+    assert.deepEqual(input.tasks[1].earlierTaskIds, []);
+    return stateJudgmentFixture(call, (_task, _data, index) => index === 0
+      ? { row: { verdict: 'evidence', basis: 'observation', signal: 'active_choice' } }
+      : { matchRef: 't1', row: { verdict: 'evidence', basis: 'observation', signal: 'active_choice' } });
+  } });
+  assert.equal(recoveryCalls, 1);
+  const recoveryById = new Map(recoveryRun.results.map(item => [item.request.id, item]));
+  assert.equal(recoveryById.get(recoveryPref.request.id).request.canonical_key, recoveryPref.request.canonical_key);
+  assert.notEqual(recoveryById.get(recoveryPref.request.id).request.canonical_key, recoveryById.get(b1OrdinaryPref.request.id).request.canonical_key);
+
+  // Part B2: eventGoalEvidence never binds an earlier unrelated goal via t1.
+  const unrelatedFixture = await setupEventGoal(t);
+  unrelatedFixture.bind();
+  const [followUpUnrelated] = unrelatedFixture.followUps();
+  const unrelatedGoal = add(unrelatedFixture, { batchId: 'B1-unrelated', suffix: '2', stateFamily: 'goal',
+    targetLabel: '买新画框', content: '我打算周末买新画框。', sourceAt: '2026-07-12T10:00:00Z',
+    sourceMetadata: { speakerIdentity: unrelatedFixture.speakerIdentity } });
+  let unrelatedCalls = 0;
+  const unrelatedRun = await processPendingStateAnalysisRequests({ repository: unrelatedFixture.repository, agentId, generator: async call => {
+    unrelatedCalls++;
+    const input = JSON.parse(call.input);
+    const byReq = new Map(call.stateAnalysisTasks.map(({ taskId, stateAnalysisRequestId }) =>
+      [stateAnalysisRequestId, input.tasks.find(item => item.taskId === taskId)]));
+    const followUpTask = byReq.get(followUpUnrelated.id);
+    assert.deepEqual(followUpTask.earlierTaskIds, []);
+    assert.equal(followUpTask.candidateIds.length, 1);
+    return stateJudgmentFixture(call, task => task.taskId === followUpTask.taskId
+      ? { matchRef: 't1', row: { intent: 'commitment', phase: 'completed', change: 'complete', time: 'past' },
+        links: [{ from: task.memoryIds[0], to: 't1', relation: 'replaces', overlap: 'exact' }] }
+      : { row: { intent: 'plan' } });
+  } });
+  assert.equal(unrelatedCalls, 1);
+  const unrelatedById = new Map(unrelatedRun.results.map(item => [item.request.id, item]));
+  const createdUnrelated = unrelatedFixture.repository.getMemory(unrelatedById.get(unrelatedGoal.request.id).proposal.resultMemoryId);
+  assert.equal(createdUnrelated.status, 'active');
+  assert.equal(createdUnrelated.state_phase, 'active');
+  assert.equal(unrelatedFixture.repository.getMemory(unrelatedFixture.goal.id).state_phase, 'active');
+  assert.equal(unrelatedById.get(followUpUnrelated.id).proposal, null);
+  assert.equal(unrelatedById.get(followUpUnrelated.id).reason, 'model-target-reference-unbound');
+
+  // Part B3: if an earlier ordinary goal closes G0 in the same batch, eventGoalEvidence defers via STATE_ANALYSIS_INPUT_CHANGED and cancels on refresh.
+  const closingFixture = await setupEventGoal(t);
+  closingFixture.bind();
+  const [followUpClosing] = closingFixture.followUps();
+  const closer = add(closingFixture, { batchId: 'B1-closes-g0', suffix: '2', stateFamily: 'goal',
+    targetLabel: closingFixture.goal.title, content: '我上午已经把三张样稿交齐了。', sourceAt: '2026-07-12T10:00:00Z',
+    sourceMetadata: { speakerIdentity: closingFixture.speakerIdentity } });
+  const closingRun = await processPendingStateAnalysisRequests({ repository: closingFixture.repository, agentId, generator: async call => {
+    const input = JSON.parse(call.input);
+    const byReq = new Map(call.stateAnalysisTasks.map(({ taskId, stateAnalysisRequestId }) =>
+      [stateAnalysisRequestId, input.tasks.find(item => item.taskId === taskId)]));
+    assert.deepEqual(byReq.get(followUpClosing.id).earlierTaskIds, []);
+    return stateJudgmentFixture(call, task => matchCurrent(task, { intent: 'commitment', phase: 'completed', change: 'complete', time: 'past' }));
+  } });
+  const closingById = new Map(closingRun.results.map(item => [item.request.id, item]));
+  assert.equal(closingById.get(closer.request.id).proposal?.action, 'complete');
+  assert.equal(closingFixture.repository.getMemory(closingFixture.goal.id).state_phase, 'completed');
+  assert.equal(closingById.get(followUpClosing.id).status, 'deferred');
+  assert.equal(closingById.get(followUpClosing.id).reason, 'STATE_ANALYSIS_INPUT_CHANGED');
+  assert.equal(closingFixture.repository.getStateAnalysisRequest(agentId, followUpClosing.id).status, 'pending');
+  const refreshed = await processPendingStateAnalysisRequests({ repository: closingFixture.repository, agentId,
+    generator: async () => assert.fail('Cancelled event-goal must not contact the model after refresh.') });
+  assert.equal(refreshed.results[0].reason, 'event-goal-no-longer-open');
+  assert.equal(closingFixture.repository.getStateAnalysisRequest(agentId, followUpClosing.id).status, 'cancelled');
+});
+
+test('cross-batch stale candidate reference defers instead of overwriting an earlier task state version', async t => {
+  const initial = setupRequest({ batchId: 'B0', suffix: '1', stateFamily: 'goal', targetLabel: '完成设计稿',
+    content: '我计划本周完成设计稿。', sourceAt: '2026-07-10T08:00:00Z' });
+  t.after(() => initial.database.close());
+  const { repository } = initial;
+  const created = await judgeOne(initial, () => ({ row: { intent: 'plan' } }));
+  const g0Id = created.proposal.resultMemoryId;
+  const b1Update = add(initial, { batchId: 'B1', suffix: '2', stateFamily: 'goal', targetLabel: '完成设计稿并配图',
+    content: '我把计划改成完成设计稿并补齐配图。', sourceAt: '2026-07-10T10:00:00Z' });
+  const b2Later = add(initial, { batchId: 'B2', suffix: '3', stateFamily: 'goal', targetLabel: '取消设计稿',
+    content: '项目暂停，我先取消设计稿计划。', sourceAt: '2026-07-10T12:00:00Z' });
+  let firstCallCount = 0;
+  const firstRun = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+    firstCallCount++;
+    const input = JSON.parse(call.input);
+    assert.equal(input.tasks.length, 2);
+    const staleRef = input.tasks[1].candidateIds[0];
+    assert.equal(staleRef, input.tasks[0].candidateIds[0]);
+    return stateJudgmentFixture(call, (task, _data, index) => index === 0
+      ? { matchRef: staleRef, row: { intent: 'plan', change: 'update', value: '完成设计稿并补齐配图' },
+        links: [{ from: task.memoryIds[0], to: staleRef, relation: 'replaces', overlap: 'exact' }] }
+      : { matchRef: staleRef, row: { intent: 'plan', stance: 'deny', phase: 'cancelled', change: 'cancel' },
+        links: [{ from: task.memoryIds[0], to: staleRef, relation: 'replaces', overlap: 'exact' }] });
+  } });
+  assert.equal(firstCallCount, 1);
+  const byId = new Map(firstRun.results.map(item => [item.request.id, item]));
+  assert.equal(byId.get(b1Update.request.id).proposal?.action, 'supersede');
+  const g1Id = byId.get(b1Update.request.id).proposal.resultMemoryId;
+  assert.notEqual(g1Id, g0Id);
+  assert.equal(repository.getMemory(g1Id).status, 'active');
+  assert.equal(repository.getMemory(g1Id).state_phase, 'active');
+  assert.equal(byId.get(b2Later.request.id).status, 'deferred');
+  assert.equal(byId.get(b2Later.request.id).reason, 'STATE_ANALYSIS_INPUT_CHANGED');
+  assert.equal(repository.getStateAnalysisRequest(agentId, b2Later.request.id).status, 'pending');
+  const secondRun = await processPendingStateAnalysisRequests({ repository, agentId, generator: async call => {
+    const input = JSON.parse(call.input);
+    assert.equal(input.tasks.length, 1);
+    assert.ok(input.candidates.some(c => c.anchor.content.includes('补齐配图') || c.current?.content?.includes('补齐配图')));
+    return stateJudgmentFixture(call, task => ({
+      matchRef: task.candidateIds[0],
+      row: { intent: 'plan', stance: 'deny', phase: 'cancelled', change: 'cancel' },
+      links: [{ from: task.memoryIds[0], to: task.candidateIds[0], relation: 'replaces', overlap: 'exact' }],
+    }));
+  } });
+  assert.equal(secondRun.results[0].proposal?.action, 'cancel');
+  assert.equal(repository.getMemory(g1Id).state_phase, 'cancelled');
+});
+
+test('cross-batch budget splits preserve global chronological order and isolate single-task failures by lane', async t => {
+  // Part A: budget split across 3 batch_ids keeps global time order and refreshes successors.
+  const b1Goal = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'goal', targetLabel: '提交方案',
+    content: '我计划明天提交方案。', sourceAt: '2026-07-10T10:00:00Z' });
+  t.after(() => b1Goal.database.close());
+  const b1Habit = add(b1Goal, { batchId: 'B1', suffix: '2', stateFamily: 'habit', targetLabel: '晨跑',
+    content: '我每天早上都去晨跑。', sourceAt: '2026-07-10T10:05:00Z' });
+  const b2Condition = add(b1Goal, { batchId: 'B2', suffix: '3', stateFamily: 'condition', targetLabel: '加班赶工',
+    content: '这周一直在加班赶工。', sourceAt: '2026-07-10T11:00:00Z' });
+  const b3GoalCancel = add(b1Goal, { batchId: 'B3', suffix: '4', stateFamily: 'goal', targetLabel: '取消提交方案',
+    content: '方案延期，我先取消提交安排。', sourceAt: '2026-07-10T12:00:00Z' });
+  const b3OtherHabit = add(b1Goal, { batchId: 'B3', suffix: '5', stateFamily: 'habit', subjectRole: 'other', subjectKey: 'zhou',
+    targetLabel: '晚间散步', content: '我晚上习惯出去散步。', sourceAt: '2026-07-10T12:05:00Z',
+    sourceMetadata: { speakerIdentity: { actorRole: 'other', actorKey: 'zhou' } }, requestMetadata: { subjectName: '小周' } });
+  const physicalGroups = [];
+  const budgetGenerator = Object.assign(async call => {
+    const ids = call.stateAnalysisTasks.map(item => item.stateAnalysisRequestId);
+    physicalGroups.push(ids);
+    return stateJudgmentFixture(call, (task, _data, index) => {
+      if (ids[index] === b3GoalCancel.request.id) {
+        assert.ok(task.candidateIds[0], 'Refreshed successor must see B1 committed goal as a candidate.');
+        return { matchRef: task.candidateIds[0], row: { stance: 'deny', phase: 'cancelled', change: 'cancel' },
+          links: [{ from: task.memoryIds[0], to: task.candidateIds[0], relation: 'replaces', overlap: 'exact' }] };
+      }
+      return {};
+    });
+  }, { measureInputTokens: call => call.stateAnalysisTasks.length <= 2 ? 4000 : 20_000 });
+  const splitRun = await processPendingStateAnalysisRequests({ repository: b1Goal.repository, agentId, generator: budgetGenerator });
+  assert.deepEqual(physicalGroups, [
+    [b1Goal.request.id, b1Habit.request.id],
+    [b2Condition.request.id, b3GoalCancel.request.id],
+    [b3OtherHabit.request.id],
+  ]);
+  assert.equal(splitRun.status, 'completed');
+  const splitById = new Map(splitRun.results.map(item => [item.request.id, item]));
+  assert.equal(splitById.get(b3GoalCancel.request.id).proposal?.action, 'cancel');
+  assert.equal(b1Goal.repository.getMemory(splitById.get(b1Goal.request.id).proposal.resultMemoryId).state_phase, 'cancelled');
+
+  // Part B: failure on B1/L1 blocks only B2/L1 (waiting-for-predecessor without attempt cost) while B2/L2 completes immediately.
+  const b1Lane1 = setupRequest({ batchId: 'B1', suffix: '1', stateFamily: 'goal', targetLabel: '交初稿',
+    content: '我接下了初稿任务。', sourceAt: '2026-07-10T10:00:00Z' });
+  t.after(() => b1Lane1.database.close());
+  const b2Lane1 = add(b1Lane1, { batchId: 'B2', suffix: '2', stateFamily: 'goal', targetLabel: '取消初稿',
+    content: '初稿取消，不用交了。', sourceAt: '2026-07-10T12:00:00Z' });
+  const b2Lane2 = add(b1Lane1, { batchId: 'B2', suffix: '3', stateFamily: 'habit', targetLabel: '睡前读书',
+    content: '我习惯睡前读半小时书。', sourceAt: '2026-07-10T12:05:00Z' });
+  const callLog = [];
+  let failedOnce = false;
+  const faultRun = await processPendingStateAnalysisRequests({ repository: b1Lane1.repository, agentId, generator: async call => {
+    const ids = call.stateAnalysisTasks.map(item => item.stateAnalysisRequestId);
+    callLog.push(ids);
+    return stateJudgmentFixture(call, (task, _data, index) => {
+      const id = ids[index];
+      if (id === b1Lane1.request.id && !failedOnce) {
+        failedOnce = true;
+        return null;
+      }
+      if (id === b2Lane1.request.id) {
+        const matchRef = task.earlierTaskIds[0] || task.candidateIds[0];
+        return { matchRef, row: { stance: 'deny', phase: 'cancelled', change: 'cancel' },
+          links: [{ from: task.memoryIds[0], to: matchRef, relation: 'replaces', overlap: 'exact' }] };
+      }
+      return {};
+    });
+  } });
+  assert.equal(faultRun.status, 'completed');
+  assert.deepEqual(callLog, [
+    [b1Lane1.request.id, b2Lane1.request.id, b2Lane2.request.id],
+    [b1Lane1.request.id],
+    [b2Lane1.request.id],
+  ]);
+  const faultById = new Map(faultRun.results.map(item => [item.request.id, item]));
+  assert.equal(faultById.get(b2Lane2.request.id).automaticRetries, 0);
+  assert.equal(faultById.get(b2Lane2.request.id).proposal?.action, 'create');
+  assert.equal(faultById.get(b1Lane1.request.id).automaticRetries, 1);
+  assert.equal(faultById.get(b1Lane1.request.id).proposal?.action, 'create');
+  assert.equal(faultById.get(b2Lane1.request.id).automaticRetries, 0);
+  assert.equal(faultById.get(b2Lane1.request.id).proposal?.action, 'cancel');
+  assert.equal(b1Lane1.repository.getMemory(faultById.get(b1Lane1.request.id).proposal.resultMemoryId).state_phase, 'cancelled');
+  const activeLeases = b1Lane1.database.prepare(
+    `SELECT COUNT(*) AS count FROM memory_state_analysis_requests WHERE agent_id = ? AND (lease_owner != '' OR lease_expires_at IS NOT NULL)`
+  ).get(agentId).count;
+  assert.equal(activeLeases, 0);
+});
+
+test('all four state judgment lanes persist slim outputs without reason, family, or derivable defaults', async t => {
+  // 1) general lane: goal, habit, capability (omit dependency), disposition (omit pattern), belief — omitting family, matchRef, links, memoryId, sourceIds, scope, reason.
+  const goal = setupRequest({ batchId: 'S1', suffix: '1', stateFamily: 'goal', targetLabel: '跑完十公里', content: '我计划这个月跑完十公里。' });
+  t.after(() => goal.database.close());
+  const habit = add(goal, { batchId: 'S1', suffix: '2', stateFamily: 'habit', targetLabel: '晨跑', content: '我每天早上都会去跑步。' });
+  const capability = add(goal, { batchId: 'S1', suffix: '3', stateFamily: 'capability', targetLabel: '独立修车', content: '我自己就能修好自行车。' });
+  const disposition = add(goal, { batchId: 'S1', suffix: '4', stateFamily: 'disposition', targetLabel: '先列清单', content: '遇到复杂任务我总是先列清单。' });
+  const belief = add(goal, { batchId: 'S1', suffix: '5', stateFamily: 'belief', targetLabel: '早睡有益', content: '我相信早睡对恢复精力最有效。',
+    targetSpec: { objectRole: 'world', objectKey: '', objectLabel: '健康' } });
+
+  const generalRun = await processPendingStateAnalysisRequests({
+    repository: goal.repository, agentId,
+    generator: async call => {
+      assertMemoryTaskRequest(call);
+      assert.equal(call.stateFamily, 'general');
+      assert.ok(call.modelSchema);
+      const tasks = JSON.parse(call.input).tasks;
+      return {
+        model: 'fixture-slim',
+        output: {
+          results: tasks.map(task => {
+            const base = {
+              verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+              stance: 'affirm', time: 'current', change: 'none', confidence: 0.95,
+            };
+            if (task.family === 'goal') return { taskId: task.taskId, observations: [{ ...base, value: '跑完十公里', intent: 'plan', phase: 'active', responsibility: 'subject' }] };
+            if (task.family === 'habit') return { taskId: task.taskId, observations: [{ ...base, value: '每天晨跑', pattern: 'habitual', regularity: 'daily', constraint: 'none' }] };
+            if (task.family === 'capability') return { taskId: task.taskId, observations: [{ ...base, value: '独立修自行车', proficiency: 'competent', independence: 'independent', pattern: 'stable_claim' }] };
+            if (task.family === 'disposition') return { taskId: task.taskId, observations: [{ ...base, value: '先列清单', constraint: 'none' }] };
+            return { taskId: task.taskId, observations: [{ ...base, value: '早睡对恢复精力最有效' }] };
+          }),
+        },
+      };
+    },
+  });
+  assert.equal(generalRun.status, 'completed');
+  const byId = new Map(generalRun.results.map(item => [item.request.id, item]));
+  for (const item of [goal, habit, capability, disposition, belief]) {
+    const res = byId.get(item.request.id);
+    assert.equal(res.status, 'proposal-pending', `${item.request.state_family}: ${res.reason}`);
+    assert.ok(res.proposal?.resultMemoryId);
+  }
+  const capDraft = readReportedStateDraft(goal.repository.getMemory(byId.get(capability.request.id).proposal.resultMemoryId));
+  assert.equal(capDraft.capabilityClaim.dependencyLabel, '');
+
+  // 2) identity lane: single-value (omit values) and multi_item (omit main value & child scope/sourceIds/priorValueRef).
+  const idSingle = setupRequest({ stateFamily: 'identity', targetLabel: '职业', content: '我是一名馆员。',
+    targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } });
+  t.after(() => idSingle.database.close());
+  const idSingleRes = await analyze(idSingle, async call => {
+    assertMemoryTaskRequest(call);
+    assert.ok(call.modelSchema);
+    return { model: 'fixture-slim', output: { results: [{ taskId: 't1', observations: [{
+      verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+      stance: 'affirm', time: 'current', change: 'none', value: '馆员', confidence: 0.95, sensitivity: 'ordinary',
+    }] }] } };
+  });
+  assert.equal(idSingleRes.status, 'proposal-pending', idSingleRes.reason);
+  assert.equal(readReportedStateDraft(idSingle.repository.getMemory(idSingleRes.proposal.resultMemoryId)).identityClaim.valueText, '馆员');
+
+  const idMulti = setupRequest({ stateFamily: 'identity', targetLabel: '语言', content: '我会说中文和日语。',
+    targetSpec: { identityField: 'other', fieldCardinality: 'multi_item' } });
+  t.after(() => idMulti.database.close());
+  const idMultiRes = await analyze(idMulti, async call => {
+    assertMemoryTaskRequest(call);
+    return { model: 'fixture-slim', output: { results: [{ taskId: 't1', observations: [{
+      verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+      stance: 'affirm', time: 'current', change: 'none', confidence: 0.95, sensitivity: 'ordinary',
+      values: [
+        { value: '中文', stance: 'affirm', change: 'add' },
+        { value: '日语', stance: 'affirm', change: 'add' },
+      ],
+    }] }] } };
+  });
+  assert.equal(idMultiRes.status, 'proposal-pending', idMultiRes.reason);
+  assert.deepEqual(
+    readReportedStateDraft(idMulti.repository.getMemory(idMultiRes.proposal.resultMemoryId)).identityClaim.values.map(v => v.valueText),
+    ['中文', '日语'],
+  );
+
+  // 3) preference lane: explicit assertion omitting signal & formation; behavioral formation omitting oppositionIds & reason.
+  const prefExplicit = setupRequest({ stateFamily: 'preference', targetLabel: '抹茶', content: '我很喜欢抹茶。' });
+  t.after(() => prefExplicit.database.close());
+  const prefExplicitRes = await analyze(prefExplicit, async call => {
+    assertMemoryTaskRequest(call);
+    return { model: 'fixture-slim', output: { results: [{ taskId: 't1', observations: [{
+      verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+      stance: 'affirm', time: 'current', change: 'none', value: '喜欢抹茶', confidence: 0.95, scopeKind: 'exact_object',
+    }] }] } };
+  });
+  assert.equal(prefExplicitRes.status, 'proposal-pending', prefExplicitRes.reason);
+
+  const prefBeh1 = setupRequest({ batchId: 'P1', suffix: '1', stateFamily: 'preference', targetLabel: '手冲咖啡',
+    evidenceMode: 'observed', representationLayer: 'inferred', content: '今天在店里主动点了手冲咖啡。',
+    sourceAt: '2026-07-01T09:00:00Z' });
+  t.after(() => prefBeh1.database.close());
+  const prefBeh2 = add(prefBeh1, { batchId: 'P2', suffix: '2', stateFamily: 'preference', targetLabel: '手冲咖啡',
+    evidenceMode: 'observed', representationLayer: 'inferred', content: '隔天又主动选了手冲咖啡。',
+    sourceAt: '2026-07-03T15:00:00Z' });
+  const prefBehRun = await processPendingStateAnalysisRequests({
+    repository: prefBeh1.repository, agentId,
+    generator: async call => {
+      assertMemoryTaskRequest(call);
+      const tasks = JSON.parse(call.input).tasks;
+      return {
+        model: 'fixture-slim',
+        output: {
+          results: tasks.map((task, idx) => ({
+            taskId: task.taskId,
+            ...(idx === 1 && task.earlierTaskIds[0] ? { matchRef: task.earlierTaskIds[0] } : {}),
+            observations: [{
+              verdict: 'evidence', targetMatch: 'exact', subjectMatch: 'same', basis: 'choice',
+              stance: 'affirm', time: 'current', change: 'none', value: '主动选手冲咖啡', confidence: 0.9,
+              scopeKind: 'exact_object', signal: 'active_choice',
+            }],
+            ...(idx === 1 ? { formation: [{ level: 'selection_tendency', supportIds: [tasks[0].memoryIds[0], task.memoryIds[0]] }] } : {}),
+          })),
+        },
+      };
+    },
+  });
+  assert.equal(prefBehRun.status, 'completed');
+  const formed = prefBehRun.results.find(item => item.request.id === prefBeh2.request.id);
+  assert.ok(formed.preferenceProposal?.id);
+
+  // 4) relationship lane: slim output omitting memoryId, sourceIds, scope, reason, matchRef, links.
+  const rel = setupRequest({ stateFamily: 'relationship', targetLabel: '信任关系', content: '我很信任小周。',
+    targetSpec: { counterpartRole: 'other', counterpartKey: 'zhou', counterpartLabel: '小周', direction: 'holder_to_counterpart' } });
+  t.after(() => rel.database.close());
+  const relRes = await analyze(rel, async call => {
+    assertMemoryTaskRequest(call);
+    return { model: 'fixture-slim', output: { results: [{ taskId: 't1', observations: [{
+      verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+      stance: 'affirm', time: 'current', change: 'none', value: '信任小周', confidence: 0.95,
+      relationType: 'trust', direction: 'holder_to_counterpart', duration: 'ongoing',
+    }] }] } };
+  });
+  assert.equal(relRes.status, 'proposal-pending', relRes.reason);
+});
+
+test('state judgment rejects omitted memoryId on multi-memory tasks and omitted sourceIds on multi-source memories', async t => {
+  // Multi-memory task omitting observation.memoryId -> rejected.unboundMemory
+  const first = setupRequest({ suffix: '1', stateFamily: 'condition', content: '我这周在值夜班。' });
+  t.after(() => first.database.close());
+  const multiMem = add(first, { suffix: '2', stateFamily: 'condition', content: '排班表确认我这周值夜班。', additionalEvidence: [first] });
+  await analyze(multiMem, async () => ({
+    model: 'fixture-slim',
+    output: { results: [{ taskId: 't1', observations: [{
+      verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+      stance: 'affirm', time: 'current', change: 'none', value: '值夜班', confidence: 0.9,
+      conditionKind: 'work', effect: 'constrains',
+    }] }] },
+  }));
+  const [memRun] = multiMem.repository.listStateAnalysisRuns(agentId, { analysisRequestId: multiMem.request.id });
+  assert.equal(memRun.metadata.judgmentDiagnostics.rejected.unboundMemory, 1);
+  assert.equal(memRun.output.observations.length, 0);
+
+  // Multi-source memory omitting observation.sourceIds -> rejected.invalidCitation
+  const extra = setupRequest({ suffix: '3', stateFamily: 'condition', content: '第二条夜班确认。' });
+  t.after(() => extra.database.close());
+  const multiSrc = add(extra, { suffix: '4', stateFamily: 'condition', content: '我这周在值夜班。', additionalEvidence: [extra] });
+  multiSrc.repository.linkSource(multiSrc.memory.id, extra.source.id, 'verbatim');
+  await analyze(multiSrc, async call => {
+    const material = JSON.parse(call.input);
+    const twoSourceMem = material.memories.find(memory => memory.sourceIds.length === 2);
+    return {
+      model: 'fixture-slim',
+      output: { results: [{ taskId: 't1', observations: [{
+        memoryId: twoSourceMem.id,
+        verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+        stance: 'affirm', time: 'current', change: 'none', value: '值夜班', confidence: 0.9,
+        conditionKind: 'work', effect: 'constrains',
+      }] }] },
+    };
+  });
+  const [srcRun] = multiSrc.repository.listStateAnalysisRuns(agentId, { analysisRequestId: multiSrc.request.id });
+  assert.equal(srcRun.metadata.judgmentDiagnostics.rejected.invalidCitation, 1);
+  assert.equal(srcRun.output.observations.length, 0);
+});
+
+test('all four state judgment lanes send slim modelSchema across zh, mixed, and en with required general family and no reason', async t => {
+  const samples = [
+    ['zh', '我计划这周整理书架。'],
+    ['mixed', '我计划这周整理 bookshelf 和 notes。'],
+    ['en', 'I plan to organize my bookshelf this week.'],
+  ];
+  const lanes = [
+    ['general', 'goal', {}],
+    ['identity', 'identity', { identityField: 'occupation', fieldCardinality: 'single' }],
+    ['preference', 'preference', {}],
+    ['relationship', 'relationship', { counterpartRole: 'other', counterpartKey: 'alex', counterpartLabel: 'Alex', direction: 'holder_to_counterpart' }],
+  ];
+  for (const [expectedLang, content] of samples) {
+    for (const [lane, family, targetSpec] of lanes) {
+      const f = setupRequest({ stateFamily: family, targetLabel: 'Target', content, targetSpec });
+      t.after(() => f.database.close());
+      let payload;
+      const generator = createOpenAiCompatibleStructuredGenerator({
+        connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture' },
+        fetchImpl: async (_url, { body }) => {
+          payload = JSON.parse(body);
+          return Response.json({ choices: [{ message: { content: JSON.stringify({ results: [{ taskId: 't1', ...(lane === 'general' && { family }), observations: [] }] }) } }] });
+        },
+      });
+      await processStateAnalysisRequest({ repository: f.repository, agentId, requestId: f.request.id, generator });
+      const contract = modelOutputContract(payload);
+      const systemPrompt = payload.messages[0].content;
+      assert.doesNotMatch(contract, /\breason\??:/u, `${lane}/${expectedLang} must omit reason`);
+      if (lane === 'general') {
+        const resultItem = stateJudgmentSchema('general', expectedLang).properties.results.items;
+        assert.deepEqual(resultItem.required, ['taskId', 'family', 'observations']);
+        assert.deepEqual(Object.keys(resultItem.properties).slice(0, 2), ['taskId', 'family']);
+        assert.match(contract, /\btaskId:\s*string\b/u, `general/${expectedLang} must require taskId`);
+        assert.match(contract, /\bfamily:\s*"/u, `general/${expectedLang} must require family`);
+        assert.doesNotMatch(contract, /\bfamily\?:/u, `general/${expectedLang} family must not be optional`);
+        assert.equal(/\p{Script=Han}/u.test(systemPrompt), expectedLang !== 'en');
+      } else {
+        assert.doesNotMatch(contract, /\bfamily\??:/u, `${lane}/${expectedLang} must omit family`);
+      }
+      for (const field of ['matchRef', 'links', 'memoryId', 'sourceIds', 'scope']) assert.match(contract, new RegExp(`\\b${field}\\?:`, 'u'));
+    }
+  }
+
+  // Compatibility validation accepts matching family and omitted-family historical fixtures,
+  // while rejecting mismatched family declarations.
+  const tasks = [{ taskId: 't1', family: 'goal' }];
+  const observation = {
+    verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+    stance: 'affirm', time: 'current', change: 'none', value: '整理书架', confidence: 0.9,
+    intent: 'plan', phase: 'active', responsibility: 'subject',
+  };
+  assert.deepEqual(
+    inspectStateJudgmentResults('general', { results: [{ taskId: 't1', family: 'goal', observations: [observation] }] }, tasks).validTaskIds,
+    ['t1'],
+  );
+  assert.deepEqual(
+    inspectStateJudgmentResults('general', { results: [{ taskId: 't1', observations: [observation] }] }, tasks).validTaskIds,
+    ['t1'],
+  );
+  assert.deepEqual(
+    inspectStateJudgmentResults('general', { results: [{ taskId: 't1', family: 'condition', observations: [observation] }] }, tasks).invalidTaskIds,
+    ['t1'],
+  );
+  assert.deepEqual(stateJudgmentSchema('general').properties.results.items.required, ['taskId', 'observations']);
+});
+
+test('general lane normalizes habit/disposition enum collisions without retry exhaustion while rejecting bogus values', async t => {
+  const dispSocial = setupRequest({
+    batchId: 'D1', suffix: '1', stateFamily: 'disposition', targetLabel: '怕麻烦别人',
+    content: '我脸皮薄，平时最怕麻烦别人，遇事宁可自己扛着。',
+  });
+  t.after(() => dispSocial.database.close());
+  const dispHabitLeak = add(dispSocial, {
+    batchId: 'D1', suffix: '2', stateFamily: 'disposition', targetLabel: '说话往轻里说',
+    content: '我说话习惯往轻里说，怕给别人太大压力。',
+  });
+  const habitSocial = add(dispSocial, {
+    batchId: 'D1', suffix: '3', stateFamily: 'habit', targetLabel: '聚餐后散步',
+    content: '每次和朋友吃完饭我都习惯走一段消食。',
+  });
+  const habitExternal = add(dispSocial, {
+    batchId: 'D1', suffix: '4', stateFamily: 'habit', targetLabel: '加班晚睡',
+    content: '最近赶项目经常熬夜到一点才睡。',
+  });
+
+  let callCount = 0;
+  let capturedContract = '';
+  const generator = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://provider.test', apiKey: 'fixture', model: 'fixture' },
+    fetchImpl: async (_url, { body }) => {
+      callCount++;
+      const payload = JSON.parse(body);
+      capturedContract = modelOutputContract(payload);
+      const input = JSON.parse(payload.messages[1].content);
+      const base = {
+        verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+        stance: 'affirm', time: 'current', change: 'none', confidence: 0.92,
+      };
+      return Response.json({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              results: input.tasks.map(task => {
+                if (task.target.stateLabel === '怕麻烦别人') {
+                  return { taskId: task.taskId, observations: [{ ...base, value: '怕麻烦别人', constraint: 'social' }] };
+                }
+                if (task.target.stateLabel === '说话往轻里说') {
+                  return {
+                    taskId: task.taskId,
+                    observations: [{ ...base, value: '说话往轻里说', pattern: 'habitual', regularity: 'context_triggered', constraint: 'social' }],
+                  };
+                }
+                if (task.target.stateLabel === '聚餐后散步') {
+                  return {
+                    taskId: task.taskId,
+                    observations: [{ ...base, value: '聚餐后散步', pattern: 'habitual', regularity: 'context_triggered', constraint: 'social' }],
+                  };
+                }
+                return {
+                  taskId: task.taskId,
+                  observations: [{ ...base, value: '赶项目熬夜', pattern: 'repeated', regularity: 'occasional', constraint: 'external' }],
+                };
+              }),
+            }),
+          },
+        }],
+      });
+    },
+  });
+
+  const run = await processPendingStateAnalysisRequests({ repository: dispSocial.repository, agentId, generator });
+  assert.equal(run.status, 'completed');
+  assert.equal(callCount, 1);
+  assert.match(capturedContract, /disposition 只用 none\/external\/unknown/u);
+  assert.match(capturedContract, /仅 habit 填写/u);
+
+  const byId = new Map(run.results.map(item => [item.request.id, item]));
+  for (const item of [dispSocial, dispHabitLeak, habitSocial, habitExternal]) {
+    const res = byId.get(item.request.id);
+    assert.equal(res.status, 'proposal-pending', `${item.request.state_family}: ${res.reason}`);
+    assert.ok(res.proposal?.resultMemoryId);
+  }
+  assert.equal(
+    readReportedStateDraft(dispSocial.repository.getMemory(byId.get(dispSocial.request.id).proposal.resultMemoryId)).dispositionClaim.externalConstraintStatus,
+    'external',
+  );
+  assert.equal(
+    readReportedStateDraft(dispSocial.repository.getMemory(byId.get(dispHabitLeak.request.id).proposal.resultMemoryId)).dispositionClaim.externalConstraintStatus,
+    'external',
+  );
+  assert.equal(
+    readReportedStateDraft(dispSocial.repository.getMemory(byId.get(habitSocial.request.id).proposal.resultMemoryId)).habitClaim.constraint,
+    'social',
+  );
+  assert.equal(
+    readReportedStateDraft(dispSocial.repository.getMemory(byId.get(habitExternal.request.id).proposal.resultMemoryId)).habitClaim.constraint,
+    'other',
+  );
+
+  // Truly invalid disposition enum values must still be rejected.
+  const bogus = setupRequest({ stateFamily: 'disposition', targetLabel: '测试', content: '我遇事容易紧张。' });
+  t.after(() => bogus.database.close());
+  const bad = await analyze(bogus, async () => ({
+    model: 'fixture-bad',
+    output: {
+      results: [{
+        taskId: 't1',
+        observations: [{
+          verdict: 'assertion', targetMatch: 'exact', subjectMatch: 'same', basis: 'self_report',
+          stance: 'affirm', time: 'current', change: 'none', value: '遇事容易紧张', confidence: 0.9,
+          constraint: 'bogus_constraint',
+        }],
+      }],
+    },
+  }));
+  assert.equal(bad.status, 'retry-pending');
+  assert.match(bad.reason, /one valid result for t1/u);
+});
+
+test('multi-item identity priorValueRef follows same-batch supersede chains for existing candidates and earlier tasks', async t => {
+  const config = { stateFamily: 'identity', targetSpec: { identityField: 'alias', fieldCardinality: 'multi_item' },
+    batchId: 'chain-alias', targetLabel: '常用称呼' };
+  const value = (val, scope, change = 'add', priorValueRef = '', stance = 'affirm') => ({
+    value: val, scope, stance, sourceIds: [], change, priorValueRef,
+  });
+
+  // Path A: existing committed candidate M0 -> t1 supersedes M0 to M1 -> t2 matches t1 and removes/replaces M0's v1/v2.
+  const rootA = setupRequest({ ...config, content: '家里叫我甲，公司叫我乙。' });
+  t.after(() => rootA.database.close());
+  const seedA = await processPendingStateAnalysisRequests({ agentId, repository: rootA.repository, generator: async call =>
+    stateJudgmentFixture(call, () => ({ row: { value: '', values: [value('甲', '家里'), value('乙', '公司')] } })) });
+  assert.equal(seedA.results[0].review.action, 'create');
+
+  add(rootA, { ...config, suffix: '2', sourceAt: '2026-07-11T03:00:00Z', content: '社团里也叫我丙。' });
+  add(rootA, { ...config, suffix: '3', sourceAt: '2026-07-11T04:00:00Z', content: '家里不再叫甲了，公司改成叫丁。' });
+  const runA = await processPendingStateAnalysisRequests({ agentId, repository: rootA.repository, generator: async call =>
+    stateJudgmentFixture(call, (task, data, index) => {
+      const candidateId = task.candidateIds[0];
+      const candidate = data.candidates.find(item => item.id === candidateId);
+      const values = (candidate.current || candidate.anchor).values;
+      if (index === 0) {
+        return {
+          matchRef: candidateId,
+          row: { value: '', change: 'update', values: [value('丙', '社团')] },
+          links: [{ from: task.memoryIds[0], to: candidateId, relation: 'adds_value', overlap: 'partial' }],
+        };
+      }
+      return {
+        matchRef: 't1',
+        row: { value: '', change: 'update', values: [
+          value('', '', 'remove', values[0].id, 'deny'),
+          value('丁', '公司', 'replace', values[1].id, 'affirm'),
+        ] },
+        links: [{ from: task.memoryIds[0], to: 't1', relation: 'replaces', overlap: 'partial' }],
+      };
+    }) });
+  assert.deepEqual(runA.results.map(row => row.review?.action), ['supersede', 'supersede']);
+  const finalA = readReportedStateDraft(rootA.repository.getMemory(runA.results[1].proposal.resultMemoryId)).identityClaim.values;
+  assert.deepEqual(finalA, [
+    { valueText: '丁', valueScope: '公司' },
+    { valueText: '丙', valueScope: '社团' },
+  ]);
+
+  // Path B: same-batch 4-step chain with index shift after removal, stale ref guard, keep forwarding, and replace/remove.
+  const rootB = setupRequest({ ...config, batchId: 'chain-alias-b', content: '平时有两个昵称：阿宁和阿青。' });
+  t.after(() => rootB.database.close());
+  add(rootB, { ...config, batchId: 'chain-alias-b', suffix: '2', sourceAt: '2026-07-11T03:00:00Z', content: '不再用阿宁了，新增昵称知秋。' });
+  add(rootB, { ...config, batchId: 'chain-alias-b', suffix: '3', sourceAt: '2026-07-11T04:00:00Z', content: '阿青继续保留，同时加个新昵称冬至。' });
+  add(rootB, { ...config, batchId: 'chain-alias-b', suffix: '4', sourceAt: '2026-07-11T05:00:00Z', content: '阿青改成青禾，阿宁早就不用了。' });
+  const runB = await processPendingStateAnalysisRequests({ agentId, repository: rootB.repository, generator: async call =>
+    stateJudgmentFixture(call, (task, _data, index) => {
+      if (index === 0) return { row: { value: '', values: [value('阿宁', ''), value('阿青', '')] } };
+      if (index === 1) {
+        return {
+          matchRef: 't1',
+          row: { value: '', change: 'update', values: [
+            value('', '', 'remove', 't1.v1', 'deny'),
+            value('知秋', '', 'add'),
+          ] },
+          links: [{ from: task.memoryIds[0], to: 't1', relation: 'replaces', overlap: 'partial' }],
+        };
+      }
+      if (index === 2) {
+        return {
+          matchRef: 't2',
+          row: { value: '', change: 'update', values: [
+            value('阿青', '', 'keep', 't1.v2', 'affirm'),
+            value('冬至', '', 'add'),
+          ] },
+          links: [{ from: task.memoryIds[0], to: 't2', relation: 'adds_value', overlap: 'partial' }],
+        };
+      }
+      return {
+        matchRef: 't3',
+        row: { value: '', change: 'update', values: [
+          value('青禾', '', 'replace', 't3.v1', 'affirm'),
+          value('', '', 'remove', 't1.v1', 'deny'),
+        ] },
+        links: [{ from: task.memoryIds[0], to: 't3', relation: 'replaces', overlap: 'partial' }],
+      };
+    }) });
+  assert.deepEqual(runB.results.map(row => row.review?.action), ['create', 'supersede', 'supersede', 'supersede']);
+  const finalB = readReportedStateDraft(rootB.repository.getMemory(runB.results[3].proposal.resultMemoryId)).identityClaim.values;
+  assert.deepEqual(finalB, [
+    { valueText: '青禾', valueScope: '' },
+    { valueText: '知秋', valueScope: '' },
+    { valueText: '冬至', valueScope: '' },
+  ]);
 });

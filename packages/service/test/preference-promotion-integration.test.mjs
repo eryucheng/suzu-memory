@@ -91,7 +91,10 @@ test('an English preference observation receives English instructions alongside 
   await observe(memory, 1, { text: old });
   const fresh = 'I chose a black sesame latte again at the cafe.';
   await observe(memory, 2, { text: fresh, inspect: (_candidate, _candidates, { call, input }) => {
-    assert.match(call.systemPrompt, /^Judge states for the memory system/u);
+    assert.equal(call.promptLanguage, 'en');
+    assert.ok(call.systemPrompt.trim().length > 0);
+    assert.doesNotMatch(call.systemPrompt, /\p{Script=Han}/u);
+    assert.doesNotMatch(JSON.stringify(call.modelSchema), /\p{Script=Han}/u);
     assert.ok(input.sourceRecords.some(source => source.content === fresh));
     assert.ok(input.sourceRecords.some(source => source.content === old));
   } });

@@ -44,8 +44,11 @@ function shortId(value) {
 const TYPE_LABELS = {
   ingestion: "记忆升级",
   "reported-state": "人物状态",
+  "preference-state": "偏好状态",
+  "state-promotion": "状态晋升",
   structure: "主题与事件簇",
   relation: "因果关系",
+  "event-continuity": "事件关联",
   "maintenance-failure": "维护失败",
 };
 const STATE_LABELS = {
@@ -96,7 +99,7 @@ function metric(label, value, note, tone) {
 function renderMetrics() {
   const counts = state.overview?.counts || {};
   $("#metric-grid").innerHTML = [
-    metric("等待审核", counts.reviews || 0, "尚未进入正式长期记忆", "amber"),
+    metric("待复核记录", counts.reviews || 0, "已自动生效，待按需审计复核或撤回", "amber"),
     metric("阻塞事件", counts.blockedEvents || 0, "保留原文，等待处理", "red"),
     metric("运行批次", counts.activeBatches || 0, `${counts.expiredBatches || 0} 个租约已过期`, "blue"),
     metric("维护异常", counts.failedMaintenance || 0, `${counts.pendingMaintenance || 0} 个任务等待执行`, "green"),
@@ -232,7 +235,7 @@ function renderDetail(detail) {
     ${maintenanceFailureSection(detail.maintenanceFailure)}
     <section class="detail-section"><div class="section-title"><h3>直接证据</h3><span class="badge">${detail.evidence?.length || 0}</span></div>${evidenceCards(detail.evidence)}</section>
     <details class="json-details"><summary>查看完整审计记录</summary><pre>${escapeHtml(JSON.stringify(detail.proposal, null, 2))}</pre></details>
-    ${(pending || detail.permissions?.canRevoke) ? `<div class="decision-box"><textarea id="decision-reason" placeholder="可选：记录本次判断理由"></textarea><div class="decision-actions">${detail.permissions?.canDismiss ? `<button class="button danger proposal-action" data-action="dismiss">${humanFallback ? "保留基础记忆并结束" : applied ? "撤回" : "驳回"}</button>` : ""}${detail.permissions?.canAccept ? `<button class="button primary proposal-action" data-action="accept">${humanFallback ? "人工通过并写入" : applied ? "确认复核" : "接受并写入"}</button>` : ""}${detail.permissions?.canRevoke ? `<button class="button danger proposal-action" data-action="revoke">${detail.type === "reported-state" ? "撤回本次结果" : "撤销关系"}</button>` : ""}</div></div>` : ""}
+    ${(pending || detail.permissions?.canRevoke) ? `<div class="decision-box"><textarea id="decision-reason" placeholder="可选：记录本次判断理由"></textarea><div class="decision-actions">${detail.permissions?.canDismiss ? `<button class="button danger proposal-action" data-action="dismiss">${humanFallback ? "保留基础记忆并结束" : applied ? "撤回" : "驳回"}</button>` : ""}${detail.permissions?.canAccept ? `<button class="button primary proposal-action" data-action="accept">${humanFallback ? "人工通过并写入" : applied ? "确认复核" : "接受并写入"}</button>` : ""}${detail.permissions?.canRevoke ? `<button class="button danger proposal-action" data-action="revoke">${detail.type === "relation" ? "撤销关系" : "撤回本次结果"}</button>` : ""}</div></div>` : ""}
   </div>`;
 }
 
@@ -318,7 +321,7 @@ async function resolveSelected(action) {
       ? humanFallback ? "人工审核候选已直接写入" : selected.applied ? "已确认复核" : "候选已接受并进入正式记忆"
       : action === "dismiss"
         ? humanFallback ? "已保留基础记忆并结束该升级项" : selected.applied ? "已撤回" : "候选已驳回"
-        : selected.type === "reported-state" ? "已撤回本次结果" : "关系已安全撤销");
+        : selected.type === "relation" ? "关系已安全撤销" : "已撤回本次结果");
     const current = state.selected === selection;
     if (current) state.selected = null;
     await loadOverview({ refreshDetail: current });
@@ -333,7 +336,7 @@ function switchView(view) {
   $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
   $$(".view").forEach((item) => item.classList.toggle("active", item.id === `view-${view}`));
   const copy = {
-    reviews: ["审核队列", "在候选进入正式长期记忆前，核对内容、证据和状态变化。"],
+    reviews: ["审核队列", "已生效记忆支持在此核对内容、证据与状态变化，并按需确认或撤回。"],
     pipeline: ["处理状态", "查看卡住的原始事件、输入批次和后台维护任务。"],
     storage: ["备份健康", "确认运行库完整，并验证最近一次可恢复快照。"],
   }[view];

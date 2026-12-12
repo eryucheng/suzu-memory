@@ -23,6 +23,29 @@ export function markDecodedModelOutput(request, receipt) {
   return receipt;
 }
 
+export function truncatedModelReceipt(request, error, { allowEmpty = false } = {}) {
+  if (error?.code !== 'MAX_TOKENS') return null;
+  const output = error.partialOutput && typeof error.partialOutput === 'object' && !Array.isArray(error.partialOutput)
+    ? error.partialOutput : null;
+  if (!output && !allowEmpty) return null;
+  const receipt = {
+    ...(error.model ? { model: error.model, requestId: error.requestId }
+      : error.requestId !== undefined ? { requestId: error.requestId } : {}),
+    usage: error.usage,
+    durationMs: error.durationMs,
+    ...(error.costAmount !== undefined && { costAmount: error.costAmount }),
+    ...(error.costCurrency !== undefined && { costCurrency: error.costCurrency }),
+    ...(error.diagnostics !== undefined && { diagnostics: error.diagnostics }),
+    ...(error.message ? { message: error.message } : {}),
+    output,
+    metadata: { ...error.metadata, outputTruncated: true },
+  };
+  if (output && request?.decodeOutput && error[decodedModelOutput] === request.decodeOutput) {
+    markDecodedModelOutput(request, receipt);
+  }
+  return receipt;
+}
+
 /** Model requests can use local references while callers keep canonical IDs. */
 export function withModelReferences(request, { material, fields, ids, referencePrefix = () => 'r', renderInput = JSON.stringify }) {
   const literals = new Set(), visibleIds = new Set(ids);
@@ -60,14 +83,20 @@ export function withModelReferences(request, { material, fields, ids, referenceP
 
 const memoryDefaultFields = ['reality', 'worldId', 'worldFrame', 'temporalState', 'layer', 'subjectRole', 'subjectKey', 'evidenceMode'];
 
-export function compactModelMemoryDefaults(memories) {
+export function compactModelMemoryDefaults(memories, { baseline, preferredDefaults } = {}) {
+  const sample = Array.isArray(baseline) && baseline.length >= 2 ? baseline : memories;
   const defaults = {};
   for (const field of memoryDefaultFields) {
     if (!memories.every(memory => Object.hasOwn(memory, field))) continue;
     const frequencies = new Map();
-    for (const memory of memories) {
+    for (const memory of sample) {
       const value = memory[field];
       frequencies.set(value, (frequencies.get(value) || 0) + 1);
+    }
+    if (preferredDefaults && Object.hasOwn(preferredDefaults, field)
+      && (frequencies.get(preferredDefaults[field]) || 0) >= 2) {
+      defaults[field] = preferredDefaults[field];
+      continue;
     }
     let highest = 1;
     for (const [value, count] of frequencies) {
@@ -81,8 +110,13 @@ export function compactModelMemoryDefaults(memories) {
     .filter(([key, value]) => !Object.hasOwn(defaults, key) || defaults[key] !== value))) };
 }
 
-export function compactModelSourceRecord({ recordedAt, knownAt, sourceKind, ...source }) {
-  return { ...source,
-    ...(knownAt !== undefined && knownAt !== source.occurredAt && { knownAt }),
-    ...(sourceKind !== undefined && sourceKind !== 'conversation_turn' && { sourceKind }) };
+const defaultConversationSourceKinds = new Set(['conversation_turn', 'input-event:conversation.turn']);
+
+export function compactModelSourceRecord({ recordedAt, occurredAt, knownAt, sourceKind, ...source }) {
+  return {
+    ...source,
+    ...(occurredAt !== undefined && occurredAt !== null && { occurredAt }),
+    ...(knownAt !== undefined && knownAt !== null && knownAt !== occurredAt && { knownAt }),
+    ...(sourceKind !== undefined && !defaultConversationSourceKinds.has(sourceKind) && { sourceKind }),
+  };
 }

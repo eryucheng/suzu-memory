@@ -80,35 +80,38 @@ function normalizeProvider(value, kind) {
     apiKeyEnv: clean(input.apiKeyEnv),
     timeoutMs: finiteInteger(
       input.timeoutMs,
-      kind === "embedding" ? 30_000 : kind === "intervention" ? 30_000 : 180_000,
+      kind === "embedding" ? 30_000 : 180_000,
       1_000,
       600_000,
       `providers.${kind}.timeoutMs`,
     ),
-    dimensions: finiteInteger(input.dimensions, 0, 0, 100_000, `providers.${kind}.dimensions`),
-    maxOutputTokens: finiteInteger(
-      input.maxOutputTokens,
-      kind === "generation" ? DEFAULT_GENERATION_MAX_OUTPUT_TOKENS : kind === "intervention" ? 512 : 8_192,
-      256,
-      64_000,
-      `providers.${kind}.maxOutputTokens`,
+    ...(kind === "embedding"
+      ? {
+        dimensions: finiteInteger(input.dimensions, 0, 0, 100_000, `providers.${kind}.dimensions`),
+      }
+      : {
+        maxOutputTokens: finiteInteger(
+          input.maxOutputTokens,
+          DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
+          256,
+          64_000,
+          `providers.${kind}.maxOutputTokens`,
+        ),
+      }),
+    maximumTransportAttempts: finiteInteger(
+      input.maximumTransportAttempts,
+      3,
+      1,
+      5,
+      `providers.${kind}.maximumTransportAttempts`,
     ),
-    ...(kind === "embedding" ? {} : {
-      maximumTransportAttempts: finiteInteger(
-        input.maximumTransportAttempts,
-        3,
-        1,
-        5,
-        `providers.${kind}.maximumTransportAttempts`,
-      ),
-      transportRetryDelayMs: finiteInteger(
-        input.transportRetryDelayMs,
-        500,
-        0,
-        30_000,
-        `providers.${kind}.transportRetryDelayMs`,
-      ),
-    }),
+    transportRetryDelayMs: finiteInteger(
+      input.transportRetryDelayMs,
+      500,
+      0,
+      30_000,
+      `providers.${kind}.transportRetryDelayMs`,
+    ),
     extraHeaders: plainObject(input.extraHeaders, `providers.${kind}.extraHeaders`),
     extraBody: plainObject(input.extraBody, `providers.${kind}.extraBody`),
   });
@@ -131,9 +134,6 @@ export function normalizeMemoryConfig(value, {
   const defaults = plainObject(input.defaults, "defaults");
   const ingestion = plainObject(defaults.ingestion, "defaults.ingestion");
   const generationProvider = normalizeProvider(providers.generation, "generation");
-  const interventionProvider = Object.hasOwn(providers, "intervention")
-    ? normalizeProvider(providers.intervention, "intervention")
-    : generationProvider;
   const maximumBatchCharacters = finiteInteger(ingestion.maximumBatchCharacters, undefined,
     1_000, 10_000_000, 'defaults.ingestion.maximumBatchCharacters');
   const maximumBatchTokens = finiteInteger(ingestion.maximumBatchTokens,
@@ -185,7 +185,6 @@ export function normalizeMemoryConfig(value, {
     }),
     providers: Object.freeze({
       generation: generationProvider,
-      intervention: interventionProvider,
       embedding: normalizeProvider(providers.embedding, "embedding"),
     }),
     server: Object.freeze({
@@ -258,7 +257,6 @@ export function createProvidersFromMemoryConfig(config, {
   fetchImpl = globalThis.fetch,
 } = {}) {
   const generationConfig = config.providers.generation;
-  const interventionConfig = config.providers.intervention;
   const embeddingConfig = config.providers.embedding;
   let resolvedGenerator = null;
   const resolveGenerator = () => resolvedGenerator ||= createOpenAiCompatibleStructuredGenerator({
@@ -279,22 +277,6 @@ export function createProvidersFromMemoryConfig(config, {
     generator.measureInputTokens = (request, count, options) => resolveGenerator().measureInputTokens(request, count, options);
     generator.outputTokenLimit = generationConfig.maxOutputTokens ?? DEFAULT_GENERATION_MAX_OUTPUT_TOKENS;
   }
-  let resolvedInterventionGenerator = null;
-  const interventionGenerator = interventionConfig === generationConfig
-    ? generator
-    : interventionConfig ? async (request) => {
-      resolvedInterventionGenerator ||= createOpenAiCompatibleStructuredGenerator({
-        connection: {
-          ...interventionConfig,
-          apiKey: secret(interventionConfig, environment, "Intervention"),
-        },
-        fetchImpl,
-        timeoutMs: interventionConfig.timeoutMs,
-        maxOutputTokens: interventionConfig.maxOutputTokens,
-        getSignal: () => currentEventSourceExecution()?.signal,
-      });
-      return resolvedInterventionGenerator(request);
-    } : null;
   let resolvedEmbedding = null;
   function embeddingProvider() {
     resolvedEmbedding ||= createOpenAiCompatibleEmbeddingProvider({
@@ -305,6 +287,8 @@ export function createProvidersFromMemoryConfig(config, {
       model: embeddingConfig.model,
       dimensions: embeddingConfig.dimensions,
       timeoutMs: embeddingConfig.timeoutMs,
+      maximumTransportAttempts: embeddingConfig.maximumTransportAttempts,
+      transportRetryDelayMs: embeddingConfig.transportRetryDelayMs,
       extraHeaders: embeddingConfig.extraHeaders,
       extraBody: embeddingConfig.extraBody,
       fetchImplementation: fetchImpl,
@@ -319,7 +303,6 @@ export function createProvidersFromMemoryConfig(config, {
   }
   return Object.freeze({
     generator,
-    interventionGenerator,
     structureGenerator: generator,
     retrievalContextGenerator: generator,
     embedding,
@@ -348,7 +331,6 @@ export function createMemoryServiceFromConfig(configOrPath, {
     agentId: config.agentId,
     databasePath: config.databasePath,
     usageLedgerPath: config.usageLedgerPath,
-    defaults: config.defaults,
     providers,
     ...isolatedPaths,
     ...selectedOverrides,

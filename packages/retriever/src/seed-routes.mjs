@@ -1,6 +1,6 @@
 import { lexicalCoverage, lexicalScore, prepareLexicalQuery } from "./query.mjs";
 import { utteranceStatements } from './query-text.mjs';
-import { buildMemorySearchDocument, isProvisionalMemory, memoryIdentitySearchLabels } from '@suzu-memory/core';
+import { buildMemorySearchDocument, expectedCalendarDate, expectedCalendarRange, isProvisionalMemory, memoryIdentitySearchLabels } from '@suzu-memory/core';
 import { naturalDecayAdjustment } from "./natural-decay.mjs";
 
 function clean(value) {
@@ -146,7 +146,11 @@ export function createSeedLexicalScorer(preparedQuery, { includeQuestions = fals
       const document = buildMemorySearchDocument(text ? { ...node, ...text } : node, {
         content: statements && !includeQuestions ? statements.text : content, conceptLabels: conceptLabels.get(node.id),
       });
-      const lexical = lexicalScore(preparedQuery, [node.event_date, document.title, document.content].filter(Boolean).join('\n'));
+      const expectedDate = expectedCalendarDate(node);
+      const expectedRange = expectedCalendarRange(node);
+      const lexical = lexicalScore(preparedQuery, [
+        node.event_date, expectedDate, expectedRange?.startDate, expectedRange?.endDate, document.title, document.content,
+      ].filter(Boolean).join('\n'));
       // A separately requested identity field has to agree with the stored
       // field. Incidental short phrases in other clauses get no extra credit.
       if (exactShortTopics.size && node.state_family === 'identity') {

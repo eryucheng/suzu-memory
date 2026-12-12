@@ -16,7 +16,7 @@ import {
   openMemoryDatabase,
   proposeMemoryStructure,
   proposeMemoryRelation,
-  readOrganizationInput,
+  readOrganizationInput, SCHEMA_VERSION,
   sqliteFilePath,
   validateStructureMembership,
 } from "@suzu-memory/core";
@@ -275,7 +275,12 @@ test('archived third-party mentions resolve existing people in recall and model 
     assert.ok(ref);
     return { output: { memories: [eventDraft(ref, `⟦${ref}⟧给相机换皮套`, `⟦${ref}⟧今天给相机换了皮套。`)] } };
   });
-
+  const third = service.withRepository(repo => {
+    const src = repo.upsertSource({ agentId: options.agentId, sourceKind: 'conversation_turn', externalId: 'person-pronoun', content: '她把相机收进了防潮箱。', occurredAt: '2026-08-05T04:00:00Z', knownAt: '2026-08-05T04:00:00Z' });
+    const mem = repo.upsertMemory({ agentId: options.agentId, kind: 'event', layer: 'episodic', title: '收纳相机', content: { text: '人物把相机收进了防潮箱。', personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: personId }] }, knownAt: '2026-08-05T04:00:00Z', recordedAt: '2026-08-05T04:00:00Z' });
+    repo.linkSource(mem.id, src.id);
+    return mem.id;
+  });
   service.close();
   const reopened = closeAfterTests(createMemoryService(options));
   const recall = await search(reopened, name);
@@ -287,20 +292,15 @@ test('archived third-party mentions resolve existing people in recall and model 
     const ref = /(⟦P[1-9]\d*⟧)今天给相机换了皮套/u.exec(reply.context)?.[1];
     assert.ok(ref);
     assert.equal(reply.decode(ref + '换了皮套。'), '小林换了皮套。');
-  } finally {
-    reply.close();
-  }
-
-  const historical = await search(reopened, name, {
-    now: '2026-08-03T03:00:00.000Z', time: { order: 'latest', topic: name },
-  });
+  } finally { reply.close(); }
+  const historical = await search(reopened, name, { now: '2026-08-03T03:00:00.000Z', time: { order: 'latest', topic: name } });
   assert.deepEqual(historical.trace.matchedEntityIds, []);
-
   reopened.reviseEvent('person-introduction', { action: 'retract', now: '2026-08-06T02:00:00.000Z' });
-  const afterRetraction = await search(reopened, name);
-  assert.deepEqual(afterRetraction.trace.matchedEntityIds, []);
-  const byId = await search(reopened, '皮套', { personEntityIds: [personId] });
-  assert.doesNotMatch(byId.records.find(record => record.memoryId === second)?.text, /小林/u);
+  assert.deepEqual((await search(reopened, name)).trace.matchedEntityIds, [personId]);
+  reopened.reviseEvent('person-follow-up', { action: 'retract', now: '2026-08-06T02:30:00.000Z' });
+  assert.deepEqual((await search(reopened, name)).trace.matchedEntityIds, []);
+  const byId = await search(reopened, '防潮箱', { personEntityIds: [personId] });
+  assert.doesNotMatch(byId.records.find(record => record.memoryId === third)?.text, /小林/u);
 });
 
 test("service resolves one portable Agent scope and initializes the existing schema", () => {
@@ -1666,7 +1666,7 @@ test('backup preview, creation, restore and import reject a future database with
   const file = source.paths.databasePath;
   const writer = new DatabaseSync(sqliteFilePath(file));
   t.after(() => writer.close());
-  writer.exec("INSERT INTO schema_migrations VALUES (75, 'newer-engine', '2026-12-06T00:00:00Z')");
+  writer.exec(`INSERT INTO schema_migrations VALUES (${SCHEMA_VERSION + 1}, 'newer-engine', '2026-12-06T00:00:00Z')`);
   const bytes = file => ['', '-wal', '-shm', '-journal'].map(suffix =>
     fs.existsSync(file + suffix) ? fs.readFileSync(file + suffix) : null);
   const original = bytes(file);
@@ -1680,7 +1680,7 @@ test('backup preview, creation, restore and import reject a future database with
     () => target.importDatabaseAsAgent(file, confirm),
     () => source.backupDatabase({ destinationPath }),
   ]) {
-    assert.throws(action, { code: 'MEMORY_SCHEMA_TOO_NEW', found: 75 });
+    assert.throws(action, { code: 'MEMORY_SCHEMA_TOO_NEW', found: SCHEMA_VERSION + 1 });
     assert.deepEqual(bytes(file), original);
     assert.deepEqual(bytes(target.paths.databasePath), targetBefore);
     assert.equal(fs.existsSync(destinationPath), false);
@@ -1898,4 +1898,97 @@ test("service rejects a backup whose manifest hash no longer matches", () => {
     () => service.inspectDatabaseBackup(backup.databasePath),
     (error) => error.code === "BACKUP_HASH_MISMATCH",
   );
+});
+
+test("prepareModelIntervention().decode() decodes person tokens to readable names and preserves plain text", async () => {
+  const service = closeAfterTests(createMemoryService({
+    dataRoot: temporaryDirectory(),
+    agentId: "intervention-decode",
+    defaults: {
+      memoryOwner: "小铃",
+      userName: "林致",
+      primaryUserId: "user-lin",
+      companionId: "intervention-decode",
+    },
+  }));
+  service.initialize();
+  const intervention = service.prepareModelIntervention("他上次答应去哪家书店？", [
+    { role: "user", content: "昨天聊起我们上次约好的计划。" },
+    { role: "assistant", content: "你是说关于周末去书店的那次吗？" },
+  ]);
+  const refsByName = Object.fromEntries(
+    Object.entries(intervention.material.people).map(([ref, labels]) => [labels[1] || labels[0], ref]),
+  );
+  assert.ok(refsByName["小铃"]);
+  assert.ok(refsByName["林致"]);
+  assert.equal(
+    intervention.decode(`⟦${refsByName["林致"]}⟧和⟦${refsByName["小铃"]}⟧约好去哪家书店`),
+    "林致和小铃约好去哪家书店",
+  );
+  assert.equal(
+    intervention.decode("上次约好去哪家书店"),
+    "上次约好去哪家书店",
+  );
+  assert.throws(() => intervention.decode("⟦P99⟧上次去哪"), RangeError);
+});
+
+test("P2: retryLongTermExtractionFailure aborts immediately on AbortError, INPUT_BATCH_LEASE_LOST, and non-retryable 4xx while retrying 429/500", async () => {
+  const createFailedReview = async (agentSuffix) => {
+    const service = closeAfterTests(createMemoryService({
+      dataRoot: temporaryDirectory(),
+      agentId: `retry-fail-fast-${agentSuffix}`,
+    }));
+    service.appendEvent(inputEvent(`event-${agentSuffix}`));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await service.processPendingEvents({
+          generator: async () => {
+            throw Object.assign(new Error("initial failure"), { code: "MEMORY_GENERATION_INVALID_OUTPUT" });
+          },
+          now: `2026-08-04T03:0${attempt}:00.000Z`,
+        });
+      } catch {
+        // expected until exhausted
+      }
+    }
+    const review = service.listHighLevelProposals({ types: ["maintenance-failure"] }).items[0];
+    assert.ok(review);
+    return { service, reviewId: review.id };
+  };
+
+  for (const [label, makeError] of [
+    ["abort", () => new DOMException("Cancelled by caller", "AbortError")],
+    ["lease-lost", () => Object.assign(new Error("Lease lost"), { code: "INPUT_BATCH_LEASE_LOST" })],
+    ["http-400", () => Object.assign(new Error("Bad Request"), { status: 400 })],
+    ["http-401", () => Object.assign(new Error("Unauthorized"), { status: 401 })],
+    ["http-403", () => Object.assign(new Error("Forbidden"), { diagnostics: { status: 403 } })],
+  ]) {
+    const { service, reviewId } = await createFailedReview(label);
+    let attempts = 0;
+    await assert.rejects(
+      () => service.retryLongTermExtractionFailure(reviewId, {
+        now: "2026-08-04T03:10:00.000Z",
+        generator: async () => {
+          attempts += 1;
+          throw makeError();
+        },
+      }),
+    );
+    assert.equal(attempts, 1, `Expected ${label} to abort after 1 attempt, got ${attempts}`);
+  }
+
+  for (const [label, status] of [["http-408", 408], ["http-429", 429], ["http-500", 500]]) {
+    const { service, reviewId } = await createFailedReview(label);
+    let attempts = 0;
+    const retried = await service.retryLongTermExtractionFailure(reviewId, {
+      now: "2026-08-04T03:10:00.000Z",
+      generator: async () => {
+        attempts += 1;
+        if (attempts < 3) throw Object.assign(new Error(`Transient HTTP ${status}`), { status });
+        return { output: extractionModelFixture({ memories: [generatedEventCandidate()] }), usage: {} };
+      },
+    });
+    assert.equal(attempts, 3, `Expected ${label} to retry up to recovery on attempt 3, got ${attempts}`);
+    assert.equal(retried.status, "retried");
+  }
 });

@@ -1,4 +1,4 @@
-import { commonMemoryWorld, evidenceSourceSpeakerIdentity, extractedMemoryWorld, isCurrentEvidenceSource,
+import { commonMemoryWorld, evidenceSourceSpaceKind, evidenceSourceSpeakerIdentity, extractedMemoryWorld, isCurrentEvidenceSource,
   memoryWorldScope, memoryWorldsCompatible, preferenceEvidenceContext } from '@suzu-memory/core';
 import { stateAnalysisBudgetError } from "./request-budget.mjs";
 import { analysisEvidenceOutputLanguage, SOURCE_RECORD_OUTPUT_LANGUAGE, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
@@ -102,7 +102,7 @@ export function buildPreferenceEvidenceSnapshot({
   maxSourcesPerMemory = Infinity,
   maxMemoryContentChars = Infinity,
   maxSourceContentChars = Infinity,
-  maxSnapshotChars = 64_000,
+  maxSnapshotChars = 250_000,
   allowUtteranceEvidence = false,
   allowedSourceIds = [],
   analysisRequestId = "",
@@ -124,7 +124,9 @@ export function buildPreferenceEvidenceSnapshot({
   const sourceLimit = completeLimit(maxSourcesPerMemory);
   const memoryCharLimit = completeLimit(maxMemoryContentChars);
   const sourceCharLimit = completeLimit(maxSourceContentChars);
-  const snapshotCharLimit = Math.min(250_000, Math.max(4_000, Math.trunc(Number(maxSnapshotChars) || 64_000)));
+  const snapshotCharLimit = maxSnapshotChars === Infinity
+    ? Infinity
+    : Math.max(4_000, Math.trunc(Number(maxSnapshotChars) || 250_000));
   const sourceRecords = new Map();
   const sourceBoundary = new Set(uniqueStrings(allowedSourceIds));
   const analysisRequest = clean(analysisRequestId) ? repository.getStateAnalysisRequest(normalizedAgentId, clean(analysisRequestId)) : null;
@@ -190,6 +192,7 @@ export function buildPreferenceEvidenceSnapshot({
     for (const source of sources) {
       if (!sourceRecords.has(source.id)) {
         const speakerIdentity = evidenceSourceSpeakerIdentity(source);
+        const spaceKind = evidenceSourceSpaceKind(source);
         sourceRecords.set(source.id, {
           [SOURCE_RECORD_OUTPUT_LANGUAGE]: analysisEvidenceOutputLanguage(source),
           id: source.id,
@@ -197,6 +200,7 @@ export function buildPreferenceEvidenceSnapshot({
           ...modelCalendarFields(source, ['occurredAt', 'knownAt', 'recordedAt']),
           speaker: source.speaker,
           ...(speakerIdentity ? { speakerIdentity } : {}),
+          ...(spaceKind ? { spaceKind } : {}),
           content: requireCompleteText(source.content, sourceCharLimit, `Source ${source.id}`),
         });
       }
@@ -246,7 +250,14 @@ export function buildPreferenceEvidenceSnapshot({
       memoriesTruncated: 0,
     },
   };
-  if (JSON.stringify(snapshot).length > snapshotCharLimit) {
+  const measuredSnapshot = {
+    ...snapshot,
+    memories: memories.map(memory => (memory.kind === "utterance"
+      && memory.sourceIds.some(sourceId => sourceRecords.get(sourceId)?.content === memory.content)
+      ? { ...memory, content: "" }
+      : memory)),
+  };
+  if (JSON.stringify(measuredSnapshot).length > snapshotCharLimit) {
     throw stateAnalysisBudgetError(`Preference evidence snapshot exceeds the ${snapshotCharLimit}-character privacy budget.`);
   }
   return snapshot;

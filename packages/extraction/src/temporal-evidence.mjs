@@ -53,12 +53,37 @@ export function normalizeExtractionTime(value, timeZone) {
   const end = zonedInstant(value?.end);
   if ((date && start && date !== dateKeyInTimeZone(start, timeZone))
     || (start && end && Date.parse(end) < Date.parse(start))) return null;
+  const suppliedExpectedDate = clean(typeof value === 'object' ? value?.expectedDate : '');
+  const expectedDate = isValidCalendarDate(suppliedExpectedDate) ? suppliedExpectedDate : null;
+  const expectedStart = zonedInstant(value?.expectedStart);
+  const expectedEnd = zonedInstant(value?.expectedEnd);
+  if ((expectedDate && expectedStart && expectedDate !== dateKeyInTimeZone(expectedStart, timeZone))
+    || (expectedStart && expectedEnd && Date.parse(expectedEnd) < Date.parse(expectedStart))) return null;
   const sourceRef = /^M[0-9]{4}$/u.test(clean(value?.sourceRef)) ? clean(value.sourceRef) : '';
   const range = sourceRef && !date && !start && !end ? normalizeCalendarRange(value?.range) : null;
-  return date || start || end || range ? {
+  const expectedTimeRange = sourceRef && !expectedDate && !expectedStart && !expectedEnd
+    ? normalizeCalendarRange(value?.expectedTimeRange) : null;
+  return date || start || end || range || expectedDate || expectedStart || expectedEnd || expectedTimeRange ? {
     ...(date ? { date } : {}), ...(start ? { start } : {}), ...(end ? { end } : {}),
-    ...(range ? { range } : {}), ...(sourceRef ? { sourceRef } : {}),
+    ...(range ? { range } : {}),
+    ...(expectedDate ? { expectedDate } : {}), ...(expectedStart ? { expectedStart } : {}),
+    ...(expectedEnd ? { expectedEnd } : {}), ...(expectedTimeRange ? { expectedTimeRange } : {}),
+    ...(sourceRef ? { sourceRef } : {}),
   } : null;
+}
+
+export function extractedTimeFields(time) {
+  return {
+    eventDate: time?.date || '',
+    eventStart: time?.start ? new Date(time.start).toISOString() : '',
+    eventEnd: time?.end ? new Date(time.end).toISOString() : '',
+    ...(time?.range ? { eventTimeRange: time.range } : {}),
+    ...(time?.expectedDate ? { expectedDate: time.expectedDate } : {}),
+    ...(time?.expectedStart ? { expectedStart: new Date(time.expectedStart).toISOString() } : {}),
+    ...(time?.expectedEnd ? { expectedEnd: new Date(time.expectedEnd).toISOString() } : {}),
+    ...(time?.expectedTimeRange ? { expectedTimeRange: time.expectedTimeRange } : {}),
+    ...(time?.sourceRef ? { eventTimeSourceRef: time.sourceRef } : {}),
+  };
 }
 
 export function sourcedExtractionTime(value, timeZone, { kind, temporalState, sourceRefs }, readMessage) {
@@ -75,5 +100,14 @@ export function sourcedExtractionTime(value, timeZone, { kind, temporalState, so
     if (!Number.isFinite(knownAt)) return time;
     latestEvidence = Math.max(latestEvidence, knownAt);
   }
-  return startDate > dateKeyInTimeZone(latestEvidence, timeZone) ? null : time;
+  if (startDate <= dateKeyInTimeZone(latestEvidence, timeZone)) return time;
+  if (temporalState === 'completed') {
+    return {
+      ...(time.range ? { expectedTimeRange: time.range } : { expectedDate: startDate }),
+      ...(time.start ? { expectedStart: time.start } : {}),
+      ...(time.end ? { expectedEnd: time.end } : {}),
+      ...(time.sourceRef ? { sourceRef: time.sourceRef } : {}),
+    };
+  }
+  return null;
 }

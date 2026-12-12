@@ -1,3 +1,5 @@
+import { personWorldKey } from '@suzu-memory/core';
+
 const boundaries = /[，,。？！!?；;\n]/u;
 const brackets = new Map([['“', '”'], ['「', '」'], ['『', '』'], ['（', '）'], ['(', ')'], ['《', '》'], ['[', ']']]);
 export const EXTRACTION_MODEL_SOURCE_REFERENCE = { type: 'string', pattern: '^M[0-9]{4}(?:\\.[1-9][0-9]*)?$' };
@@ -65,23 +67,172 @@ export function locateExtractionEvidence(sourceRef, findMessage) {
   return { message, text: fragment, offset };
 }
 
-/** Correct a fragment address only when its parent contains one exact occurrence. */
+function normalizeSliceInput(value) {
+  let norm = '';
+  const origStart = [];
+  const origEnd = [];
+  let pendingSpaceStart = -1;
+  let pendingSpaceEnd = -1;
+  let index = 0;
+  while (index < value.length) {
+    const codePoint = value.codePointAt(index);
+    const char = String.fromCodePoint(codePoint);
+    const nextIndex = index + char.length;
+    const normalized = char.normalize('NFKC').toLowerCase().replace(/[’‘]/gu, "'").replace(/[“”]/gu, '"');
+    if (/^\s+$/u.test(normalized)) {
+      if (norm.length > 0) {
+        if (pendingSpaceStart < 0) pendingSpaceStart = index;
+        pendingSpaceEnd = nextIndex;
+      }
+    } else {
+      if (pendingSpaceStart >= 0) {
+        norm += ' ';
+        origStart.push(pendingSpaceStart);
+        origEnd.push(pendingSpaceEnd);
+        pendingSpaceStart = -1;
+        pendingSpaceEnd = -1;
+      }
+      for (let k = 0; k < normalized.length; k++) {
+        norm += normalized[k];
+        origStart.push(index);
+        origEnd.push(nextIndex);
+      }
+    }
+    index = nextIndex;
+  }
+  return { norm, origStart, origEnd };
+}
+
+function findVerbatimSlice(text, needle) {
+  if (!needle) return null;
+  const exact = text.indexOf(needle);
+  if (exact >= 0) {
+    return { start: exact, end: exact + needle.length, text: needle, unique: text.indexOf(needle, exact + 1) < 0 };
+  }
+  const normalizedNeedle = normalizeSliceInput(needle).norm;
+  if (!normalizedNeedle) return null;
+  const { norm, origStart, origEnd } = normalizeSliceInput(text);
+  const pos = norm.indexOf(normalizedNeedle);
+  if (pos < 0) return null;
+  const start = origStart[pos];
+  const end = origEnd[pos + normalizedNeedle.length - 1];
+  return {
+    start,
+    end,
+    text: text.slice(start, end),
+    unique: norm.indexOf(normalizedNeedle, pos + 1) < 0,
+  };
+}
+
+/** Locate an entity quotation with formatting tolerance, returning the exact source slice. */
 export function locateEntityEvidence(sourceRef, quote, findMessage) {
+  const cleaned = String(quote ?? '').replace(/〔[1-9][0-9]*〕/gu, '').trim();
+  if (!cleaned) return;
   const location = locateExtractionEvidence(sourceRef, findMessage);
-  if (location?.text.includes(quote)) return { ...location, sourceRef };
+  const direct = location && findVerbatimSlice(location.text, cleaned);
+  if (direct) return { ...location, sourceRef, quote: direct.text };
   const [parentRef, ordinal] = sourceRef.split('.');
   if (!ordinal) return;
   const parent = locateExtractionEvidence(parentRef, findMessage);
   if (!parent) return;
-  const start = parent.text.indexOf(quote);
-  if (start < 0 || parent.text.indexOf(quote, start + 1) !== -1) return;
-  let offset = 0;
-  for (const [index, text] of splitEvidenceFragments(parent.text).entries()) {
-    if (start >= offset && start + quote.length <= offset + text.length) {
-      return { message: parent.message, text, offset, sourceRef: parentRef + '.' + (index + 1) };
+  const match = findVerbatimSlice(parent.text, cleaned);
+  if (!match) return;
+  if (match.unique) {
+    let offset = 0;
+    for (const [index, text] of splitEvidenceFragments(parent.text).entries()) {
+      if (match.start >= offset && match.end <= offset + text.length) {
+        return { message: parent.message, text, offset, sourceRef: parentRef + '.' + (index + 1), quote: match.text };
+      }
+      offset += text.length;
     }
-    offset += text.length;
   }
+  return { message: parent.message, text: parent.text, offset: 0, sourceRef: parentRef, quote: match.text };
+}
+
+const namesakeBefore = /(?:另(?:外)?一[个位](?:同名的)?(?:\s*(?:名叫|叫))?|第[二2][个位]|(?:(?:两|二|2|多|几|好几|那[两二2])[个位名]?)?(?:同名|重名)(?:的)?(?:\s*(?:名叫|叫))?|都叫|\b(?:another|other|second)\s+(?:(?:person\s+)?(?:named|called)\s+)?|\b(?:two|both|several|multiple)\s+(?:(?:people|persons|friends|colleagues|guys|men|women)\s+)?(?:named|called)\s+|\bboth\s+(?:named|called)\s+|\bnamesake\s+)\s*[“"'「『]?$/iu;
+const namesakeAfter = /^\s*[（(]\s*(?:另(?:外)?一[个位](?:人|同名者)?|第[二2][个位]人?|(?:the\s+)?(?:other|second)(?:\s+(?:one|person))?)\s*[）)]/iu;
+
+export function hasAdjacentNamesakeCue(text, start, end) {
+  const value = String(text ?? '');
+  return namesakeBefore.test(value.slice(0, start)) || namesakeAfter.test(value.slice(end));
+}
+
+export function hasAdjacentNamesakeCueForQuote(text, quote, name = '') {
+  const value = String(text ?? '');
+  const cleaned = String(quote ?? '').replace(/〔[1-9][0-9]*〕/gu, '').trim();
+  if (!cleaned) return false;
+  const targetName = String(name ?? '').trim();
+  const checkSpan = (start, end) => {
+    if (hasAdjacentNamesakeCue(value, start, end)) return true;
+    if (targetName && targetName !== cleaned) {
+      const slice = value.slice(start, end);
+      for (let inner = slice.indexOf(targetName); inner >= 0; inner = slice.indexOf(targetName, inner + 1)) {
+        if (hasAdjacentNamesakeCue(value, start + inner, start + inner + targetName.length)) return true;
+      }
+    }
+    return false;
+  };
+  let matched = false;
+  for (let index = value.indexOf(cleaned); index >= 0; index = value.indexOf(cleaned, index + 1)) {
+    matched = true;
+    if (checkSpan(index, index + cleaned.length)) return true;
+  }
+  if (!matched) {
+    const slice = findVerbatimSlice(value, cleaned);
+    if (slice && checkSpan(slice.start, slice.end)) return true;
+  }
+  return false;
+}
+
+/** Validate and resolve entity declaration evidence, tolerating optional non-person evidence and same-window siblings. */
+export function resolveEntityEvidence(evidence, { isPerson, findMessage, messages, english = false, validateFields } = {}) {
+  if (evidence == null) return { evidence, location: undefined };
+  if (!isPerson) {
+    try {
+      validateFields?.(evidence, ['sourceRef', 'quote'], [], 'entities.evidence', english);
+      const { sourceRef, quote } = evidence;
+      if (!isExtractionEvidenceReference(sourceRef) || typeof quote !== 'string' || !quote.trim()) {
+        return { evidence: undefined, location: undefined };
+      }
+      if (!findMessage) return { evidence, location: undefined };
+      const location = locateEntityEvidence(sourceRef, quote, findMessage);
+      return location
+        ? { evidence: { sourceRef: location.sourceRef, quote: location.quote ?? quote }, location }
+        : { evidence: undefined, location: undefined };
+    } catch {
+      return { evidence: undefined, location: undefined };
+    }
+  }
+  if (validateFields) validateFields(evidence, ['sourceRef', 'quote'], [], 'entities.evidence', english);
+  else if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+    throw new Error(english ? 'Entity evidence requires a valid source reference and quotation.' : '实体原话锚点无效。');
+  }
+  const { sourceRef, quote } = evidence;
+  if (!isExtractionEvidenceReference(sourceRef) || typeof quote !== 'string' || !quote.trim()) {
+    throw new Error(english ? 'Entity evidence requires a valid source reference and quotation.' : '实体原话锚点无效。');
+  }
+  if (!findMessage) return { evidence, location: undefined };
+  let location = locateEntityEvidence(sourceRef, quote, findMessage);
+  if (!location && Array.isArray(messages)) {
+    const cited = findMessage(sourceRef.split('.')[0]);
+    if (cited) {
+      const citedWindow = String(cited.archiveWindowId ?? '').trim();
+      const citedWorld = personWorldKey(cited);
+      const siblingHits = [];
+      for (const msg of messages) {
+        if (msg === cited || String(msg.archiveWindowId ?? '').trim() !== citedWindow || personWorldKey(msg) !== citedWorld) continue;
+        const found = locateEntityEvidence(msg.memoryRef, quote, findMessage);
+        if (found) siblingHits.push(found);
+      }
+      if (siblingHits.length === 1 || (siblingHits.length > 1 && !siblingHits.some(hit => hasAdjacentNamesakeCueForQuote(hit.message.text, hit.quote)))) {
+        location = siblingHits[0];
+      }
+    }
+  }
+  if (!location) {
+    throw new Error(english ? `The entity quotation must appear verbatim in ${sourceRef}.` : `实体引文应逐字出现在所引用的 ${sourceRef} 中。`);
+  }
+  return { evidence: { sourceRef: location.sourceRef, quote: location.quote ?? quote }, location };
 }
 
 /** Resolve whole-message and fragment references to the same archived source. */

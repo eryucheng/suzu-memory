@@ -10,7 +10,7 @@ import {
   openMemoryDatabase,
   proposeMemoryStructure,
 } from "@suzu-memory/core";
-import { createMemoryService } from "@suzu-memory/service";
+import { createMemoryService, HIGH_LEVEL_PROPOSAL_TYPES } from "@suzu-memory/service";
 
 import { runMemoryCli } from "../src/index.mjs";
 import { runMemoryWorker } from "../src/worker.mjs";
@@ -44,8 +44,10 @@ test("CLI initializes and inspects one explicit Agent scope", async () => {
 test("CLI help lists every supported review queue", async () => {
   const output = outputSink();
   await runMemoryCli({ args: ["help"], stdout: output.stream });
-  assert.match(output.json().data.usage, /reported-state,structure,relation,ingestion,maintenance-failure/u);
-  assert.match(output.json().data.usage, /worker/u);
+  const usage = output.json().data.usage;
+  assert.ok(usage.includes(`--type <${HIGH_LEVEL_PROPOSAL_TYPES.join(",")}>`));
+  assert.match(usage, /--action <accept\|dismiss\|revoke>/u);
+  assert.match(usage, /worker/u);
 });
 
 test("CLI worker runs one explicit maintenance cycle by default", async () => {
@@ -66,6 +68,45 @@ test("CLI worker runs one explicit maintenance cycle by default", async () => {
   assert.equal(envelope.data.cycles.length, 1);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].processInputEvents, true);
+});
+
+test("CLI worker respects --once over --continuous and runs continuous cycles when requested", async () => {
+  const base = ["--agent-id", "worker-test", "--data-root", temporaryDirectory()];
+  for (const flags of [["--continuous", "--once"], ["--once", "--continuous"]]) {
+    const output = outputSink();
+    let calls = 0;
+    await runMemoryCli({
+      args: ["worker", ...flags, "--max-cycles", "3", "--interval-ms", "1000", ...base],
+      stdout: output.stream,
+      serviceFactory: () => ({
+        async runMaintenance(options) {
+          calls += 1;
+          return { status: "completed", lane: options.lane };
+        },
+      }),
+    });
+    const envelope = output.json();
+    assert.equal(envelope.data.mode, "once");
+    assert.equal(envelope.data.cyclesCompleted, 1);
+    assert.equal(calls, 1);
+  }
+
+  const continuousOutput = outputSink();
+  let continuousCalls = 0;
+  await runMemoryCli({
+    args: ["worker", "--continuous", "--max-cycles", "1", "--interval-ms", "1000", ...base],
+    stdout: continuousOutput.stream,
+    serviceFactory: () => ({
+      async runMaintenance(options) {
+        continuousCalls += 1;
+        return { status: "completed", lane: options.lane };
+      },
+    }),
+  });
+  const continuousEnvelope = continuousOutput.json();
+  assert.equal(continuousEnvelope.data.mode, "continuous");
+  assert.equal(continuousEnvelope.data.cyclesCompleted, 1);
+  assert.equal(continuousCalls, 1);
 });
 
 test("worker propagates completed-with-failures instead of reporting a healthy cycle", async () => {

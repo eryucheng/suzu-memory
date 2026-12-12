@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { stripJsonObjectTypeEcho } from '@suzu-memory/core';
 import { LONG_TERM_EXTRACTION_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
   parseDecodedLongTermExtraction, parseDecodedExtractionEntities, extractionRepairDraftProperties } from './prompt.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
@@ -34,6 +36,61 @@ export function extractionRepairModelSchema(mode, language) {
   return modelSchemas[language === 'en' ? 'en' : 'zh'][mode];
 }
 
+function mergeEntityDeclarations(existing, additions) {
+  const merged = Array.isArray(existing) ? [...existing] : [];
+  for (const entity of additions) {
+    if (entity && typeof entity === 'object' && !Array.isArray(entity)
+      && merged.some(item => isDeepStrictEqual(item, entity))) continue;
+    merged.push(entity);
+  }
+  return merged;
+}
+
+function hoistRepairResultEntities(output) {
+  if (!output || typeof output !== 'object' || Array.isArray(output) || !Array.isArray(output.results)) return output;
+  if (Object.hasOwn(output, 'entities') && !Array.isArray(output.entities)) return output;
+  let hoisted = false;
+  let entities = Object.hasOwn(output, 'entities') ? [...output.entities] : [];
+  const results = output.results.map(result => {
+    if (!result || typeof result !== 'object' || Array.isArray(result)
+      || result.status !== 'repaired' || Object.hasOwn(result, 'sourceRefs')
+      || !Array.isArray(result.memories) || !Array.isArray(result.entities)) return result;
+    hoisted = true;
+    entities = mergeEntityDeclarations(entities, result.entities);
+    const { entities: ignored, ...rest } = result;
+    return rest;
+  });
+  if (!hoisted) return output;
+  return { ...output, ...(entities.length || Object.hasOwn(output, 'entities') ? { entities } : {}), results };
+}
+
+export function normalizeRepairResultEnvelope(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const next = { ...result };
+  if (next.status === 'repaired') {
+    delete next.reason;
+    if (Object.hasOwn(next, 'entities') && next.entities == null) delete next.entities;
+    const hasSourceRefs = Array.isArray(next.sourceRefs) && next.sourceRefs.length > 0;
+    const hasMemories = Array.isArray(next.memories) && next.memories.length > 0;
+    if (hasSourceRefs) {
+      if (Object.hasOwn(next, 'entities') && Array.isArray(next.entities) && !next.entities.length) delete next.entities;
+      if (Object.hasOwn(next, 'memories') && (next.memories == null || (Array.isArray(next.memories) && !next.memories.length))) delete next.memories;
+    }
+    if (hasMemories) {
+      if (Object.hasOwn(next, 'sourceRefs') && (next.sourceRefs == null || (Array.isArray(next.sourceRefs) && !next.sourceRefs.length))) delete next.sourceRefs;
+    }
+    return next;
+  }
+  if (next.status === 'rejected' || next.status === 'pending') {
+    for (const field of ['memories', 'sourceRefs', 'entities']) {
+      if (Object.hasOwn(next, field) && (next[field] == null || (Array.isArray(next[field]) && !next[field].length))) {
+        delete next[field];
+      }
+    }
+  }
+  return next;
+}
+
 export function readExtractionRepairResponse(output, { recoverMalformed = true } = {}) {
   let parsed = output;
   if (typeof output === 'string') {
@@ -44,6 +101,12 @@ export function readExtractionRepairResponse(output, { recoverMalformed = true }
       parsed = recovery.output;
     }
   }
+  parsed = stripJsonObjectTypeEcho(parsed);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.hasOwn(parsed, 'entities') && parsed.entities === null) {
+    const { entities: _entities, ...rest } = parsed;
+    parsed = rest;
+  }
+  parsed = hoistRepairResultEntities(parsed);
   if (!parsed || Array.isArray(parsed) || Object.keys(parsed).some(key => !['results', 'entities'].includes(key)) || !Array.isArray(parsed.results)) {
     throw new Error('Extraction repair requires a results array and optional entities.');
   }
@@ -51,24 +114,42 @@ export function readExtractionRepairResponse(output, { recoverMalformed = true }
 }
 
 export function decodeExtractionRepairOutput(output, context = {}) {
-  if (!Array.isArray(output?.results)) return output;
+  let cleaned = stripJsonObjectTypeEcho(output);
+  if (!Array.isArray(cleaned?.results)) return cleaned;
+  if (Object.hasOwn(cleaned, 'entities') && cleaned.entities === null) {
+    const { entities: _entities, ...rest } = cleaned;
+    cleaned = rest;
+  }
   const repairContext = { ...context, discardLegacyTimeEvidence: true };
-  return { ...output,
-    ...(Object.hasOwn(output, 'entities') ? { entities: decodeExtractionEntities(output.entities) } : {}),
-    results: output.results.map(result => result?.status === 'repaired' && Array.isArray(result.memories)
-      ? { ...result, memories: decodeLongTermExtractionOutput({ memories: result.memories }, repairContext).memories } : result),
+  const decoded = {
+    ...cleaned,
+    ...(Object.hasOwn(cleaned, 'entities') ? { entities: decodeExtractionEntities(cleaned.entities) } : {}),
+    results: cleaned.results.map(rawResult => {
+      const result = normalizeRepairResultEnvelope(rawResult);
+      return result?.status === 'repaired' && Array.isArray(result.memories)
+        ? {
+          ...result,
+          ...(Object.hasOwn(result, 'entities') ? { entities: decodeExtractionEntities(result.entities) } : {}),
+          memories: decodeLongTermExtractionOutput({ memories: result.memories }, repairContext).memories,
+        } : result;
+    }),
   };
+  return hoistRepairResultEntities(decoded);
 }
 
 // Validate ownership and the response envelope before replacing a repair draft.
 // Memory fields and entity references are validated against their own context.
-export function parseExtractionRepairResultEnvelope(result) {
+export function parseExtractionRepairResultEnvelope(rawResult) {
+  const result = normalizeRepairResultEnvelope(rawResult);
   if (!result || Array.isArray(result) || !Number.isInteger(result.candidateIndex) || result.candidateIndex < 0) {
     throw new Error('Extraction repair requires a non-negative candidateIndex.');
   }
   const repaired = result.status === 'repaired';
   const evidenceOnly = repaired && Object.hasOwn(result, 'sourceRefs');
-  const keys = repaired ? ['candidateIndex', evidenceOnly ? 'sourceRefs' : 'memories', 'status'] : ['candidateIndex', 'reason', 'status'];
+  const hasEntities = repaired && !evidenceOnly && Object.hasOwn(result, 'entities');
+  const keys = repaired
+    ? ['candidateIndex', ...(hasEntities ? ['entities'] : []), evidenceOnly ? 'sourceRefs' : 'memories', 'status']
+    : ['candidateIndex', 'reason', 'status'];
   if (Object.keys(result).sort().join() !== keys.join()
     || !['repaired', 'rejected', 'pending'].includes(result.status)) {
     throw new Error('Extraction repair result fields do not match its status.');
@@ -80,6 +161,9 @@ export function parseExtractionRepairResultEnvelope(result) {
         throw new Error('Extraction evidence repair requires valid sourceRefs.');
       }
       return result;
+    }
+    if (hasEntities && !Array.isArray(result.entities)) {
+      throw new Error('Extraction repair entities must be an array.');
     }
     if (!Array.isArray(result.memories) || !result.memories.length
       || result.memories.some(memory => !memory || typeof memory !== 'object' || Array.isArray(memory))) {

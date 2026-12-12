@@ -3,9 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { entityLabelKey, entityLabelOccurs, entityNameKey } from './entity-identity.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { KINSHIP_ROLE_ALIASES } from './kinship-roles.mjs';
-import { reportedStateEvidenceAvailable } from './memory-input.mjs';
+import { reportedStateEvidenceAvailable } from './evidence-source-helpers.mjs';
 import { personEntity, personFactSourceVersion, personWorldCompatible, personWorldKey, worldActorEntity } from './person-storage.mjs';
-import { readReportedStateDraft } from './reported-state-policy.mjs';
+import { readReportedStateDraft } from './reported-state-evidence-review.mjs';
 import { hasSamePersonWitness } from './person-equivalence.mjs';
 
 const clean = value => typeof value === 'string' ? value.trim() : '';
@@ -138,8 +138,16 @@ function equivalenceEvidence(repository, memory, draft, holder, counterpart, oth
     counterpart.id, other.id, draft.relationshipView.namingType, entityNameKey(draft.relationshipView.valueText),
     witness.anchors.map(anchor => [anchor.start_utf16, anchor.end_utf16, anchor.entity_id]), source.recorded_version, source.observation_hash]);
   if (source.published_witness === receipt) return true;
-  if (!publishWitness || !hasSamePersonWitness(repository, memory, draft, counterpart, other, source,
-    role => personRoleUnambiguous(repository, memory, holder.id, counterpart.id, role))) return false;
+  if (!publishWitness || !hasSamePersonWitness(repository, memory, draft, counterpart, other, source, {
+    roleIsUnambiguous: (entityId, role) => personRoleUnambiguous(repository, memory, holder.id, entityId, role),
+    hasRoleFact: (entityId, role) => listPersonFacts(repository, memory.agent_id, {
+      holderEntityId: holder.id, roleCode: role, world: memory, sourceView: null,
+    }).some(fact => fact.counterpart_entity_id === entityId),
+    findNamedEntityIds: label => listPersonFacts(repository, memory.agent_id, {
+      name: label, world: memory, sourceView: null,
+    }).filter(fact => fact.fact_kind === 'name' && ['name', 'alias', 'counterpart_name'].includes(fact.dimension))
+      .map(fact => fact.holder_entity_id),
+  })) return false;
   repository.database.prepare(`UPDATE memory_sources SET metadata_json=json_set(metadata_json,'$.personFactSamePersonWitness',?)
     WHERE memory_id=? AND source_id=? AND json_extract(metadata_json,'$.personFactSourceVersion')=?
       AND json_extract(metadata_json,'$.observationId')=?`)
@@ -200,22 +208,25 @@ export function projectPersonFacts(repository, memory, { sourceView, evidenceFil
     const counterpart = draft.counterpart?.entityId && actorEndpoint(repository, memory, draft.counterpart.role,
       draft.counterpart.key, draft.counterpart.entityId);
     const direction = view?.expressedDirection, polarity = view?.polarity;
-    if (counterpart && counterpart.id !== holder.id && ['holder_to_counterpart', 'mutual'].includes(direction)
-      && ['affirmed', 'denied', 'conditional'].includes(polarity)) {
-      if (view.relationType === 'role') {
-        if (view.roleCode && personRoleCode(view.roleCode) === view.roleCode) {
-          add('relationship', holder.id, counterpart.id, 'role', { roleCode: view.roleCode, direction, polarity });
-        }
-      } else if (naming) {
-        if (polarity !== 'affirmed' || direction !== 'holder_to_counterpart') return [];
+    const relationshipDirection = ['holder_to_counterpart', 'mutual_claim', 'mutual'].includes(direction);
+    const namingDirection = relationshipDirection || direction === 'about_pair';
+    if (counterpart && counterpart.id !== holder.id && ['affirmed', 'denied', 'conditional'].includes(polarity)) {
+      if (naming) {
+        if (polarity !== 'affirmed' || !namingDirection) return [];
         if (view.namingType === 'counterpart_name') named(counterpart.id, 'counterpart_name', view.valueText, true);
         const other = personEntity(repository, memory.agent_id, draft.samePerson?.entityId, memory);
         if (other && other.id !== counterpart.id && other.id !== holder.id) {
           const witnesses = evidence.filter(source => equivalenceEvidence(repository, memory, draft, holder, counterpart, other, source, publishWitness));
           if (witnesses.length) add('same_person', counterpart.id, other.id, 'naming', { basis: witnesses });
         }
-      } else if (view.relationType && view.relationType !== 'unknown') {
-        add('relationship', holder.id, counterpart.id, view.relationType, { direction, polarity });
+      } else if (relationshipDirection) {
+        if (view.relationType === 'role') {
+          if (view.roleCode && personRoleCode(view.roleCode) === view.roleCode) {
+            add('relationship', holder.id, counterpart.id, 'role', { roleCode: view.roleCode, direction, polarity });
+          }
+        } else if (view.relationType && view.relationType !== 'unknown') {
+          add('relationship', holder.id, counterpart.id, view.relationType, { direction, polarity });
+        }
       }
     }
   }

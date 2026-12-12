@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { modelCalendarFields } from './calendar-time.mjs';
-import { isCurrentDisputeAnchor } from './memory-disputes.mjs';
+import { isCurrentDisputeAnchor } from './memory-dispute-predicates.mjs';
+import { evidenceSourceSpeakerIdentity } from './evidence-source-helpers.mjs';
 import { isPersonEntity } from './person-storage.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -9,28 +10,15 @@ const sorted = rows => rows.sort((a, b) => JSON.stringify(a).localeCompare(JSON.
 const memoryFields = ['id', 'kind', 'layer', 'status', 'title', 'content', 'subject_role', 'subject_key',
   'reality', 'world_id', 'world_frame', 'temporal_state', 'representation_layer', 'state_family', 'state_phase'];
 
-export function isCurrentEvidenceSource(memory, source) {
-  return memory?.status === 'active' && source?.lifecycle === 'active';
-}
-
-export function evidenceSourceSpeakerIdentity(source) {
-  const metadata = source?.metadata;
-  const event = metadata?.eventSource || metadata?.eventMetadata?.eventSource;
-  return metadata?.speakerIdentity || (event?.sender?.id ? { actorKey: event.sender.id } : null);
-}
-
-export function evidenceSpeakerMatchesSubject(identity, evidence, target) {
-  if (identity?.actorKey) return identity.actorKey === target.subjectKey
-    && (!identity.actorRole || identity.actorRole === target.subjectRole);
-  const speakers = evidence.actorRoles.filter(role => role.role === 'speaker');
-  if (speakers.length) return speakers.length === 1 && speakers[0].actorKey === target.subjectKey
-    && speakers[0].actorRole === target.subjectRole;
-  return evidence.kind !== 'utterance' && evidence.subjectKey === target.subjectKey
-    && evidence.subjectRole === target.subjectRole;
-}
-
-export const reportedStateEvidenceAvailable = alias =>
-  `COALESCE(json_extract(${alias}.metadata_json, '$.reportedStateEvidenceUnavailable'), 0) = 0`;
+export {
+  isCurrentEvidenceSource,
+  evidenceSourceSpeakerIdentity,
+  evidenceSourceSpaceKind,
+  evidenceSpeakerMatchesSubject,
+  evidenceUserReportsOtherSubject,
+  evidenceSpeakerAuthorizesReportedState,
+  reportedStateEvidenceAvailable,
+} from './evidence-source-helpers.mjs';
 
 /** Semantic evidence versions, independent of indexing and access statistics.
  * Mutation revisions distinguish edit/restore cycles even when text returns to A. */

@@ -1,18 +1,31 @@
 import { joinPersonText, normalizePersonText, createPersonTextAccessor } from './person-text.mjs';
 import { createHash } from 'node:crypto';
 import { executionEventSourceView } from './event-source-execution.mjs';
-import { evidenceSourceSpeakerIdentity, reportedStateEvidenceAvailable } from './memory-input.mjs';
+import {
+  evidenceSourceSpaceKind,
+  evidenceSourceSpeakerIdentity,
+  evidenceSpeakerAuthorizesReportedState,
+  reportedStateEvidenceAvailable,
+} from './evidence-source-helpers.mjs';
 import { memoryWorldScope, memoryWorldsCompatible } from './ontology.mjs';
 import { reconcileReportedStateEvidence } from './reported-state-evidence.mjs';
 import { ROOT_STATE_SCOPE_KEY } from './state-scope.mjs';
 import { withEmbeddingInputMutation } from './embedding-invalidation.mjs';
-import { MEMORY_DISPUTE_PROVENANCE, refreshMemoryDisputes } from './memory-disputes.mjs';
+import { MEMORY_DISPUTE_PROVENANCE } from './memory-dispute-predicates.mjs';
+import { refreshMemoryDisputes } from './memory-disputes.mjs';
+import {
+  EVENT_CONTINUITY_MODEL_PROVENANCE as modelProvenance,
+  EVENT_CONTINUITY_HUMAN_PROVENANCE as humanProvenance,
+  EVENT_CONTINUITY_PROVENANCES as provenance,
+  EVENT_CONTINUITY_TERMINAL_RELATIONS as terminalRelations,
+  eventContinuityFingerprint,
+  goalEvidenceHash,
+  eventGoalEvidenceIsCurrent,
+} from './event-continuity-evidence.mjs';
+
+export { eventContinuityFingerprint, eventGoalEvidenceIsCurrent };
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const modelProvenance = 'event-continuity-v1';
-const humanProvenance = 'event-continuity-human-v1';
-const provenance = [modelProvenance, humanProvenance];
-const terminalRelations = new Set(['completes', 'cancels']);
 
 export function restoreEventContinuityEdges(repository) {
   const affected = repository.database.prepare(`
@@ -66,36 +79,6 @@ export function restoreEventContinuityEdges(repository) {
   }
 }
 
-export function eventContinuityFingerprint(repository, agentId, memoryId) {
-  const detail = repository.getMemoryDetail(agentId, memoryId);
-  if (!detail) return '';
-  const memory = detail.memory;
-  return hash([
-    ...['id', 'kind', 'layer', 'status', 'title', 'content', 'subject_role', 'subject_key', 'reality', 'world_id',
-      'world_frame', 'event_date', 'event_start', 'event_end', 'known_at', 'temporal_state'].map(key => memory[key]),
-    ...(memory.metadata?.eventTimeRange ? [memory.metadata.eventTimeRange] : []),
-    detail.roles.map(role => [role.role, role.actor_role, role.actor_key]).sort(),
-    detail.sources.map(source => [source.id, source.content, source.occurred_at, source.lifecycle]).sort(),
-  ]);
-}
-
-const goalEvidenceHash = (repository, agentId, memoryId, targetMemoryId) => hash([
-  eventContinuityFingerprint(repository, agentId, memoryId), eventContinuityFingerprint(repository, agentId, targetMemoryId),
-]);
-
-export function eventGoalEvidenceIsCurrent(repository, agentId, evidence, erasedSources) {
-  const { memoryId, targetMemoryId, relation, revision, sourceIds, evidenceHash } = evidence;
-  if (!terminalRelations.has(relation) || sourceIds.some(id => erasedSources?.has(id))) return false;
-  const memory = repository.getMemory(memoryId);
-  const decision = memory?.metadata.eventContinuity;
-  const edge = decision?.targetMemoryId === targetMemoryId && decision.relation === relation
-    && repository.findEdge({ agentId, fromMemoryId: memoryId, toMemoryId: targetMemoryId, relation });
-  return memory?.agent_id === agentId && memory.status === 'active' && edge && provenance.includes(edge.provenance)
-    && Number(memory.metadata.eventContinuityRevision || 0) === revision
-    && sourceIds.every(id => edge.metadata.evidenceSourceIds?.includes(id))
-    && goalEvidenceHash(repository, agentId, memoryId, targetMemoryId) === evidenceHash;
-}
-
 export function queueEventGoalEvaluations(repository, agentId, memory, target, relation, evidenceSourceIds) {
   if (!target || !terminalRelations.has(relation) || memory.status !== 'active' || memory.reality !== 'real'
     || !['user', 'agent', 'other'].includes(memory.subject_role) || !memory.subject_key
@@ -107,9 +90,20 @@ export function queueEventGoalEvaluations(repository, agentId, memory, target, r
   const sources = id => repository.listMemorySources(id).filter(source => source.relation === 'evidence'
     && source.lifecycle === 'active' && proof.has(source.id) && (!view || view.sourceIds.has(source.id)));
   const targetSources = sources(target.id);
+  const completionRoles = repository.listMemoryRoles(memory.id).map(role => ({
+    role: role.role, actorRole: role.actor_role, actorKey: role.actor_key,
+  }));
+  const completionEvidence = {
+    kind: 'utterance', subjectRole: memory.subject_role, subjectKey: memory.subject_key, actorRoles: completionRoles,
+  };
+  const completionTarget = { subjectRole: memory.subject_role, subjectKey: memory.subject_key };
   const completionSources = sources(memory.id).filter(source => {
     const author = evidenceSourceSpeakerIdentity(source);
-    return author?.actorRole === memory.subject_role && author.actorKey === memory.subject_key;
+    if (!author && !completionRoles.some(role => role.role === 'speaker')) return false;
+    return evidenceSpeakerAuthorizesReportedState(author, completionEvidence, completionTarget, {
+      spaceKind: evidenceSourceSpaceKind(source),
+      allowUserReportAboutOther: true,
+    });
   });
   if (!targetSources.length || !completionSources.length) return;
   // Earlier versions can still hold the evidence that identifies the open goal.
@@ -174,43 +168,87 @@ export function revalidateEventGoalEvaluations(repository, agentId, memoryIds) {
   if (applied.size) reconcileReportedStateEvidence(repository, { agentId, memoryIds: [...applied] });
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const quoteMarks = [['「', '」'], ['“', '”'], ['"', '"']];
 const quotePattern = /「([^」]+)」|“([^”]+)”|"([^"\n]+)"/gu;
 const punctuation = { '，': ',', '。': '.', '！': '!', '？': '?', '；': ';', '：': ':' };
 const wordCharacter = /[\p{Script=Latin}\p{N}_]/u;
-const normalizePunctuation = text => text.replace(/[，。！？；：]/gu, mark => punctuation[mark]);
 const stripQuoteEnd = text => text.trim().replace(/[,.;:!?]+$/u, '').trimEnd();
+const nonSentencePeriod = /\.{2,}|(?<=\d)\.(?=\d)|(?<![\p{Script=Latin}\p{N}_])(?:(?:dr|mr|ms|mrs|prof|sr|jr|st|vs)\.|e\.g\.|i\.e\.)/gu;
+
+function normalizeQuoteSegment(segment) {
+  return segment
+    .normalize('NFKC')
+    .replace(/[“”„‟]/gu, '"')
+    .replace(/[‘’‚‛]/gu, "'")
+    .replace(/[，。！？；：]/gu, mark => punctuation[mark])
+    .toLowerCase();
+}
+
+function normalizeQuoteBody(text) {
+  let body = '';
+  const starts = [];
+  const ends = [];
+  for (const { segment, index } of graphemes.segment(text)) {
+    const segmentEnd = index + segment.length;
+    const expanded = normalizeQuoteSegment(segment);
+    for (const char of expanded) {
+      if (/\s/u.test(char)) {
+        if (body.endsWith(' ')) {
+          ends[ends.length - 1] = segmentEnd;
+        } else {
+          body += ' ';
+          starts.push(index);
+          ends.push(segmentEnd);
+        }
+      } else {
+        body += char;
+        for (let i = 0; i < char.length; i++) {
+          starts.push(index);
+          ends.push(segmentEnd);
+        }
+      }
+    }
+  }
+  return { text: body, starts, ends };
+}
+
+const normalizeQuoteText = text => normalizeQuoteBody(String(text ?? '')).text;
 
 function quoteRange(text, quote) {
-  if (typeof text !== 'string') return null;
-  const body = normalizePunctuation(text);
-  const normalized = normalizePunctuation(quote);
+  if (typeof text !== 'string' || typeof quote !== 'string') return null;
+  const { text: body, starts, ends } = normalizeQuoteBody(text);
+  const normalized = normalizeQuoteText(quote);
   const find = (term, from) => {
     for (let start = body.indexOf(term, from); start >= 0; start = body.indexOf(term, start + 1)) {
       const end = start + term.length;
+      if (start > 0 && starts[start] === starts[start - 1]) continue;
+      if (end < body.length && ends[end - 1] === ends[end]) continue;
       if (wordCharacter.test(term[0]) && wordCharacter.test(body[start - 1] || '')) continue;
       if (wordCharacter.test(term.at(-1)) && wordCharacter.test(body[end] || '')) continue;
-      return { start, end };
+      return { start, end, origStart: starts[start], origEnd: ends[end - 1] };
     }
     return null;
   };
   const exact = stripQuoteEnd(normalized);
   if (!exact) return null;
   const literal = find(exact, 0);
-  if (literal) return literal;
+  if (literal) return { start: literal.origStart, end: literal.origEnd };
   const terms = normalized.split(/…+|\.{3,}/u).map(stripQuoteEnd).filter(Boolean);
   if (!terms.length) return null;
+  const maskedBody = terms.length > 1 ? body.replace(nonSentencePeriod, match => match.replace(/\./gu, ' ')) : body;
   for (let first = find(terms[0], 0); first; first = find(terms[0], first.start + 1)) {
     let current = first;
     for (const term of terms.slice(1)) {
       const next = find(term, current.end);
-      if (!next || /[.!?;\r\n]/u.test(body.slice(current.end, next.start))) {
+      if (!next || /[.!?;]/u.test(maskedBody.slice(current.end, next.start))
+        || /[\r\n]/u.test(text.slice(current.origEnd, next.origStart))) {
         current = null;
         break;
       }
       current = next;
     }
-    if (current) return { start: first.start, end: current.end };
+    if (current) return { start: first.origStart, end: current.origEnd };
   }
   return null;
 }
@@ -243,10 +281,11 @@ export function bindEventContradictionRationale(rationale, memory, target, memor
   const quotations = sourceQuotes === undefined ? [...text.matchAll(quotePattern)] : [];
   const phrases = sourceQuotes ?? quotations.map(match => match[1] ?? match[2] ?? match[3]);
   if (!Array.isArray(phrases) || phrases.length !== 2 || phrases.some(phrase => typeof phrase !== 'string' || !phrase.trim())) return null;
-  if (stripQuoteEnd(normalizePunctuation(phrases[0])) === stripQuoteEnd(normalizePunctuation(phrases[1]))) return null;
+  if (stripQuoteEnd(normalizeQuoteText(phrases[0])) === stripQuoteEnd(normalizeQuoteText(phrases[1]))) return null;
   const evidence = [[memory, memorySources], [target, targetSources]];
   const excerpts = phrases.map((phrase, i) => bindQuote(phrase, ...evidence[i], model));
-  if (excerpts.some(excerpt => !excerpt) || normalizePunctuation(excerpts[0].text) === normalizePunctuation(excerpts[1].text)) return null;
+  if (excerpts.some(excerpt => !excerpt)
+    || stripQuoteEnd(normalizeQuoteText(excerpts[0].text)) === stripQuoteEnd(normalizeQuoteText(excerpts[1].text))) return null;
   const marks = excerpts.map(excerpt => quoteMarks.find(([, end]) => !excerpt.text.includes(end)));
   if (sourceQuotes !== undefined) {
     const summary = codec ? codec.decodeText(text) : value;
@@ -254,7 +293,8 @@ export function bindEventContradictionRationale(rationale, memory, target, memor
       const [start, end] = marks[index] ?? quoteMarks[0];
       return joinPersonText([start, excerpt, end]);
     });
-    return { ...joinPersonText([wrapped[0], ' / ', wrapped[1], ' ', summary]),
+    const parts = summary.text.trim() ? [wrapped[0], ' / ', wrapped[1], ' ', summary] : [wrapped[0], ' / ', wrapped[1]];
+    return { ...joinPersonText(parts),
       summary, sourceQuotes: excerpts.map(excerpt => excerpt.text) };
   }
   if (marks.some(pair => !pair)) return null;

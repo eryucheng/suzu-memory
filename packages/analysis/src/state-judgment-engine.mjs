@@ -1,244 +1,20 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ROOT_STATE_SCOPE_KEY, evidenceSpeakerMatchesSubject, executionEventSourceView, isCurrentEvidenceSource, isReportedStateActionAllowedForFamily,
+import { ROOT_STATE_SCOPE_KEY, executionEventSourceView, isCurrentEvidenceSource, isReportedStateActionAllowedForFamily,
   isRepeatedReportedStateClosure, readReportedStateDraft, withdrawnReportedPreferenceSources,
   isCurrentDisputeAnchor, memoryWorldsCompatible, preferenceInferenceWasWithdrawn, proposePreferenceState,
-  currentEstablishedPreference, reconcilePreferenceEstablishedPromotion, entityLabelKey, entityLabelOccurs,
+  currentEstablishedPreference, reconcilePreferenceEstablishedPromotion,
   isPreferenceBehaviorObservation, modelCalendarFields, relationshipComparisonVersion } from '@suzu-memory/core';
 import { preferenceProofCounts, satisfiesPreferenceProof } from './preference-proof.mjs';
 import { currentPreferenceBehavior, preferenceObservationProof } from './preference-snapshot.mjs';
 import { STATE_FAMILY_POLICY, stateJudgmentLayer, hasKnownRelationshipType } from './state-family-policy.mjs';
 import { currentStateComparison, stateCandidateView, stateTargetsCompatible, storedTarget } from './state-memory-candidates.mjs';
 import { draftStateJudgment, previousIdentityValues, readStateJudgment, stateJudgmentHash } from './state-judgment-storage.mjs';
+import { bindStateJudgment, comparable, linkMatchesTarget, ongoingSetting } from './state-judgment-binding.mjs';
+
+export { bindStateJudgment };
 
 const clean = value => String(value ?? '').trim();
 const unique = values => [...new Set(values)];
-const personReference = /(?<![\p{Script=Latin}\p{N}_])P[1-9]\d*(?![\p{Script=Latin}\p{N}_])/gu;
-
-function sourcesFor(refs, memory, scope) {
-  const ids = refs.length ? unique(refs.map(id => scope.sourceToReal.get(id))) : memory.sourceIds.length === 1 ? memory.sourceIds : [];
-  return ids.length && ids.every(id => id && memory.sourceIds.includes(id)) ? ids : null;
-}
-
-const comparable = new Set(['exact', 'narrower']);
-const present = row => row.time === 'current' || row.time === 'timeless';
-const settingChanges = new Set(['start', 'update', 'narrow']);
-const ongoingSetting = (family, row) => row.time === 'future' && ['identity', 'relationship'].includes(family)
-  && row.duration === 'ongoing' && settingChanges.has(row.change);
-
-function linkMatchesTarget(link, match) {
-  return (match.predecessorId && link.to.predecessorId === match.predecessorId)
-    || (link.to.candidate && link.to.candidate.anchor.id === match.candidate?.anchor.id);
-}
-
-function observationPriority(row) {
-  if (row.verdict === 'protected') return 5;
-  if (row.subjectMatch !== 'same' || !comparable.has(row.targetMatch)) return 0;
-  return { assertion: 4, evidence: 3, uncertain: 2, irrelevant: 1 }[row.verdict] || 0;
-}
-
-// Each memory contributes at most one observation. Simultaneous incompatible
-// assertions about the same scope cannot authorize either version.
-function selectObservation(rows, family, target) {
-  const singleSlot = family === 'identity' && target.fieldCardinality === 'single';
-  const currentOrOngoing = row => present(row) || ongoingSetting(family, row);
-  const scopes = new Map();
-  const protectedRow = rows.find(row => row.verdict === 'protected');
-  if (protectedRow) return protectedRow;
-  let best = rows[0];
-  for (const row of rows) {
-    if (row.direct && row.verdict === 'assertion' && present(row) && comparable.has(row.targetMatch)
-      && ['affirm', 'deny'].includes(row.stance)) {
-      const key = JSON.stringify([row.targetMatch, clean(row.scopeKind), clean(row.scope), row.scopePersonSpans]);
-      const prior = scopes.get(key);
-      if (prior && (prior.stance !== row.stance || singleSlot && row.stance === 'affirm'
-        && (prior.value !== row.value || !isDeepStrictEqual(prior.valuePersonSpans, row.valuePersonSpans)))) return null;
-      scopes.set(key, row);
-    }
-    const rank = observationPriority(row) - observationPriority(best)
-      || Number(currentOrOngoing(row)) - Number(currentOrOngoing(best))
-      || Number(row.targetMatch === 'exact') - Number(best.targetMatch === 'exact')
-      || row.confidence - best.confidence;
-    if (rank > 0) best = row;
-  }
-  return best;
-}
-
-function bindRelationshipObservation(row, scope, target, sourceIds, sources) {
-  const { samePerson, ...fields } = row;
-  const holderEntityId = scope.targetPeople?.holder || target.holderEntityId;
-  const counterpartEntityId = scope.targetPeople?.counterpart || target.counterpartEntityId;
-  const roleCode = row.relationType === 'role' ? row.roleCode || '' : '';
-  const namingType = row.relationType === 'naming' && ['counterpart_name', 'same_person'].includes(row.namingType)
-    ? row.namingType : undefined;
-  let witness;
-  if (samePerson?.length) {
-    const [claim] = samePerson;
-    const sourceId = scope.sourceToReal.get(claim.sourceId);
-    const source = sources.get(sourceId);
-    if (!namingType || samePerson.length !== 1 || !sourceIds.includes(sourceId) || claim.anchors.length !== 2) {
-      throw new RangeError('Same-person evidence requires one cited source and two anchors.');
-    }
-    const decodePerson = scope.decodePerson || scope.codec.decodeEntity;
-    const entityId = decodePerson(claim.person);
-    const anchors = claim.anchors.map(({ person, quote }) => {
-      const id = decodePerson(person);
-      const start = source.content.indexOf(quote);
-      if (!quote || start < 0 || source.content.indexOf(quote, start + 1) >= 0) throw new RangeError('Ambiguous person evidence anchor.');
-      return { entity_id: id, start_utf16: start, end_utf16: start + quote.length };
-    }).sort((left, right) => left.start_utf16 - right.start_utf16);
-    const ends = new Set(anchors.map(anchor => anchor.entity_id));
-    if (!counterpartEntityId || !entityId || entityId === holderEntityId || entityId === counterpartEntityId || !ends.has(entityId)
-      || !ends.has(counterpartEntityId) || anchors[0].end_utf16 > anchors[1].start_utf16) throw new RangeError('Invalid same-person endpoints.');
-    witness = { entityId, sourceId, anchors };
-  }
-  if (namingType === 'same_person' && !witness) throw new RangeError('Same-person claims need anchored evidence.');
-  return { ...fields, roleCode, ...(namingType && { namingType }), ...(witness && { samePerson: witness }),
-    ...(holderEntityId && { holderEntityId }), ...(counterpartEntityId && { counterpartEntityId }) };
-}
-
-function decodeObservation(row, family, scope, target, sourceIds, sources) {
-  const value = family === 'relationship' ? bindRelationshipObservation(row, scope, target, sourceIds, sources) : row;
-  const literalName = family === 'identity' && ['name', 'alias'].includes(target.identityField)
-    || value.namingType === 'counterpart_name';
-  let literals;
-  const markPerson = (reference, index, text) => {
-    if (text[index - 1] === '⟦' || text[index - 1] === '\\' || text[index + reference.length] === '⟧'
-      || !Object.hasOwn(scope.codec.people, reference)) return reference;
-    literals ??= new Set(sourceIds.flatMap(id => sources.get(id)?.content?.match(personReference) || []));
-    return literals.has(reference) ? reference : `⟦${reference}⟧`;
-  };
-  const decode = (row, fields) => {
-    if (!scope.codec) return row;
-    const result = { ...row };
-    for (const field of fields) {
-      if (typeof row[field] !== 'string') continue;
-      const wire = clean(row[field]);
-      const prose = value.basis !== 'quotation' && (field === 'scope' || field === 'value' && !literalName);
-      const text = scope.codec.decodeText(prose ? wire.replace(personReference, markPerson) : wire);
-      if (text.personSpans.length && literalName && field === 'value') {
-        throw new RangeError('Names require the literal text in the cited evidence.');
-      }
-      result[field] = text.text;
-      if (text.personSpans.length) result[field + 'PersonSpans'] = text.personSpans;
-    }
-    return result;
-  };
-  const decoded = decode(value, ['value', 'scope', 'reason', 'emotion', 'dependency']);
-  if (value.values?.length) decoded.values = value.values.map(item => decode(item, ['value', 'scope']));
-  if (decoded.namingType === 'counterpart_name' && (!decoded.value || !sourceIds.some(id =>
-    entityLabelOccurs(entityLabelKey(sources.get(id)?.content), entityLabelKey(decoded.value))))) {
-    throw new RangeError('Counterpart name requires the literal name in the cited evidence.');
-  }
-  return decoded;
-}
-
-export function bindStateJudgment(result, scope, snapshot, inputHash, family) {
-  const { target } = snapshot;
-  const sources = new Map(snapshot.sourceRecords.map(source => [source.id, source]));
-  const bound = [];
-  const rejected = { unboundMemory: 0, duplicateMemory: 0, invalidCitation: 0 };
-  for (let row of result.observations) {
-    const evidence = scope.currentMemories.get(row.memoryId);
-    if (!evidence) { rejected.unboundMemory++; continue; }
-    const sourceIds = sourcesFor(row.sourceIds, evidence, scope);
-    if (!sourceIds) { rejected.invalidCitation++; continue; }
-    const speakerEvidence = { kind: evidence.kind, subjectRole: evidence.storedSubjectRole,
-      subjectKey: evidence.storedSubjectKey, actorRoles: evidence.actorRoles };
-    const direct = row.basis === 'self_report' && row.subjectMatch === 'same'
-      && sourceIds.every(id => evidenceSpeakerMatchesSubject(sources.get(id)?.speakerIdentity, speakerEvidence, target));
-    const protectedEvidence = row.verdict === 'protected' || row.sensitivity === 'credential';
-    if (protectedEvidence) {
-      bound.push({ memoryId: evidence.id, sourceIds, verdict: 'protected',
-        modelBasis: row.basis, modelVerdict: row.verdict,
-        targetMatch: row.targetMatch, subjectMatch: row.subjectMatch, confidence: row.confidence, reason: 'protected-identity-evidence' });
-      continue;
-    }
-    try { row = decodeObservation(row, family, scope, target, sourceIds, sources); }
-    catch { rejected.invalidCitation++; continue; }
-    const value = clean(row.value);
-    const basis = row.basis === 'self_report' && !direct ? 'report' : row.basis;
-    const verdict = row.verdict === 'assertion' && !direct ? 'evidence' : row.verdict;
-    // Expand a single affirmative value before checking item references. An
-    // explicit list with rejected entries must still follow list validation.
-    const singleIdentityValue = family === 'identity' && target.fieldCardinality === 'multi_item'
-      && !row.values.length && value && row.stance === 'affirm'
-      && (result.matchRef === '' || result.links.some(link => link.from === row.memoryId
-        && link.to === result.matchRef && link.relation === 'adds_value'));
-    const items = singleIdentityValue ? [{ value, scope: row.scope, stance: row.stance, sourceIds: row.sourceIds,
-      ...(row.valuePersonSpans && { valuePersonSpans: row.valuePersonSpans }),
-      ...(row.scopePersonSpans && { scopePersonSpans: row.scopePersonSpans }),
-      change: 'add', priorValueRef: '' }] : row.values;
-    const values = items?.flatMap(value => {
-      const sourceIdsForValue = sourcesFor(value.sourceIds, evidence, scope);
-      if (!sourceIdsForValue || !sourceIdsForValue.every(id => sourceIds.includes(id))) return [];
-      const reference = scope.valueToReal.get(value.priorValueRef);
-      const predecessor = /^(t[1-9][0-9]*)\.v([1-9][0-9]*)$/u.exec(value.priorValueRef);
-      const previousRequestId = predecessor && scope.earlier.get(predecessor[1]);
-      return [{ ...value, sourceIds: sourceIdsForValue,
-        priorValueRef: reference || (previousRequestId ? { previousRequestId, position: Number(predecessor[2])-1 } : null) }];
-    });
-    bound.push({ ...row, memoryId: evidence.id, sourceIds, value, verdict, basis, direct,
-      modelBasis: row.basis, modelVerdict: row.verdict,
-      change: row.change === 'replace' ? 'update' : row.change,
-      ...(row.values && { values }) });
-  }
-  const observations = [];
-  let conflicting = false;
-  for (const rows of Map.groupBy(bound, row => row.memoryId).values()) {
-    rejected.duplicateMemory += rows.length - 1;
-    const choice = selectObservation(rows, family, target);
-    if (choice) observations.push(choice);
-    else conflicting = true;
-  }
-  const accepted = new Set(observations.filter(row => row.verdict !== 'protected').map(row => row.memoryId));
-  const reference = value => scope.candidates.has(value) ? { candidate: scope.candidates.get(value) }
-    : scope.earlier.has(value) ? { predecessorId: scope.earlier.get(value) }
-    : scope.memoryToReal.has(value) ? { memoryId: scope.memoryToReal.get(value) } : null;
-  const links = result.links.flatMap(link => {
-    const from = scope.memoryToReal.get(link.from);
-    const to = reference(link.to);
-    return accepted.has(from) && to && to.memoryId !== from ? [{ ...link, from, to }] : [];
-  });
-  let formation = result.formation?.length === 1 ? result.formation[0] : null;
-  if (formation && scope.codec) {
-    try {
-      const reason = scope.codec.decodeText(formation.reason.trim());
-      formation = { ...formation, reason: reason.text, ...(reason.personSpans.length && { reasonPersonSpans: reason.personSpans }) };
-    } catch { formation = null; }
-  }
-  const targetRef = reference(result.matchRef);
-  const modelTarget = result.matchRef === '' ? 'new' : result.matchRef === 'ambiguous' ? 'ambiguous'
-    : targetRef && !targetRef.memoryId ? 'matched' : 'unbound';
-  const returnedObservations = result.observations.length;
-  const diagnostics = { modelTarget, returnedObservations, rejected };
-  let match = modelTarget === 'matched' ? { resolution: 'matched', ...targetRef }
-    : { resolution: modelTarget === 'new' ? 'new' : 'ambiguous' };
-  if (conflicting) {
-    match = { resolution: 'ambiguous', reasonCode: 'conflicting-duplicate-memory-observations' };
-  } else if (returnedObservations && !observations.length) {
-    // Keep the evidence fallback when none of the returned citations can be bound.
-    const reasonCode = rejected.invalidCitation === returnedObservations ? 'all-observations-dropped-invalid-citation'
-      : rejected.unboundMemory === returnedObservations ? 'all-observations-dropped-unbound-memory'
-        : 'all-observations-dropped-binding';
-    match = { resolution: 'ambiguous', reasonCode };
-  } else if (modelTarget === 'ambiguous') match.reasonCode = 'model-target-ambiguous';
-  else if (!returnedObservations) match.reasonCode = 'model-returned-no-observations';
-  else if (modelTarget === 'unbound') match.reasonCode = 'model-target-reference-unbound';
-  const independentRelation = family === 'goal' ? 'complements' : family === 'habit' ? 'narrows' : '';
-  if (independentRelation && match.resolution === 'matched'
-    && observations.every(row => ['none', 'start', 'unknown'].includes(row.change))) {
-    const matchingLinks = links.filter(link => linkMatchesTarget(link, match));
-    if (matchingLinks.length && matchingLinks.every(link => link.relation === independentRelation && link.overlap === 'partial')) {
-      match = { resolution: 'new' };
-    }
-  }
-  return {
-    inputHash, observations, links, match, diagnostics,
-    formation: formation && { ...formation,
-      supportIds: unique(formation.supportIds.map(id => scope.memoryToReal.get(id)).filter(Boolean)),
-      oppositionIds: unique(formation.oppositionIds.map(id => scope.memoryToReal.get(id)).filter(Boolean)) },
-  };
-}
 
 function targetScope(request, canonicalKey, scopeKey, world) {
   return { ...world, agentId: request.agent_id, subjectRole: request.subject_role, subjectKey: request.subject_key,
@@ -329,7 +105,7 @@ export function resolveStateJudgmentMatch(repository, request, input, snapshot, 
     const prior = previous?.status === 'completed' && previous.metadata?.stateJudgmentResult;
     if (!prior) return unavailable;
     if (!prior.stateId) {
-      if (previous.batch_id !== request.batch_id || previous.state_family !== request.state_family
+      if (previous.state_family !== request.state_family
         || previous.subject_role !== request.subject_role || previous.subject_key !== request.subject_key
         || stateJudgmentLayer(previous) !== stateJudgmentLayer(request)
         || !stateTargetsCompatible(request, prior.target)
@@ -395,8 +171,17 @@ function reportable(family, row, target, current, relationship) {
     || !stanceSupported || (!changesPriorState && !ongoingSetting(family, row) && !STATE_FAMILY_POLICY[family].times.includes(row.time))) return false;
   if (family === 'identity') return row.sensitivity !== 'unknown' && (row.value || row.values.length || ending);
   if (!row.value && !ending) return false;
-  if (family === 'goal') return ['subject', 'shared'].includes(row.responsibility)
-    && (['intention', 'plan', 'commitment', 'open_loop'].includes(row.intent) || ending);
+  if (family === 'goal') {
+    if (['subject', 'shared'].includes(row.responsibility)) {
+      return ['intention', 'plan', 'commitment', 'open_loop'].includes(row.intent) || Boolean(ending);
+    }
+    if (row.responsibility === 'other') {
+      return row.intent === 'open_loop'
+        || Boolean(ending && current && (current.kind === 'open_loop'
+          || readReportedStateDraft(current).goalClaim?.intentionLevel === 'open_loop'));
+    }
+    return false;
+  }
   if (family === 'habit') return ['habitual', 'repeated', 'interrupted', 'stopped'].includes(row.pattern);
   if (family === 'preference') return ['affirm', 'deny'].includes(row.stance) && row.scopeKind !== 'unknown'
     && (row.scopeKind !== 'context_only' || Boolean(row.scope));
@@ -412,8 +197,7 @@ function reportable(family, row, target, current, relationship) {
 
 function linkToCurrent(row, judgment, match) {
   return judgment.links.find(link => link.from === row.memoryId
-    && linkMatchesTarget(link, match)
-    && !['none', 'unknown'].includes(link.overlap));
+    && linkMatchesTarget(link, match)) || null;
 }
 
 function reportedAction(family, row, match, link, scopeKey, target) {
@@ -424,7 +208,18 @@ function reportedAction(family, row, match, link, scopeKey, target) {
       && row.stance === 'deny' && row.time === 'current' && row.change === 'end') return 'create';
     return ending || terminal.has(row.change) || row.time === 'past' ? null : 'create';
   }
-  if (!link || ['unrelated', 'unknown'].includes(link.relation)) return null;
+  if (!link) {
+    if (match.resolution !== 'matched' || row.targetMatch !== 'exact') return null;
+    if (ending) return canEndCurrent(family, current, ending) ? ending : null;
+    if (family === 'goal' && row.time !== 'past' && ['pause', 'resume', 'progress'].includes(row.change)) {
+      return row.change === 'progress' ? 'progress_update' : row.change;
+    }
+    if (row.change === 'update' && isReportedStateActionAllowedForFamily('supersede', family)) {
+      return 'supersede';
+    }
+    return null;
+  }
+  if (['none', 'unknown'].includes(link.overlap) || ['unrelated', 'unknown'].includes(link.relation)) return null;
   if (ending) return link.overlap === 'exact' && canEndCurrent(family, current, ending) ? ending : null;
   const explicitReplacement = !match.predecessorId && row.targetMatch === 'exact' && row.change === 'update';
   if (link.relation === 'replaces' && (explicitReplacement || link.overlap === 'exact' && ['update','clarify','widen'].includes(row.change)
@@ -461,6 +256,39 @@ function reportedAction(family, row, match, link, scopeKey, target) {
   return null;
 }
 
+function findPriorStateMemory(repository, agentId, current, targetMemoryId) {
+  if (!current || !targetMemoryId) return null;
+  const visited = new Set();
+  let cursor = current;
+  while (cursor && !visited.has(cursor.id)) {
+    if (cursor.id === targetMemoryId) return cursor;
+    visited.add(cursor.id);
+    const proposalId = cursor.metadata?.reportedStateProposalId;
+    const proposal = proposalId ? repository.getReportedStateProposal(agentId, proposalId) : null;
+    const previousId = (proposal && proposal.action !== 'dispute' && proposal.previousMemoryId)
+      || cursor.metadata?.reportedStatePreviousMemoryId
+      || repository.database.prepare(`SELECT to_memory_id FROM memory_edges
+        WHERE agent_id = ? AND from_memory_id = ? AND relation = 'supersedes'
+        ORDER BY rowid DESC LIMIT 1`).get(agentId, cursor.id)?.to_memory_id
+      || '';
+    const previous = previousId ? repository.getMemory(previousId) : null;
+    cursor = previous && previous.agent_id === agentId && previous.state_family === current.state_family
+      ? previous : null;
+  }
+  return null;
+}
+
+function resolvePriorIdentityValueIndex(repository, agentId, current, previous, ref) {
+  if (!ref || !current) return -1;
+  if (ref.memoryId === current.id) {
+    return Number.isInteger(ref.index) && ref.index >= 0 && ref.index < previous.length ? ref.index : -1;
+  }
+  const ancestor = findPriorStateMemory(repository, agentId, current, ref.memoryId);
+  if (!ancestor) return -1;
+  const priorValue = previousIdentityValues(ancestor)[ref.index];
+  return priorValue ? previous.findIndex(value => isDeepStrictEqual(value, priorValue)) : -1;
+}
+
 function resolveIdentityValues(repository, request, row, match) {
   const previous = previousIdentityValues(match.current);
   const all = new Map(previous.map((value, index) => [index, value]));
@@ -471,7 +299,8 @@ function resolveIdentityValues(repository, request, row, match) {
       const earlier = repository.getStateAnalysisRequest(request.agent_id, ref.previousRequestId);
       ref = earlier?.metadata?.stateJudgmentResult?.values?.[ref.position];
     }
-    const prior = ref && ref.memoryId === match.current?.id ? previous[ref.index] : null;
+    const targetIndex = resolvePriorIdentityValueIndex(repository, request.agent_id, match.current, previous, ref);
+    const prior = targetIndex >= 0 ? previous[targetIndex] : null;
     const next = { valueText: clean(item.value), valueScope: clean(item.scope),
       ...(item.valuePersonSpans && { valuePersonSpans: item.valuePersonSpans }),
       ...(item.scopePersonSpans && { scopePersonSpans: item.scopePersonSpans }) };
@@ -480,10 +309,10 @@ function resolveIdentityValues(repository, request, row, match) {
         ?? Math.max(-1, ...all.keys())+1;
       all.set(index, next);
       written.push([item, next]);
-    } else if (prior && all.has(ref.index) && ['remove', 'replace', 'keep'].includes(item.change)) {
-      if (item.change === 'remove') all.delete(ref.index);
+    } else if (prior && all.has(targetIndex) && ['remove', 'replace', 'keep'].includes(item.change)) {
+      if (item.change === 'remove') all.delete(targetIndex);
       if (item.change === 'replace' && item.stance === 'affirm' && next.valueText) {
-        all.set(ref.index, next);
+        all.set(targetIndex, next);
         written.push([item, next]);
       }
       if (item.change === 'keep') written.push([item, prior]);
@@ -550,9 +379,14 @@ export function formReportedState(repository, request, snapshot, judgment, match
   let identityValues;
   if (family === 'identity' && snapshot.target.fieldCardinality === 'multi_item' && draftActions.has(action) && action !== 'dispute') {
     identityValues = resolveIdentityValues(repository, request, row, match);
+    const rejectedAll = row.values.length > 0
+      && row.values.every(item => !clean(item.value) && item.stance === 'uncertain' && item.change === 'unknown');
     if (!identityValues.values.length && identityValues.changed && current) action = 'retire';
-    else if (!identityValues.values.length) return result('identity-value-reference-unresolved');
-    else if (identityValues.changed && current) action = 'supersede';
+    else if (!identityValues.values.length) {
+      return result(rejectedAll ? 'no-qualified-direct-state-evidence' : 'identity-value-reference-unresolved');
+    } else if (current && !identityValues.changed && !identityValues.written.length) {
+      return result(rejectedAll ? 'no-qualified-direct-state-evidence' : 'identity-value-reference-unresolved');
+    } else if (identityValues.changed && current) action = 'supersede';
     draft = { ...row, values: identityValues.values };
   }
   if (family === 'goal' && goalPhaseByAction[action]) draft = { ...draft, time: 'current', phase: goalPhaseByAction[action] };

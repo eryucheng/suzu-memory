@@ -1,5 +1,56 @@
 import { expandPersonFacts, syncPersonFactIndex } from './person-facts.mjs';
 import { syncPersonSearchEntries } from './person-search.mjs';
+import { isNamedParticipantRole, worldActorIdentity } from './person-storage.mjs';
+import { cleanStringList } from './repository-shared.mjs';
+
+export function listNonHostPersonEntityIdsForMemories(repository, agentId, memoryIds) {
+  if (!repository.personStorageEnabled()) return [];
+  const ids = cleanStringList(memoryIds);
+  if (!ids.length) return [];
+  const rows = repository.database.prepare(`
+    WITH targets AS (SELECT value AS id FROM json_each(?))
+    SELECT DISTINCT entity.id
+    FROM (
+      SELECT span.entity_id FROM targets CROSS JOIN memory_person_spans span ON span.memory_id = targets.id AND span.agent_id = ?
+      UNION
+      SELECT link.entity_id FROM targets CROSS JOIN memory_entities link ON link.memory_id = targets.id
+      UNION
+      SELECT binding.entity_id FROM targets CROSS JOIN memory_actor_roles role ON role.memory_id = targets.id AND role.agent_id = ?
+        CROSS JOIN actor_entity_bindings binding ON binding.agent_id = role.agent_id
+          AND binding.actor_role = role.actor_role AND binding.actor_key = role.actor_key
+    ) ref
+    JOIN entities entity ON entity.id = ref.entity_id AND entity.agent_id = ?
+    WHERE entity.kind IN ('person', 'agent')
+      AND NOT EXISTS (
+        SELECT 1 FROM actor_entity_bindings host
+        WHERE host.agent_id = entity.agent_id AND host.entity_id = entity.id AND host.actor_role IN ('user', 'agent')
+      )
+  `).all(JSON.stringify(ids), agentId, agentId, agentId);
+  const result = [];
+  for (const { id } of rows) {
+    const entity = repository.getEntity(agentId, id);
+    const worldActor = entity && worldActorIdentity(entity);
+    if (worldActor && isNamedParticipantRole(worldActor.role)) continue;
+    result.push(id);
+  }
+  return result;
+}
+
+export function queueNonHostPersonEntitiesForMemories(repository, agentId, memoryIds) {
+  for (const entityId of listNonHostPersonEntityIdsForMemories(repository, agentId, memoryIds)) {
+    repository.queuePersonProjection({ agentId, entityId });
+  }
+}
+
+export function queueNonHostPersonEntitiesForMemoryChange(repository, agentId, memoryId, kind) {
+  if (!repository.personStorageEnabled()) return;
+  const affected = kind === 'utterance'
+    ? [memoryId, ...repository.database.prepare(`SELECT DISTINCT other.memory_id AS id
+        FROM memory_sources v JOIN memory_sources other ON other.source_id = v.source_id
+        WHERE v.memory_id = ? AND v.relation = 'verbatim'`).all(memoryId).map(row => row.id)]
+    : [memoryId];
+  queueNonHostPersonEntitiesForMemories(repository, agentId, affected);
+}
 
 /** Fact, lexical, and cache changes share the caller's write transaction. */
 export function syncPersonProjection(repository, { searchMemoryIds = [], ...changes } = {}) {

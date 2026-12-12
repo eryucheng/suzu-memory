@@ -26,7 +26,7 @@ test('model search exposes a compact flat contract and accepts legacy and loose 
   const query = 'Museum visits';
   await session.execute({ query, date: ' 2023-05 .. 2023-07 ', topic: '', order: 'recent', limit: '4', extra: true });
   await session.execute({ query, time: { offset: '1week', weekday: '3', through: { offset: '1week', weekday: 5 } } });
-  await session.execute({ query, order: 'latest', topic: 'museum', personRefs: ['m1'] });
+  await session.execute({ query, order: 'latest', topic: 'museum' });
   await session.execute({ query, time: { topic: 'museum' } });
   await session.execute({ query });
   assert.deepEqual(requests.map(request => request.time), [
@@ -41,6 +41,21 @@ test('model search exposes a compact flat contract and accepts legacy and loose 
   assert.ok(requests.every(request => request.persistTrace && !request.reactivate));
   await assert.rejects(session.execute({ query, date: '2023-02-31' }), { code: 'INVALID_MEMORY_QUERY' });
   await assert.rejects(session.execute({ query: '  ' }), { code: 'INVALID_MEMORY_QUERY' });
+});
+
+test('person restrictions reject unknown or mixed references before searching and allow correction', async t => {
+  const requests = [];
+  const session = createMemorySearchSession({
+    answerProjection: { resolvePerson: ref => ref === 'P1' ? 'entity-1' : undefined,
+      project: () => ({ text: '', records: [] }), close() {} },
+    memory: { search(query, options) { requests.push(options.personEntityIds); return reply([]); } },
+  });
+  t.after(() => session.close());
+  for (const personRefs of [['P99'], ['P1', 'P99'], ['P1', ''], ['P1', 1], 'm1', null]) {
+    await assert.rejects(session.execute({ query: '北极星', personRefs }), { code: 'INVALID_MEMORY_QUERY' });
+  }
+  await session.execute({ query: '北极星', personRefs: [' P1 ', 'P1'] });
+  assert.deepEqual(requests, [['entity-1']]);
 });
 
 test('extra valid anchors are capped after deduplication and a single reference is accepted', async t => {
@@ -87,14 +102,21 @@ test('search continuation delivers an explanation and its scope with a stable me
   const memory = { search(query, options) { return retrieveMemories({ databasePath, agentId, query,
     anchorMemoryIds: options.anchors, options: { ...options.options, execution: 'inline' } }); } };
   const session = createMemorySearchSession({ memory, maximumContextChars: 200 }); t.after(() => session.close());
-  const pages = [], versions = new Set();
+  const pages = [], versions = new Set(), explanationIds = new Set();
   for (let page = 0; page < 10; page++) {
     const result = await session.execute({ query: '驾驶课程', limit: 1, ...(page ? { anchors: ['m1'] } : {}) });
     assert.deepEqual(result.memoryIds, ['pause']); assert.ok(result.text.length <= 200);
+    const sources = result.records[0].evidenceSources;
+    if (!page) assert.deepEqual(sources, [{ kind: 'primary', memoryId: 'pause' }]);
+    for (const item of sources.filter(item => item.kind === 'explanation')) {
+      assert.deepEqual(item.sourceIds, [source.id]);
+      explanationIds.add(item.memoryId);
+    }
     versions.add(result.records[0].textVersion);
     pages.push(result.text.replace(/^记忆编号：m1\n/u, '').replace(/…$/u, ''));
     if (result.records[0].nextOffset === null) break;
   }
+  assert.deepEqual([...explanationIds], ['shift']);
   assert.ok(pages.length > 1); assert.equal(versions.size, 1);
   assert.ok(pages.join('').includes(`决策理由（${scope}）：${rationale}`));
 });
@@ -272,7 +294,8 @@ test('model references map to internal IDs across searches without changing evid
   const session = createMemorySearchSession({ memory, maximumContextChars: 2000 });
   const first = await session.execute({ query: 'first' });
   assert.deepEqual(first.memoryIds, ids.slice(0, 2));
-  assert.deepEqual(first.records, originalSnapshot.slice(0, 2));
+  assert.deepEqual(first.records.map(r => r.text), evidence.slice(0, 2).map((text, i) => record('m' + (i + 1), text).text));
+  assert.deepEqual(originals, originalSnapshot);
   assert.match(first.text, /记忆编号：m1\n/u);
   assert.match(first.text, /记忆编号：m2\n/u);
   assert.ok(!first.text.includes('记忆 ID：'));

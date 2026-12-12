@@ -22,6 +22,7 @@ import {
   assertEventSourceExecutionCurrent,
 } from './event-source-execution.mjs';
 import { observedPersonSourceVersion, personFactSourceVersion } from './person-storage.mjs';
+import { listNonHostPersonEntityIdsForMemories, queueNonHostPersonEntitiesForMemories } from './person-projection.mjs';
 import { SOURCE_AUTHORITIES, WORLD_FRAMES, memoryWorldsCompatible } from "./ontology.mjs";
 import {
   clean,
@@ -36,6 +37,8 @@ import {
   stableId,
   normalizeNode,
   normalizeSource,
+  normalizeInputEvent,
+  normalizeInputEventRevision,
 } from './repository-shared.mjs';
 import { normalizeEntity } from './repository-people.mjs';
 
@@ -52,26 +55,6 @@ export function inputEventContentHash(event) {
     actor: { role: event.actor_role, key: event.actor_key }, participants: event.participants,
     world: { id: event.world_id, frame: event.world_frame }, occurredAt: event.occurred_at,
     knownAt: event.known_at, content: event.content, source: event.source, metadata });
-}
-
-function normalizeInputEvent(row) {
-  if (!row) return null;
-  return {
-    ...row,
-    protocol_version: Number(row.protocol_version),
-    participants: parseJson(row.participants_json, []),
-    content: parseJson(row.content_json, {}),
-    source: parseJson(row.source_json, {}),
-    metadata: parseJson(row.metadata_json, {}),
-  };
-}
-
-function normalizeInputEventRevision(row) {
-  if (!row) return null;
-  return {
-    ...row,
-    metadata: parseJson(row.metadata_json, {}),
-  };
 }
 
 function inputEventFragment(event) {
@@ -103,6 +86,23 @@ function inputEventFragment(event) {
   return { ...descriptor, valid: Boolean(valid) };
 }
 
+const plainObject = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
+
+function inputEventTurnKey(event) {
+  const unitId = clean(event?.metadata?.memoryWindow?.unitId);
+  if (unitId) return `unit:${unitId}`;
+  const host = event?.metadata?.host;
+  return clean(host?.turnId) ? `host:${clean(host?.id)}:${clean(host?.sessionId)}:${clean(host?.turnId)}` : null;
+}
+
+function trimTrailingSplitTurn(groups, remainingTurnKeys) {
+  const tailTurnKey = groups.length > 1 && remainingTurnKeys.size ? groups.at(-1)?.turnKey : null;
+  if (!tailTurnKey || !remainingTurnKeys.has(tailTurnKey)) return groups;
+  let end = groups.length;
+  while (end > 0 && groups[end - 1].turnKey === tailTurnKey) end -= 1;
+  return end > 0 ? groups.slice(0, end) : groups;
+}
+
 function normalizeInputBatch(row) {
   if (!row) return null;
   return {
@@ -124,6 +124,28 @@ function normalizeIngestionDecision(row) {
     sourceIds: parseJson(row.source_ids_json, []),
     resolvedCandidate: parseJson(row.resolved_candidate_json, {}),
   };
+}
+
+function clearExtractionLimitMetadata(metadata) {
+  const processing = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata.suzuMemoryProcessing : null;
+  if (!processing || typeof processing !== 'object' || Array.isArray(processing)
+    || !Object.hasOwn(processing, 'extractionMaximumMessages')) {
+    return null;
+  }
+  const { extractionMaximumMessages: _limit, ...restProcessing } = processing;
+  if (Object.keys(restProcessing).length) return { ...metadata, suzuMemoryProcessing: restProcessing };
+  const { suzuMemoryProcessing: _removed, ...restMetadata } = metadata;
+  return restMetadata;
+}
+
+function updateProcessingInputEvent(database, { agentId, batchId, id = null, status, nextBatchId = batchId,
+  lastError = '', disposition, metadata = null, updatedAt }) {
+  const params = [status, nextBatchId, lastError, disposition, metadata ? canonicalJson(metadata, {}) : null, updatedAt, agentId, batchId];
+  if (id) params.push(id);
+  database.prepare(`UPDATE memory_input_events
+    SET status = ?, batch_id = ?, last_error = ?, processing_disposition = ?,
+        metadata_json = COALESCE(?, metadata_json), updated_at = ?
+    WHERE agent_id = ? AND batch_id = ? AND status = 'processing'${id ? ' AND id = ?' : ''}`).run(...params);
 }
 
 export const inputEventMethods = {
@@ -223,6 +245,9 @@ export const inputEventMethods = {
         if (canonicalJson(stateEvidenceSourceVersion(previous)) !== canonicalJson(stateEvidenceSourceVersion(source))) {
           invalidateStateEvidenceMemories(this, { agentId: normalizedAgentId, sourceIds: [source.id] });
         }
+        if (versionChanged || previous?.lifecycle !== source.lifecycle || previous?.content !== source.content) {
+          queueNonHostPersonEntitiesForMemories(this, normalizedAgentId, memoryIds);
+        }
       }
       if (organizationBefore) finishOrganizationInputMutation(this, { agentId: normalizedAgentId, before: organizationBefore,
         enqueue: true, continuityMemoryIds });
@@ -246,6 +271,7 @@ export const inputEventMethods = {
   invalidateSourceDerivatives(agentId, sourceIds, memoryIds) {
     reconcileReportedStateEvidence(this, { agentId, sourceIds });
     invalidateStateEvidenceMemories(this, { agentId, sourceIds });
+    if (memoryIds.length) queueNonHostPersonEntitiesForMemories(this, agentId, memoryIds);
     refreshMemoryDisputes(this, agentId);
     const continuities = new Set();
     const changedSources = new Set(sourceIds);
@@ -254,7 +280,7 @@ export const inputEventMethods = {
       if (memory && memory.status !== 'deleted' && changedSources.has(memory.metadata?.eventTimeSourceId)) {
         withEmbeddingInputMutation(this, [id], () => this.database.prepare(`
           UPDATE memory_nodes SET event_date = NULL, event_start = NULL, event_end = NULL,
-            metadata_json = json_remove(metadata_json, '$.eventTimeSourceId', '$.eventTimeRange'), updated_at = ?
+            metadata_json = json_remove(metadata_json, '$.eventTimeSourceId', '$.eventTimeRange', '$.expectedDate', '$.expectedStart', '$.expectedEnd', '$.expectedTimeRange'), updated_at = ?
           WHERE id = ? AND agent_id = ?
         `).run(nowIso(), id, agentId), { utteranceNeighbors: true });
         this.syncSearch(id);
@@ -690,8 +716,15 @@ export const inputEventMethods = {
     if (beforeSourceEvent !== null) {
       const source = beforeSourceEvent.metadata?.eventSource || {};
       if (!beforeSourceEvent.metadata?.eventSource) {
-        clauses.push('(occurred_at, external_id) < (?, ?)');
-        parameters.push(beforeSourceEvent.occurred_at, beforeSourceEvent.external_id);
+        const cursorKey = clean(beforeSourceEvent.id) ? ['id', clean(beforeSourceEvent.id)]
+          : clean(beforeSourceEvent.external_id) ? ['external_id', clean(beforeSourceEvent.external_id)] : null;
+        const cursor = cursorKey && this.database.prepare(
+          `SELECT occurred_at, created_at, rowid FROM memory_input_events WHERE agent_id = ? AND ${cursorKey[0]} = ?`,
+        ).get(normalizedAgentId, cursorKey[1]);
+        clauses.push(cursor ? '(occurred_at, created_at, rowid) < (?, ?, ?)' : '(occurred_at, created_at, external_id) < (?, ?, ?)');
+        parameters.push(...(cursor
+          ? [cursor.occurred_at, cursor.created_at, cursor.rowid]
+          : [beforeSourceEvent.occurred_at, beforeSourceEvent.created_at || '', beforeSourceEvent.external_id || '']));
       } else {
         clauses.push(`(${sourceSequence}, COALESCE(json_extract(metadata_json, '$.eventSource.commitSequence'), 0),
           COALESCE(json_extract(metadata_json, '$.suzuMemoryFragment.index'), 0), external_id) < (?, ?, ?, ?)`);
@@ -725,7 +758,7 @@ export const inputEventMethods = {
     const direction = descending ? 'DESC' : 'ASC';
     const order = sourceOrder
       ? `${sourceSequence} ${direction}, json_extract(metadata_json, '$.eventSource.commitSequence') ${direction}, COALESCE(json_extract(metadata_json, '$.suzuMemoryFragment.index'), 0) ${direction}, external_id ${direction}`
-      : `occurred_at ${direction}, external_id ${direction}`;
+      : `occurred_at ${direction}, created_at ${direction}, rowid ${direction}`;
     const items = this.database.prepare(`
       SELECT * FROM memory_input_events
       WHERE ${where}
@@ -774,7 +807,7 @@ export const inputEventMethods = {
           (status = 'pending' AND last_error <> '')
           OR processing_disposition = 'quarantined'
         )
-      ORDER BY updated_at DESC, occurred_at ASC, external_id ASC
+      ORDER BY updated_at DESC, occurred_at ASC, created_at ASC, rowid ASC
       LIMIT ?
     `).all(normalizedAgentId, maximum).map(normalizeInputEvent);
     const blockedTotal = Number(this.database.prepare(`
@@ -925,13 +958,13 @@ export const inputEventMethods = {
         WHERE agent_id = ? AND status = 'pending' AND lifecycle = 'active'
           ${candidateScope}
           ${sourceScope ? 'AND memory_input_source_eligible(protocol_version, lifecycle, event_type, actor_key, metadata_json, ?)' : ''}
-        ORDER BY occurred_at ASC, external_id ASC
+        ORDER BY occurred_at ASC, created_at ASC, rowid ASC
         LIMIT ?
       `).all(
         normalizedAgentId,
         ...scopedCandidateIds,
         ...(sourceScope ? [JSON.stringify(sourceScope)] : []),
-        scopedCandidateIds.length ? scopedCandidateIds.length : 500,
+        scopedCandidateIds.length ? scopedCandidateIds.length : 501,
       ).map(normalizeInputEvent);
       let events = [];
       const selectedGroups = [];
@@ -942,22 +975,10 @@ export const inputEventMethods = {
       const quarantineGroup = (group, code, message, details = {}) => {
         const ids = [...new Set(group.events.map((event) => clean(event.id)).filter(Boolean))];
         if (!ids.length) return null;
-        const quarantine = {
-          code,
-          message,
-          details,
-          quarantinedAt: timestamp,
-        };
+        const quarantine = { code, message, details, quarantinedAt: timestamp };
         for (const event of group.events) {
-          const metadata = event.metadata && typeof event.metadata === "object"
-            && !Array.isArray(event.metadata)
-            ? event.metadata
-            : {};
-          const processing = metadata.suzuMemoryProcessing
-            && typeof metadata.suzuMemoryProcessing === "object"
-            && !Array.isArray(metadata.suzuMemoryProcessing)
-            ? metadata.suzuMemoryProcessing
-            : {};
+          const metadata = plainObject(event.metadata);
+          const processing = plainObject(metadata.suzuMemoryProcessing);
           this.database.prepare(`
             UPDATE memory_input_events
             SET status = 'archived', batch_id = '', last_error = ?,
@@ -965,107 +986,51 @@ export const inputEventMethods = {
             WHERE agent_id = ? AND id = ? AND status = 'pending'
           `).run(
             message,
-            canonicalJson({
-              ...metadata,
-              suzuMemoryProcessing: { ...processing, quarantine },
-            }, {}),
-            timestamp,
-            normalizedAgentId,
-            event.id,
+            canonicalJson({ ...metadata, suzuMemoryProcessing: { ...processing, quarantine } }, {}),
+            timestamp, normalizedAgentId, event.id,
           );
         }
         const task = this.recordExhaustedMaintenanceFailure({
-          agentId: normalizedAgentId,
-          lane: "semantic",
-          taskType: "input-event-quarantine",
-          payload: {
-            inputEventIds: ids,
-            externalId: group.logicalEventId,
-            code,
-            details,
-            stage: "input-validation",
-          },
+          agentId: normalizedAgentId, lane: "semantic", taskType: "input-event-quarantine",
+          payload: { inputEventIds: ids, externalId: group.logicalEventId, code, details, stage: "input-validation" },
           result: {
             status: "manual-review-required",
-            failures: [{
-              stage: "input-validation",
-              inputEventIds: ids,
-              externalId: group.logicalEventId,
-              code,
-              error: message,
-              details,
-            }],
+            failures: [{ stage: "input-validation", inputEventIds: ids, externalId: group.logicalEventId, code, error: message, details }],
           },
-          errorMessage: message,
-          errorDetails: { code, stage: "input-validation", ...details },
-          attempts: 1,
-          failedAt: timestamp,
+          errorMessage: message, errorDetails: { code, stage: "input-validation", ...details }, attempts: 1, failedAt: timestamp,
         });
-        const record = {
-          code,
-          eventIds: ids,
-          externalId: group.logicalEventId,
-          message,
-          details,
-          reviewTaskId: clean(task?.id),
-        };
+        const record = { code, eventIds: ids, externalId: group.logicalEventId, message, details, reviewTaskId: clean(task?.id) };
         quarantined.push(record);
         return record;
       };
       const fragmentGroup = (event) => {
         const descriptor = inputEventFragment(event);
-        if (!descriptor) {
-          return {
-            logicalEventId: event.external_id,
-            events: [event],
-            descriptor: null,
-          };
-        }
-        if (!descriptor.valid) {
-          return {
-            logicalEventId: descriptor.parentEventId || event.external_id,
-            events: [event],
-            descriptor,
-            invalid: true,
-          };
-        }
+        if (!descriptor) return { logicalEventId: event.external_id, events: [event], descriptor: null };
+        if (!descriptor.valid) return { logicalEventId: descriptor.parentEventId || event.external_id, events: [event], descriptor, invalid: true };
         const prefix = `${descriptor.parentEventId}#suzu-memory-fragment=`;
         const matching = this.database.prepare(`
           SELECT * FROM memory_input_events
           WHERE agent_id = ? AND status = 'pending' AND lifecycle = 'active'
             AND (external_id = ? OR substr(external_id, 1, ?) = ?)
           ORDER BY external_id ASC
-        `).all(
-          normalizedAgentId,
-          descriptor.parentEventId,
-          prefix.length,
-          prefix,
-        ).map(normalizeInputEvent).map((item) => ({
-          event: item,
-          fragment: inputEventFragment(item),
-        })).filter(({ fragment }) => (
-          fragment?.parentEventId === descriptor.parentEventId
-        ));
-        matching.sort((left, right) => left.fragment.index - right.fragment.index);
+        `).all(normalizedAgentId, descriptor.parentEventId, prefix.length, prefix)
+          .map(normalizeInputEvent)
+          .map((item) => ({ event: item, fragment: inputEventFragment(item) }))
+          .filter(({ fragment }) => fragment?.parentEventId === descriptor.parentEventId)
+          .sort((left, right) => left.fragment.index - right.fragment.index);
         const complete = matching.length === descriptor.count
           && matching.every(({ fragment }, index) => (
-            fragment.valid
-            && fragment.count === descriptor.count
+            fragment.valid && fragment.count === descriptor.count
             && fragment.originalCharacters === descriptor.originalCharacters
             && fragment.index === index + 1
-            && (index === 0
-              ? fragment.startCharacter === 0
-              : fragment.startCharacter === matching[index - 1].fragment.endCharacter)
+            && (index === 0 ? fragment.startCharacter === 0 : fragment.startCharacter === matching[index - 1].fragment.endCharacter)
           ))
           && matching.at(-1)?.fragment.endCharacter === descriptor.originalCharacters;
-        return {
-          logicalEventId: descriptor.parentEventId,
-          events: matching.map(({ event: item }) => item),
-          descriptor,
-          invalid: !complete,
-        };
+        return { logicalEventId: descriptor.parentEventId, events: matching.map(({ event: item }) => item), descriptor, invalid: !complete };
       };
-      for (const event of candidates) {
+      let overflowIndex = candidates.length;
+      for (let index = 0; index < candidates.length; index += 1) {
+        const event = candidates[index];
         const group = fragmentGroup(event);
         if (selectedLogicalEvents.has(group.logicalEventId)) continue;
         selectedLogicalEvents.add(group.logicalEventId);
@@ -1116,11 +1081,22 @@ export const inputEventMethods = {
         if (events.length && (
           events.length + group.events.length > maximum
           || inputSize + size > contentBudget
-        )) break;
+        )) { overflowIndex = index; break; }
         events.push(...group.events);
-        selectedGroups.push({ ...group, characterCount });
+        selectedGroups.push({ ...group, characterCount, turnKey: inputEventTurnKey(group.events[0]) });
         inputCharacterCount += characterCount;
         inputSize += size;
+      }
+      if (overflowIndex < candidates.length && selectedGroups.length > 1) {
+        const selectedIds = new Set(events.map((item) => item.id));
+        const remainingTurnKeys = new Set(candidates.slice(overflowIndex)
+          .filter((item) => !selectedIds.has(item.id)).map(inputEventTurnKey).filter(Boolean));
+        const trimmed = trimTrailingSplitTurn(selectedGroups, remainingTurnKeys);
+        if (trimmed.length < selectedGroups.length) {
+          selectedGroups.length = trimmed.length;
+          events = selectedGroups.flatMap((group) => group.events);
+          inputCharacterCount = selectedGroups.reduce((total, group) => total + group.characterCount, 0);
+        }
       }
       if (measureBatchRequest) {
         let single;
@@ -1132,7 +1108,11 @@ export const inputEventMethods = {
         while (selectedGroups.length) {
           const prefix = fittingPrefix(selectedGroups, measure);
           if (prefix.length || !single.budgetFailure) {
-            const claimed = prefix.length ? prefix : selectedGroups.slice(0, 1);
+            let claimed = prefix.length ? prefix : selectedGroups.slice(0, 1);
+            if (claimed.length < selectedGroups.length) {
+              const remainingTurnKeys = new Set(selectedGroups.slice(claimed.length).map((group) => group.turnKey).filter(Boolean));
+              claimed = trimTrailingSplitTurn(claimed, remainingTurnKeys);
+            }
             events = claimed.flatMap(group => group.events);
             inputCharacterCount = claimed.reduce((total, group) => total + group.characterCount, 0);
             break;
@@ -1157,18 +1137,8 @@ export const inputEventMethods = {
           output_json, error_message, created_at, completed_at,
           lease_owner, lease_expires_at, updated_at, input_character_count
         ) VALUES (?, ?, 'processing', ?, ?, ?, '{}', '', ?, NULL, ?, ?, ?, ?)
-      `).run(
-        batchId,
-        normalizedAgentId,
-        inputHash,
-        eventIds.length,
-        canonicalJson(eventIds, []),
-        timestamp,
-        normalizedWorkerId,
-        leaseExpiresAt,
-        timestamp,
-        inputCharacterCount,
-      );
+      `).run(batchId, normalizedAgentId, inputHash, eventIds.length, canonicalJson(eventIds, []),
+        timestamp, normalizedWorkerId, leaseExpiresAt, timestamp, inputCharacterCount);
       const placeholders = eventIds.map(() => "?").join(", ");
       const changed = this.database.prepare(`
         UPDATE memory_input_events
@@ -1232,47 +1202,29 @@ export const inputEventMethods = {
       const events = this.database.prepare(`
         SELECT * FROM memory_input_events
         WHERE agent_id = ? AND batch_id = ? AND status = 'processing'
-        ORDER BY occurred_at ASC, external_id ASC
+        ORDER BY occurred_at ASC, created_at ASC, rowid ASC
       `).all(normalizedAgentId, normalizedBatchId).map(normalizeInputEvent);
       const updated = [];
       for (const event of events) {
-        const metadata = event.metadata && typeof event.metadata === "object"
-          && !Array.isArray(event.metadata)
-          ? event.metadata
-          : {};
-        const prior = metadata.suzuMemoryProcessing
-          && typeof metadata.suzuMemoryProcessing === "object"
-          && !Array.isArray(metadata.suzuMemoryProcessing)
-          ? metadata.suzuMemoryProcessing
-          : {};
+        const metadata = plainObject(event.metadata);
+        const prior = plainObject(metadata.suzuMemoryProcessing);
         const priorAttempts = Math.max(0, Math.trunc(Number(prior.attemptCount) || 0));
         const attemptCount = Math.min(maximum, priorAttempts + increment);
-        const failureHistory = Array.isArray(prior.failureHistory)
-          ? prior.failureHistory.slice(-4)
-          : [];
+        const failureHistory = Array.isArray(prior.failureHistory) ? prior.failureHistory.slice(-4) : [];
         failureHistory.push({ ...diagnostic, attempt: attemptCount });
         const nextMetadata = {
           ...metadata,
           suzuMemoryProcessing: {
-            ...prior,
-            attemptCount,
-            maximumAttempts: maximum,
-            lastFailure: { ...diagnostic, attempt: attemptCount },
-            failureHistory,
+            ...prior, attemptCount, maximumAttempts: maximum,
+            lastFailure: { ...diagnostic, attempt: attemptCount }, failureHistory,
           },
         };
         this.database.prepare(`
           UPDATE memory_input_events
           SET metadata_json = ?, last_error = ?, updated_at = ?
           WHERE agent_id = ? AND id = ? AND batch_id = ? AND status = 'processing'
-        `).run(
-          canonicalJson(nextMetadata, {}),
-          diagnostic.errorMessage,
-          timestamp.toISOString(),
-          normalizedAgentId,
-          event.id,
-          normalizedBatchId,
-        );
+        `).run(canonicalJson(nextMetadata, {}), diagnostic.errorMessage, timestamp.toISOString(),
+          normalizedAgentId, event.id, normalizedBatchId);
         updated.push(this.getInputEvent(normalizedAgentId, event.id));
       }
       const attempts = updated.length
@@ -1323,74 +1275,59 @@ export const inputEventMethods = {
     });
   },
 
-  completeInputBatch(agentId, batchId, {
-    success,
-    leaseOwner,
-    output = {},
-    errorMessage = "",
-    completedAt = nowIso(),
-  } = {}) {
-    const normalizedAgentId = clean(agentId);
-    const normalizedBatchId = clean(batchId);
-    const normalizedLeaseOwner = clean(leaseOwner);
-    const timestamp = new Date(clean(completedAt));
-    if (!normalizedAgentId || !normalizedBatchId || !normalizedLeaseOwner
-      || typeof success !== "boolean") {
+  completeInputBatch(agentId, batchId, { success, leaseOwner, output = {}, errorMessage = "", completedAt = nowIso() } = {}) {
+    const normalizedAgentId = clean(agentId), normalizedBatchId = clean(batchId), normalizedLeaseOwner = clean(leaseOwner);
+    if (!normalizedAgentId || !normalizedBatchId || !normalizedLeaseOwner || typeof success !== "boolean") {
       throw new Error("completeInputBatch requires agentId, batchId, leaseOwner, and success.");
     }
+    const timestamp = new Date(clean(completedAt));
     if (!Number.isFinite(timestamp.getTime())) throw new Error("Input batch completedAt is invalid.");
+    const finishedAt = timestamp.toISOString();
+    const status = success ? "completed" : "failed";
     return this.transaction(() => {
       const batch = this.getInputBatch(normalizedAgentId, normalizedBatchId);
       if (!batch) throw new Error("Input batch was not found.");
       if (batch.status !== "processing") {
-        if (success && batch.status === "completed") return batch;
-        const error = new Error("Input batch is not processing.");
-        error.code = "INPUT_BATCH_LEASE_LOST";
-        throw error;
+        if (status === "completed" && batch.status === "completed") return batch;
+        throw Object.assign(new Error("Input batch is not processing."), { code: "INPUT_BATCH_LEASE_LOST" });
       }
       this.assertInputBatchLease(normalizedAgentId, normalizedBatchId, normalizedLeaseOwner);
-      const finishedAt = timestamp.toISOString();
-      const status = success ? "completed" : "failed";
       const batchUpdate = this.database.prepare(`
         UPDATE memory_input_batches
         SET status = ?, output_json = ?, error_message = ?, completed_at = ?,
             lease_owner = '', lease_expires_at = NULL, updated_at = ?
         WHERE agent_id = ? AND id = ? AND status = 'processing' AND lease_owner = ?
-      `).run(
-        status,
-        canonicalJson(output, {}),
-        success ? "" : clean(errorMessage),
-        finishedAt,
-        finishedAt,
-        normalizedAgentId,
-        normalizedBatchId,
-        normalizedLeaseOwner,
-      );
+      `).run(status, canonicalJson(output, {}), status === "completed" ? "" : clean(errorMessage),
+        finishedAt, finishedAt, normalizedAgentId, normalizedBatchId, normalizedLeaseOwner);
       if (Number(batchUpdate.changes || 0) !== 1) {
-        const error = new Error("Input batch changed or its lease is owned by another worker.");
-        error.code = "INPUT_BATCH_LEASE_LOST";
-        throw error;
+        throw Object.assign(new Error("Input batch changed or its lease is owned by another worker."), { code: "INPUT_BATCH_LEASE_LOST" });
       }
-      if (success) {
-        this.database.prepare(`
-          UPDATE memory_input_events
-          SET status = 'archived', last_error = '', processing_disposition = 'processed',
-              updated_at = ?
-          WHERE agent_id = ? AND batch_id = ? AND status = 'processing'
-        `).run(finishedAt, normalizedAgentId, normalizedBatchId);
-        const retryTasks = this.database.prepare(`SELECT DISTINCT
-          json_extract(metadata_json, '$.suzuMemoryProcessing.retryRequestedBy') AS id
-          FROM memory_input_events WHERE agent_id=? AND batch_id=?
-          AND json_type(metadata_json, '$.suzuMemoryProcessing.retryRequestedBy')='text'`)
-          .all(normalizedAgentId, normalizedBatchId);
-        for (const { id } of retryTasks) this.settleInputExtractionRetry(normalizedAgentId, id, finishedAt);
+      if (!success) {
+        updateProcessingInputEvent(this.database, {
+          agentId: normalizedAgentId, batchId: normalizedBatchId, status: 'pending', nextBatchId: '',
+          lastError: clean(errorMessage), disposition: 'pending', updatedAt: finishedAt,
+        });
       } else {
-        this.database.prepare(`
-          UPDATE memory_input_events
-          SET status = 'pending', batch_id = '', last_error = ?,
-              processing_disposition = 'pending', updated_at = ?
-          WHERE agent_id = ? AND batch_id = ? AND status = 'processing'
-        `).run(clean(errorMessage), finishedAt, normalizedAgentId, normalizedBatchId);
+        const rows = this.database.prepare(`SELECT id, metadata_json FROM memory_input_events
+          WHERE agent_id = ? AND batch_id = ? AND status = 'processing'`).all(normalizedAgentId, normalizedBatchId);
+        const retryTasks = new Set();
+        for (const row of rows) {
+          const metadata = parseJson(row.metadata_json, {});
+          const retryId = clean(metadata?.suzuMemoryProcessing?.retryRequestedBy);
+          if (retryId) retryTasks.add(retryId);
+          const cleared = clearExtractionLimitMetadata(metadata);
+          if (cleared) {
+            updateProcessingInputEvent(this.database, {
+              agentId: normalizedAgentId, batchId: normalizedBatchId, id: row.id, status: 'archived',
+              disposition: 'processed', metadata: cleared, updatedAt: finishedAt,
+            });
+          }
+        }
+        updateProcessingInputEvent(this.database, {
+          agentId: normalizedAgentId, batchId: normalizedBatchId, status: 'archived',
+          disposition: 'processed', updatedAt: finishedAt,
+        });
+        for (const id of retryTasks) this.settleInputExtractionRetry(normalizedAgentId, id, finishedAt);
       }
       return this.getInputBatch(normalizedAgentId, normalizedBatchId);
     });
@@ -1418,36 +1355,23 @@ export const inputEventMethods = {
       const events = this.database.prepare(`
         SELECT * FROM memory_input_events
         WHERE agent_id = ? AND id IN (${placeholders})
-        ORDER BY occurred_at ASC, external_id ASC
+        ORDER BY occurred_at ASC, created_at ASC, rowid ASC
       `).all(normalizedAgentId, ...normalizedEventIds).map(normalizeInputEvent);
       const retriedIso = timestamp.toISOString();
       for (const event of events) {
         // A re-opened review keeps receipts from completed segments and leases
         // of segments already running. Only the original archive is requeued.
         if (event.lifecycle !== 'active' || event.status !== 'archived' || event.batch_id !== originalBatchId) continue;
-        const metadata = event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata)
-          ? event.metadata
-          : {};
-        const processing = metadata.suzuMemoryProcessing
-          && typeof metadata.suzuMemoryProcessing === "object"
-          && !Array.isArray(metadata.suzuMemoryProcessing)
-          ? metadata.suzuMemoryProcessing
-          : {};
+        const metadata = plainObject(event.metadata);
+        const processing = plainObject(metadata.suzuMemoryProcessing);
         const {
-          attemptCount: _attemptCount,
-          maximumAttempts: _maximumAttempts,
-          lastFailure: _lastFailure,
-          failureHistory: _failureHistory,
-          ...retryableProcessing
+          attemptCount: _attemptCount, maximumAttempts: _maximumAttempts,
+          lastFailure: _lastFailure, failureHistory: _failureHistory, ...retryableProcessing
         } = processing;
-        const humanRetries = Array.isArray(processing.humanRetries)
-          ? processing.humanRetries.slice(-9)
-          : [];
+        const humanRetries = Array.isArray(processing.humanRetries) ? processing.humanRetries.slice(-9) : [];
         humanRetries.push({
-          taskId: normalizedTaskId,
-          retriedAt: retriedIso,
-          reviewedBy: clean(reviewedBy) || 'human',
-          reason: clean(reason),
+          taskId: normalizedTaskId, retriedAt: retriedIso,
+          reviewedBy: clean(reviewedBy) || 'human', reason: clean(reason),
         });
         this.database.prepare(`
           UPDATE memory_input_events
@@ -1457,16 +1381,9 @@ export const inputEventMethods = {
         `).run(
           canonicalJson({
             ...metadata,
-            suzuMemoryProcessing: {
-              ...retryableProcessing,
-              attemptCount: 0,
-              humanRetries,
-              retryRequestedBy: normalizedTaskId,
-            },
+            suzuMemoryProcessing: { ...retryableProcessing, attemptCount: 0, humanRetries, retryRequestedBy: normalizedTaskId },
           }, {}),
-          retriedIso,
-          normalizedAgentId,
-          event.id,
+          retriedIso, normalizedAgentId, event.id,
         );
       }
       return this.settleInputExtractionRetry(normalizedAgentId, normalizedTaskId, retriedIso);
@@ -1955,8 +1872,10 @@ export const sourceLinkMethods = {
     if (!SOURCE_AUTHORITIES.includes(normalizedAuthority)) {
       throw new Error(`Unknown source authority: ${normalizedAuthority}.`);
     }
-    const updatesFacts = this.personStorageEnabled() && this.database.prepare(`SELECT 1 FROM memory_nodes WHERE id=? AND representation_layer='reported'
-      AND state_family IN ('identity','relationship')`).get(memoryId);
+    const memory = this.personStorageEnabled() ? this.getMemory(memoryId) : null;
+    const updatesFacts = Boolean(memory && memory.representation_layer === 'reported'
+      && ['identity', 'relationship'].includes(memory.state_family));
+    const nonHostEntityIds = memory ? listNonHostPersonEntityIdsForMemories(this, memory.agent_id, [memoryId]) : [];
     const write = () => {
       const source = updatesFacts && this.getSource(sourceId);
       const linkMetadata = { ...metadata };
@@ -2003,8 +1922,11 @@ export const sourceLinkMethods = {
       if (updatesFacts && !(linkMetadata.sameStateConfirmation && this.database.prepare(`
         SELECT 1 FROM person_fact_index WHERE source_memory_id=? AND fact_kind='relationship' LIMIT 1
       `).get(memoryId))) this.queuePersonProjection({ factId: memoryId });
+      for (const entityId of nonHostEntityIds) {
+        this.queuePersonProjection({ agentId: memory.agent_id, entityId });
+      }
     };
-    if (updatesFacts && !this.transactionDepth) this.transaction(write, { savepoint: true });
+    if ((updatesFacts || nonHostEntityIds.length) && !this.transactionDepth) this.transaction(write, { savepoint: true });
     else write();
   },
 };

@@ -1,10 +1,13 @@
 import { appendCompanionEvents } from '@suzu-memory/ingestion';
+import { NAME_ADDRESS_REVIEW_SCHEMA_NAME } from '@suzu-memory/extraction';
 import { normalizeEventSource, normalizeEventSourceScope, observeEventSourceScope, recordEventSourceConsumption,
   eventSourceEligible, eventSourceError, sourceSnapshot } from '@suzu-memory/core';
 import { validateMemoryTaskOutput } from './model-task-validation.mjs';
 
 export function validateMemoryExtractionOutput(request, output) {
-  if (!['long-term-memory-extraction-v4', 'long-term-memory-extraction-repair-v5'].includes(request?.schemaName)) {
+  const isExtraction = ['long-term-memory-extraction-v4', 'long-term-memory-extraction-repair-v5'].includes(request?.schemaName)
+    || (request?.schemaName === NAME_ADDRESS_REVIEW_SCHEMA_NAME && request?.reviewStage === 'extraction_person');
+  if (!isExtraction) {
     throw eventSourceError('MEMORY_EXTRACTION_SCHEMA_UNKNOWN', 'The extraction validator does not own this task schema.');
   }
   return validateMemoryTaskOutput(request, output);

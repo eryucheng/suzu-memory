@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { executionEventSourceView, readReportedStateDraft, PREFERENCE_SCOPE_KINDS,
-  personRoleCode } from '@suzu-memory/core';
+import { executionEventSourceView, readReportedStateDraft, PREFERENCE_SCOPE_KINDS } from '@suzu-memory/core';
 import { STATE_FAMILY_POLICY } from './state-family-policy.mjs';
 import { preferenceEvidenceContext } from './preference-snapshot.mjs';
 
@@ -166,29 +165,30 @@ export function statePreferenceScope(row, target) {
     ...(row.scopeKind === 'subcategory' && row.scope ? stateTextFields(row, { label: 'scope' }) : { label: target.stateLabel }),
     ...(row.scopeKind === 'context_only' ? stateTextFields(row, { context: 'scope' }) : { context: '' }) };
 }
-const report = { holderStatementStatus: 'directly-reported', externalVerificationStatus: 'unverified' };
+const holderStatus = row => row.userReportedOther ? 'user-reported' : 'directly-reported';
+const reportFor = row => ({ holderStatementStatus: holderStatus(row), externalVerificationStatus: 'unverified' });
 const claimFor = {
   goal: row => ({
     ...stateTextFields(row, { text: 'value' }), intentionLevel: row.intent, responsibility: row.responsibility,
     lifecycle: row.time === 'future' ? 'future' : row.phase,
-    holderStatementStatus: 'directly-reported', sharedConfirmation: row.responsibility === 'shared' ? 'unconfirmed' : 'not-applicable',
+    holderStatementStatus: holderStatus(row), sharedConfirmation: row.responsibility === 'shared' ? 'unconfirmed' : 'not-applicable',
     executionStatus: 'unverified', completionStatus: 'not-established',
   }),
   condition: row => ({ presence: row.stance === 'deny' ? 'absent' : 'present', conditionKind: row.conditionKind,
-    effect: row.effect, temporality: row.time, scope: stateTextFields(row, { matchedLabel: 'value', scopeLabel: 'scope' }), ...report }),
+    effect: row.effect, temporality: row.time, scope: stateTextFields(row, { matchedLabel: 'value', scopeLabel: 'scope' }), ...reportFor(row) }),
   belief: row => ({ ...stateTextFields(row, { text: 'value' }), stance: knownStance(row), truthStatus: 'unverified' }),
   habit: row => ({ patternType: row.pattern, regularity: row.regularity, constraint: row.constraint,
-    scope: stateTextFields(row, { matchedLabel: 'value', scopeLabel: 'scope' }), holderStatementStatus: 'directly-reported',
+    scope: stateTextFields(row, { matchedLabel: 'value', scopeLabel: 'scope' }), holderStatementStatus: holderStatus(row),
     observedRegularityStatus: 'unverified', preferenceStatus: 'not-inferred' }),
   identity: (row, target) => ({
     identityField: target.identityField, identityLabel: target.stateLabel, fieldCardinality: target.fieldCardinality,
     ...(row.values.length ? { valueText: row.values.map(value => value.valueText).join('; '), values: row.values }
       : stateTextFields(row, { valueText: 'value' })), scope: stateTextFields(row, { valueScope: 'scope' }),
-    sensitivity: row.sensitivity, ...report,
+    sensitivity: row.sensitivity, ...reportFor(row),
   }),
   preference: (row, target) => ({ objectLabel: target.stateLabel, polarity: prefers(row),
     expressionType: row.stance === 'deny' ? 'dislikes' : 'prefers', scope: statePreferenceScope(row, target),
-    holderStatementStatus: 'directly-reported', crossContextStability: 'unverified', behavioralSupportStatus: 'not-evaluated' }),
+    holderStatementStatus: holderStatus(row), crossContextStability: 'unverified', behavioralSupportStatus: 'not-evaluated' }),
   relationship: row => ({ relationType: row.relationType, polarity: row.stance === 'deny' ? 'denied'
     : row.stance === 'conditional' ? 'conditional' : 'affirmed', label: row.value, scopeLabel: row.scope,
     ...(row.roleCode && { roleCode: row.roleCode }),
@@ -196,16 +196,17 @@ const claimFor = {
     ...(row.valuePersonSpans?.length && { labelPersonSpans: row.valuePersonSpans }),
     ...(row.scopePersonSpans?.length && { scopePersonSpans: row.scopePersonSpans }),
     conditionLabel: row.stance === 'conditional' ? row.scope : '', duration: row.duration,
-    holderViewStatus: 'directly-reported', expressedDirection: row.direction, truthStatus: 'unverified',
+    holderViewStatus: holderStatus(row), expressedDirection: row.direction, truthStatus: 'unverified',
     sharedConfirmation: 'unconfirmed', runtimeAuthority: 'none' }),
   disposition: row => ({ presence: row.stance === 'deny' ? 'absent' : 'present',
-    scope: stateTextFields(row, { responseLabel: 'value', situationLabel: 'scope' }), holderStatementStatus: 'direct-self-description',
+    scope: stateTextFields(row, { responseLabel: 'value', situationLabel: 'scope' }),
+    holderStatementStatus: row.userReportedOther ? 'user-reported' : 'direct-self-description',
     crossContextStatus: 'unverified', externalConstraintStatus: row.constraint, objectiveDispositionStatus: 'not-established' }),
   affective_association: (row, target) => ({
     trigger: { role: target.triggerRole, key: target.triggerKey, type: row.triggerType, label: target.triggerLabel,
       targetMatch: row.targetMatch === 'narrower' ? 'subcategory' : row.targetMatch },
     emotion: { ...stateTextFields(row, { label: 'emotion' }), valence: row.valence, intensity: row.intensity },
-    recurrence: row.pattern, holderStatementStatus: 'directly-reported', crossTimeStability: 'unverified', activationBiasStatus: 'disabled',
+    recurrence: row.pattern, holderStatementStatus: holderStatus(row), crossTimeStability: 'unverified', activationBiasStatus: 'disabled',
   }),
   capability: row => ({ ...stateTextFields(row, { skillLabel: 'value', scopeLabel: 'scope', dependencyLabel: 'dependency' }),
     claimedProficiency: row.proficiency === 'none' ? 'unknown' : row.proficiency,
@@ -235,7 +236,9 @@ export function draftStateJudgment({ family, row, target, observation, evidence,
       counterpart: { role: target.counterpartRole, key: target.counterpartKey, label: target.counterpartLabel,
         entityId: row.counterpartEntityId || target.counterpartEntityId },
       ...(row.samePerson && { samePerson: row.samePerson }) }),
-    ...(family === 'belief' && { propositionTarget: { role: target.objectRole, key: target.objectKey, label: target.objectLabel } }),
+    ...(family === 'belief' && target.objectRole && {
+      propositionTarget: { role: target.objectRole, key: target.objectKey, label: target.objectLabel },
+    }),
     scope: observation.scope, evidenceObservationIds: evidence.map(item => item.id),
     evidenceMemoryIds: unique(evidence.map(item => item.memory_id)), evidenceSourceIds: unique(evidence.flatMap(item => item.sourceIds)),
   };

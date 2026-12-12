@@ -1,12 +1,19 @@
 import { createHash } from 'node:crypto';
-import { readOrganizationInput } from './organization-input.mjs';
 
 const parse = value => { try { return JSON.parse(value); } catch { return {}; } };
 const ids = values => [...new Set((Array.isArray(values) ? values : []).filter(value => typeof value === 'string' && value))].sort();
 const summaryHash = (title, content) => createHash('sha256').update(JSON.stringify([title, content])).digest('hex');
 
-export function structureSummaryMaterial(title, content, memoryIds, inputVersion, { topicScope = false, erasurePersonMemoryIds } = {}) {
+export const MAX_SUMMARY_SCOPE_MEMBERS = 12;
+
+export function isFixedScopeMaterial(material) {
+  return Boolean(material?.fixedScope === true || material?.topicScope === true);
+}
+
+export function structureSummaryMaterial(title, content, memoryIds, inputVersion, { fixedScope = false, topicScope = false, erasurePersonMemoryIds } = {}) {
+  const scoped = Boolean(fixedScope || topicScope);
   return { version: 1, memoryIds: ids(memoryIds), contentHash: summaryHash(title, content),
+    ...(scoped ? { fixedScope: true } : {}),
     ...(topicScope ? { topicScope: true } : {}),
     ...(erasurePersonMemoryIds?.length && { erasurePersonMemoryIds: ids(erasurePersonMemoryIds) }),
     ...(inputVersion ? { inputVersion } : {}) };
@@ -35,8 +42,11 @@ export function readStructureSummaryMaterial(repository, memory) {
   // the same published text and member set can use that proposal's snapshot.
   const sourceIds = ids([...owner.memberIds, ...(inputVersion?.memories || []).map(item => item.id)]);
   if (recorded && JSON.stringify(ids(recorded.memoryIds)) !== JSON.stringify(sourceIds)) return recorded;
+  const topicScope = memory.kind === 'topic' && owner.metadata?.topicScope === true;
+  const fixedScope = owner.metadata?.fixedScope === true || topicScope;
   return structureSummaryMaterial(memory.title, memory.content, sourceIds, inputVersion, {
-    topicScope: memory.kind === 'topic' && owner.metadata?.topicScope === true,
+    fixedScope,
+    topicScope,
     erasurePersonMemoryIds: owner.metadata?.erasurePersonMemoryIds,
   });
 }
@@ -61,11 +71,45 @@ export function structureSummaryMembersMatch(material, containerId, memberIds, c
       selected.has(id) && fingerprint && current.get(id) === fingerprint);
 }
 
+export function selectBoundedSummaryMemberIds(repository, agentId, container, {
+  limit = MAX_SUMMARY_SCOPE_MEMBERS,
+  sourceView = null,
+} = {}) {
+  const relation = container.kind === 'topic' ? 'supports_topic' : 'part_of_episode';
+  const rows = repository.database.prepare(`
+    SELECT member.id, member.known_at, member.recorded_at
+    FROM memory_edges AS edge INDEXED BY memory_edges_to
+    JOIN memory_nodes AS member
+      ON member.id = edge.from_memory_id AND member.agent_id = edge.agent_id
+    WHERE edge.agent_id = ?
+      AND edge.to_memory_id = ?
+      AND edge.relation = ?
+      AND member.status IN ('active', 'superseded', 'disputed', 'archived')
+  `).all(agentId, container.id, relation);
+  const filtered = sourceView ? rows.filter(row => sourceView.memoryIds.has(row.id)) : rows;
+  const defining = new Set(readStructureSummaryMaterial(repository, container)?.memoryIds || []);
+  const timeText = row => row.known_at || row.recorded_at || '';
+  const timeMs = row => {
+    const parsed = Date.parse(timeText(row));
+    return Number.isFinite(parsed) ? parsed : -Infinity;
+  };
+  filtered.sort((left, right) => {
+    const leftDefining = defining.has(left.id) ? 0 : 1;
+    const rightDefining = defining.has(right.id) ? 0 : 1;
+    if (leftDefining !== rightDefining) return leftDefining - rightDefining;
+    const diff = timeMs(right) - timeMs(left);
+    if (diff !== 0) return diff;
+    return timeText(right).localeCompare(timeText(left)) || left.id.localeCompare(right.id);
+  });
+  return filtered.slice(0, Math.max(0, limit)).map(row => row.id);
+}
+
 function summaryRefreshTargets(repository, agentId, memoryId = null) {
   const rows = repository.database.prepare(`SELECT DISTINCT node.id
     FROM memory_maintenance_tasks task
     JOIN memory_nodes node ON node.agent_id = task.agent_id AND node.id = json_extract(task.payload_json, '$.memoryIds[0]')
     WHERE task.agent_id = ? AND task.lane = 'semantic' AND task.task_type = 'structure-summary'
+      AND node.kind = 'topic'
       AND json_extract(task.payload_json, '$.invalidatesSummary') IS NOT 0
       AND (task.status <> 'completed' OR json_extract(task.result_json, '$.status') IS NOT 'completed')
       AND (? IS NULL OR node.id = ?)
@@ -113,7 +157,7 @@ export function readStructureDependencies(repository, agentId) {
   for (const container of containers.values()) {
     container.memberIds = ids(container.memberIds);
     const summaryMembers = container.material?.memoryIds || [];
-    container.dependencyIds = ids([...summaryMembers, ...(container.material?.topicScope ? [] : container.memberIds)]);
+    container.dependencyIds = ids([...summaryMembers, ...(isFixedScopeMaterial(container.material) ? [] : container.memberIds)]);
     const metadata = parse(container.memory.metadata_json);
     container.erasureDependencyIds = ids([...container.dependencyIds,
       ...(!container.material ? container.retiredMemberIds : []),

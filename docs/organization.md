@@ -6,7 +6,7 @@
 
 后台整理为同批新记忆共用历史候选。程序沿已有直连、共同来源和同类两跳关系查找，并用全文和可用向量补充；事件延续额外保留少量近期事件。普通弱关联在整理时按相似性写入，模型从同批候选判断事件延续。确认延续后移除同一对记忆的自动弱边及反向重复线程边，已确认的延续独立于弱关联的数量预算。历史候选使用同一模型材料预算。历史很少时，剩余预算可分给新记忆；高相关历史可优先于末尾新记忆。较早一组的有效结果能够成为较晚一组的候选或归组目标。事件延续、归组和因果共用一次模型请求，记忆及原话按 ID 共享。
 
-归组时根据首批成员确定新主题的标题，概括稳定主题与归属范围。符合已有主题概述范围的后续记忆可追加为成员。创建与后续追加分别记录和撤回。已有主题的常规追加只写成员关系。新事件用完整成员生成概述。已有事件追加时，程序核对旧概述的全部成员和证据版本，通过后给模型旧标题、旧概述和本批新增成员。旧成员删除、编辑、撤回或来源失效时，用当前有效成员全量重算。新主题漏填范围时，摘要任务只为对应分组补齐。
+归组时，`episode` 与 `topic` 统一作为固定范围容器：新建分组均根据首批成员直接输出简短精准的 `title` 与一句话固定范围 `content`（`episode` 界定单一具体事项及关键主体或对象，`topic` 界定稳定主题领域与归属范围；具体日期、单步进展与最新状态留在成员记忆和事件延续链中）。符合已有容器范围的后续记忆可追加为成员，创建与后续追加分别记录和撤回。向已有 `episode` 或 `topic` 追加新成员统一走 `linkOnly`（只写成员关系边，对 `episode` 确定性扩展时间边界），不再调用摘要模型重算。`episode` 成员编辑、删除、争议或解绑均不触发摘要刷新；`topic` 仅在首批定义成员变更或解绑时触发有界范围刷新（从当前存活成员按定义成员优先截取至多 12 条）。升级前残留的未完成在途 `create` 计划如缺少范围说明，由摘要任务按固定范围补齐。
 
 事件延续判断新事件是否与候选属于同一具体事项，以及是否完成、取消或纠正。合批请求中可比较同世界、有活跃原话的任一可见事件。模型判断两端关系，程序从两端绑定活跃原话，校验通过即更新事件身份与关系边。证据不足时保留原记忆和审核记录，同一事件对的双向不确定判断共用一次审核。漏项或结论自相矛盾时允许一次定向修复，复用原候选范围，其余有效结果继续原流程。事件编辑、删除、恢复或来源变更使旧判断失效时，把受影响的记忆交回整理队列。升级时仅转交尚未完成的旧延续任务。
 
@@ -38,7 +38,7 @@
 
 待审或已确认的结构提案均可撤回。撤回按版本归属移除提案写入的内容，保留原确认记录、人工改写的主题和后来独立加入的成员。同一证据版本下重复提交已撤回的分组会沿用撤回决定。旧版已经生效的结构可根据现有结果和已链接成员完成确认。首次应用结构仍需原输入版本。
 
-已写入主题范围的来源由定义时用到的成员决定。普通成员按各自的来源参与召回，定义依据变更或撤回时才重新生成范围。事件概述及历史概述按其已有来源合同失效和刷新。撤回更新过概述的提案时，只有证据版本仍对应原快照，旧概述才可回放。召回跳过失效的概述及其派生内容，仍可检索有效成员。刷新失败任务关闭后继续等待有效版本。启动恢复从尚未应用的结构提案分页处理。
+已写入固定范围容器（`episode` 与 `topic`）的来源由首批定义成员决定。后续 `linkOnly` 成员按各自的来源独立参与召回与擦除。`topic` 定义依据变更或撤回时触发有界范围刷新；`episode` 永不触发摘要刷新，历史遗留的 `episode` 摘要刷新任务在维护时直接跳过并恢复可召回。撤回更新过概述的历史提案时，只有证据版本仍对应原快照，旧概述才可回放。召回跳过等待刷新的 `topic` 概述及其派生内容，仍可检索有效成员。刷新失败任务关闭后继续等待有效版本。启动恢复从尚未应用的结构提案分页处理。
 
 ## Generator 合同
 
@@ -46,17 +46,19 @@
 
 | schemaName | 程序侧输出 |
 | --- | --- |
-| `memory-structure-memberships-v1` | `{ proposals: [...] }`；create 包含 kind、title、memberIds、主体和角色、confidence、rationale，topic 另含定义范围的 content；attach 包含 targetMemoryId、memberIds、confidence、rationale。 |
-| `memory-organization-decisions-v2` | `{ structure, relations }`；structure 使用成员合同，relations 使用 v2 关系合同。仅当同一 generator 同时声明 `supportsCombinedConsolidation` 时合并调用。 |
-| `memory-organization-decisions-v4` | 返回一个包含 `structure`、`relations`、`continuity` 的对象。按正文中的 `tasks` 判断实际任务，未要求的分支返回空列表。`continuity.matches` 记录逐事件的匹配、新事项或不确定结论。程序从模型的 JSON 回复中读取结果并校验字段及证据。适用于同时支持计划整理和合并调用的 generator。 |
-| `memory-relation-proposals-v2` | `{ proposals: [...] }`；每项包含 relation、fromMemoryId、toMemoryId、evidenceSourceIds、confidence、rationale，及已知的 scope。 |
-| `memory-consolidation-combined-v2` | `{ structure, relations }`；structure 使用原结构提案合同，relations 使用 v2 关系合同。 |
-| `memory-structure-summary-v1` | 已有 `{ title, content }` 合同。 |
-| `memory-structure-summary-batch-v2` | 固定返回 `{ results: [{ groupId, title, content }] }`。每组只概括自己的成员。 |
+| `memory-structure-proposals-v2` | `{ proposals: [...] }`；原结构提案合同，create 须给出完整 `title`、`content`、`memberIds`、`confidence`，可选 `subjectRole`、`subjectKey`、`actorRoles`、`rationale`；attach 须给出 `targetMemoryId`、`memberIds`、`confidence`，`title`、`content`、`rationale` 可选。 |
+| `memory-structure-memberships-v1` | `{ proposals: [...] }`；create 必填 `operation`、`kind`、`title`、`content`（`episode` 与 `topic` 均必填一句话固定范围说明）、`memberIds`（至少 2 项）、`confidence`，`subjectRole`、`subjectKey`、`actorRoles`、`rationale` 可选（省略主体与角色时由程序按成员推导）；attach 必填 `operation`、`targetMemoryId`、`memberIds`（至少 1 项）、`confidence`，`rationale` 可选。 |
+| `memory-organization-decisions-v2` | `{ structure, relations }`；structure 使用成员合同（`memory-structure-memberships-v1`），relations 使用 v2 关系合同。仅当同一 generator 同时声明 `supportsCombinedConsolidation` 时合并调用。 |
+| `memory-organization-decisions-v3` | 非固定子集合同，按 `combinedOutputs` 包含 `continuity` 以及可选的 `structure`、`relations`，各分支分别使用事件延续、成员与 v2 关系合同。 |
+| `memory-organization-decisions-v4` | 固定包含 `structure`、`relations`、`continuity` 三个顶层键，适用于同时声明 `supportsPlannedOrganization` 与 `supportsCombinedConsolidation` 的 generator。按正文中的 `tasks` 判断实际任务，未要求的分支返回空列表。模型侧 `continuity.matches` 仅返回 `matched` 或 `ambiguous` 条目（独立新事件直接省略、全部独立时返回 `[]`，不含 `rationale`；`contradicts` 须提供 `newQuote` 与 `oldQuote`），程序侧及定向修复允许 `resolution: "new"` 与可选 `rationale`。程序从模型的 JSON 回复中解码并校验各分支字段及证据。 |
+| `memory-relation-proposals-v2` | `{ proposals: [...] }`；每项必填 `relation`、`fromMemoryId`、`toMemoryId`、`confidence`、`rationale`，可选 `evidenceSourceIds`（两端各有唯一来源时可省略，任一端有多个来源时须填）与 `scope`（原话未限定时省略）。使用摘录输入时顶层另含布尔字段 `needsFullEvidence`。 |
+| `memory-consolidation-combined-v2` | `{ structure, relations }`；structure 使用原结构提案合同（`memory-structure-proposals-v2`），relations 使用 v2 关系合同。 |
+| `memory-structure-summary-v1` | `{ title, content }`。 |
+| `memory-structure-summary-batch-v1` | 按请求中各组 `key`（`group1`、`group2`……，至少 2 组）返回顶层键值对象 `{ group1: { title, content }, group2: { title, content }, ... }`。每组只概括自己的成员。 |
 
-`request.schema` 是精确的程序侧合同，应以实际请求为准。发给模型时使用 `modelInput ?? input`、`modelSchema ?? schema` 和 `systemPrompt`，返回值通过 `decodeOutput` 还原后交给领域处理。成员判断在模型侧使用 `creations`、`attachments` 及受限的短 ID。`attachments` 每个目标使用一个 `targetMemoryId`，`decisions` 逐条给出 `{ memoryId, decision }`。程序只把 `attach` 还原成程序侧 `memberIds`。`skip`、省略的成员和没有有效追加的目标都不产生关系或提案，这些判断与归组共用一次模型请求。
+`request.schema` 是精确的程序侧合同，应以实际请求为准。发给模型时使用 `modelInput ?? input`、`modelSchema ?? schema` 和 `systemPrompt`，返回值通过 `decodeOutput` 还原后交给领域处理。成员判断在模型侧使用 `creations`、`attachments` 及受限短 ID：`creations` 每项用 `firstMemberId`、`secondMemberId` 和可选 `additionalMemberIds` 选择成员（新建 `episode` 与 `topic` 均必填一句话固定范围 `content`），且 `modelSchema` 不下发 `subjectRole`、`subjectKey`、`actorRoles`、`rationale`（由程序根据成员推导；程序侧仍兼容旧显式字段并保留冲突校验）；`attachments` 只列有新成员的目标，每个目标一项，直接提供 `{ targetMemoryId, memberIds, confidence }`（旧 `memory-structure-proposals-v2` 另允许可选的 `title`、`content`），其中 `memberIds` 须为非空数组。程序将 `creations` 与 `attachments` 还原为程序侧 `{ proposals: [...] }`；在 `memory-organization-decisions-v4` 的 `json-object` 模式下，省略或为 `null` 的空 sibling 列表会自动补为空数组 `[]`。
 
-单组增量摘要请求包含 `previousSummary` 和 `newMembers`。合批时每组用 `memberIds` 或 `previousSummary` 加 `newMemberIds` 指向共享 `memories`，结果以各组 `groupId` 关联。程序保存完整的成员证据版本，即使模型沿用了同样的标题和概述。撤回能安全还原的摘要版本时复用已存结果，受影响的后续摘要从实际保留的成员重新生成。
+单组范围刷新请求包含 `members`（已有 `topic` 按定义成员优先有界截取至多 12 条）。合批（`memory-structure-summary-batch-v1`）时每组用 `key`（`group1`、`group2`……）标识，并以 `memberIds` 指向共享 `memories`，结果以各组 `key` 作为顶层字段返回 `{ title, content }`。程序保存选中成员的证据版本，即使模型沿用了同样的标题和范围说明。撤回能安全还原的历史摘要版本时复用已存结果，不再为 `episode` 入队摘要重算。
 
 有可用成员的活跃事件簇与主题在发布摘要和向量维护时更新关联。程序用摘要词法和已有向量比较兼容世界的容器，默认每个容器最多保留三条 `associated_with`。已有 `part_of_episode` 或 `supports_topic` 的节点对只走成员关系。摘要失效时停用旧关联，摘要发布和向量就绪后各按当前材料计算。召回沿现有图扩展和来源约束使用这些边。整理候选仍按直接记忆、证据和成员关系选择。
 
@@ -67,12 +69,12 @@
 | 入口 | 默认预算 |
 | --- | --- |
 | 首抽、抽取修复、状态首段、结构摘要、独立结构或关系判断 | 默认分批目标 24,000 token，输出预留至多 8,192 token，受生成器配置的上限约束 |
-| 首抽原话窗口 | 正文目标 13,000 token，前后参考各 3,000 token |
+| 首抽原话窗口 | 正文目标 8,000 token，前后参考各 3,000 token |
 | 自动整理合并判断 | 默认分批目标 24,000 token，含 512 token 模板余量和最多 6,144 token 输出 |
 
 旧自动整理计划在恢复时沿用已完成的检查点，并按完整请求预算重新装未完成的工作。自定义 generator 单独调用结构或关系判断时，可显式指定该任务的候选条数、提案数或字符预算。
 
-关系在模型侧和程序侧都用 `fromMemoryId` 指向原因、理由或条件，用 `toMemoryId` 指向受影响的行动、决定或状态。存在分批候选范围时，两端均须是选中的记忆，且至少一端属于本批。`selectionScope.relations` 用 `currentMemoryIds`、`historicalMemoryIds` 和 `includeCurrentPairs` 描述候选资格。送模时刻按记忆库时区显示并带偏移。实际时序和影响依据由模型参考事项时间、获知时间和原话判断。
+关系在模型侧和程序侧都用 `fromMemoryId` 指向原因、理由或条件，用 `toMemoryId` 指向受影响的行动、决定或状态。存在分批候选范围时，两端均须是选中的记忆，且至少一端属于本批。独立关系或存在额外范围限制时，`selectionScope.relations` 用 `currentMemoryIds`、`historicalMemoryIds` 和 `includeCurrentPairs` 描述候选资格；`memory-organization-decisions-v4` 在默认标准范围下会省略 `selectionScope` 中无额外限制的分支。送模时刻按记忆库时区显示：全部时间戳共用同一偏移时，顶层附 `timeZone` 与 `utcOffset`、各字段省去偏移后缀；存在不同偏移时逐项附偏移。实际时序和影响依据由模型参考事项时间、获知时间和原话判断。
 
 同一事项的进展和明确更正由事件延续表达。未核实的不同说法按各自的来源保留。独立关系和自定义合批生成器使用对应的当前合同。已有提案、证据、人工撤回及恢复检查点沿用保存的程序侧方向。
 
@@ -98,4 +100,4 @@
 
 `beforeReply` 的 `memoryContext.content` 提供自然姓名。直接对接作答模型时，用 `prepareModelReply()` 取得同次的 `context`、`instruction`、`decode` 和 `close`。宿主发送材料和引导后，用 `decode` 恢复最终答复中的人物名称，再归档答复。`executeChatTurn` 已处理这条路径。工具查询可用 `personRefs` 传递该轮 `people` 中的人物编号。每页只附该页出现的人物与关系，字素和人物区间完整续读，同一轮内编号稳定。
 
-本次切换使用 Schema v67。升级前保留数据库备份，回退时从该备份恢复。姓名与亲属展示由读取视图更新，事件增量摘要仅在成员新增时以旧概述与新增材料发模。已存有效向量继续按现有来源和模型合同复用。
+人物引用存储自 Schema v67 起引入（当前数据库为 Schema v75）。升级前建议保留数据库备份，回退时从该备份恢复。姓名与亲属展示由读取视图更新，已存有效向量继续按现有来源和模型合同复用。

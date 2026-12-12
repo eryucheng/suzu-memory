@@ -2,28 +2,27 @@ import { createHash } from 'node:crypto';
 import { memoryWorldsCompatible } from './ontology.mjs';
 import { readOrganizationInput } from './organization-input.mjs';
 import { finishOrganizationInputMutation } from './organization-invalidation.mjs';
+import {
+  MEMORY_DISPUTE_PROVENANCE,
+  isCurrentDisputeAnchor,
+  isCurrentStateVersion,
+  currentDisputeAnchorSql,
+} from './memory-dispute-predicates.mjs';
 
-export const MEMORY_DISPUTE_PROVENANCE = 'memory-dispute-v1';
+export {
+  MEMORY_DISPUTE_PROVENANCE,
+  isCurrentDisputeAnchor,
+  isCurrentStateVersion,
+  currentDisputeAnchorSql,
+};
+
 const hash = values => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const memoryVersion = memory => memory && hash([memory.title, memory.content, memory.kind, memory.subject_role,
   memory.subject_key, memory.kind === 'event' ? null : memory.canonical_key, memory.state_family, memory.state_scope_key, memory.representation_layer,
   memory.reality, memory.world_id, memory.world_frame, memory.valid_from]);
+export const disputeMemoryVersion = memoryVersion;
 const sourceVersion = source => source && hash([source.content_hash, source.speaker, source.known_at,
   source.world_id, source.world_frame, source.revision_id]);
-
-export function isCurrentDisputeAnchor(memory) {
-  return memory?.status === 'disputed' && memory.metadata?.memoryDisputeBase === true && !memory.valid_to;
-}
-
-export function isCurrentStateVersion(memory) {
-  return memory?.status === 'active' || isCurrentDisputeAnchor(memory);
-}
-
-export function currentDisputeAnchorSql(table = '') {
-  const column = name => table ? `${table}.${name}` : name;
-  return `(${column('status')} = 'disputed' AND ${column('valid_to')} IS NULL
-    AND json_extract(${column('metadata_json')}, '$.memoryDisputeBase') = 1)`;
-}
 
 function supportingSourceIsCurrent(verbatim, agentId, source, version) {
   if (!source || source.lifecycle !== 'active' || source.evidenceMetadata?.reportedStateEvidenceUnavailable

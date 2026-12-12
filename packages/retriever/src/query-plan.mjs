@@ -14,6 +14,10 @@ export function createRetrievalQueryPlan({ query, time, now, timeZone, strictCal
   const calendarWindow = (strictCalendar || (structured && calendarOverview)) && temporal.precision === 'exact' ? temporal.coreWindow : null;
   const calendarQuery = !calendarWindow && temporal.precision === 'exact' && temporal.coreWindow && hasTopic
     && (structured || topic !== retrievalQuery) && !calendarOverview ? { text: topic, ...temporal.coreWindow } : null;
+  const dueReminderWindow = !calendarOverview && !strictCalendar && temporal.matched
+    && temporal.precision === 'exact' && temporal.coreWindow
+    && temporal.coreWindow.startDate === temporal.coreWindow.endDate
+    ? temporal.coreWindow : null;
   return { retrievalQuery: calendarWindow ? topic : structured && calendarOverview ? '' : retrievalQuery,
-    temporal, calendarQuery, calendarWindow, calendarOverview };
+    temporal, calendarQuery, calendarWindow, calendarOverview, dueReminderWindow };
 }

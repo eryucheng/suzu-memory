@@ -1,6 +1,7 @@
 import { renderPersonText } from './person-text.mjs';
 import { projectIndexedParticipantText, storedPersonText } from './person-storage.mjs';
 import { createHash } from "node:crypto";
+import { canonicalHash } from './canonical-hash.mjs';
 import { eventCalendarRange, legacyGoalCalendarDate } from './calendar-time.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { memoryIdentitySearchLabels } from './search-index.mjs';
@@ -16,14 +17,6 @@ function clean(value) {
 
 function field(memory, snakeName, camelName = snakeName) {
   return memory?.[snakeName] ?? memory?.[camelName] ?? null;
-}
-
-function canonicalJsonValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalJsonValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalJsonValue(value[key])]),
-  );
 }
 
 export function buildMemoryRetrievalContextSource(memory = {}) {
@@ -60,9 +53,7 @@ export function buildMemoryRetrievalContextSource(memory = {}) {
 export function memoryRetrievalContextSourceHash(memory = {}) {
   const source = buildMemoryRetrievalContextSource(memory);
   if (memory.metadata?.personTextRevision) source.personTextRevision = memory.metadata.personTextRevision;
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalJsonValue(source)))
-    .digest("hex");
+  return canonicalHash(source);
 }
 
 function embeddingTextHash(text) {

@@ -18,7 +18,13 @@ export function prefilterCandidateIds(database, agentId, prepared, routes, optio
     LEFT JOIN memory_fts_rows search ON search.memory_id=node.id
     WHERE ${selection?.where || "node.agent_id=? AND node.status IN ('active','superseded','disputed')"} AND (
       search.memory_id IS NULL OR search.lexical_text IS NULL OR EXISTS (
-        SELECT 1 FROM json_each(?) term WHERE instr(COALESCE(node.event_date,'')||search.lexical_text,term.value)>0
+        SELECT 1 FROM json_each(?) term WHERE instr(
+          COALESCE(node.event_date,'')||char(10)||COALESCE(json_extract(node.metadata_json,'$.expectedDate'),'')
+          ||char(10)||COALESCE(json_extract(node.metadata_json,'$.expectedTimeRange.startDate'),'')
+          ||char(10)||COALESCE(json_extract(node.metadata_json,'$.expectedTimeRange.endDate'),'')
+          ||char(10)||search.lexical_text,
+          term.value
+        )>0
       )
     )`).all(...(selection?.parameters || [agentId]), JSON.stringify(terms));
   const ids = new Set(rows.map(row => row.id));

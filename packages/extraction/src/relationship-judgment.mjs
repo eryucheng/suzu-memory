@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { personWorldKey, readReportedStateDraft, relationshipComparisonVersion } from '@suzu-memory/core';
+import { scanExtractionWireReferences } from './participant-identity.mjs';
 
 const string = { type: 'string' };
 const choices = values => ({ type: 'string', enum: values.split(' ') });
@@ -89,8 +90,18 @@ export function normalizeExtractionRelationshipJudgment(target, comparisons, per
   const { display, ...comparison } = comparisons?.get(judgment.matchRef) || {};
   const { matchRef, value, scope, samePerson, ...fields } = judgment;
   const text = (field, input) => {
-    if (field === 'value' && judgment.namingType === 'counterpart_name') return { value: input.trim() };
-    const { text, personSpans } = decodeText(input.trim());
+    const trimmed = input.trim();
+    if (field === 'value' && judgment.namingType === 'counterpart_name') {
+      const refs = scanExtractionWireReferences(trimmed);
+      if (!refs.length) return { value: trimmed };
+      const decoded = decodeText(trimmed).text.trim();
+      const remaining = scanExtractionWireReferences(decoded);
+      if (!decoded || remaining.length) {
+        throw new RangeError(`Unresolved placeholder in relationship value: ⟦${remaining[0] || refs[0]}⟧.`);
+      }
+      return { value: decoded };
+    }
+    const { text, personSpans } = decodeText(trimmed);
     return { [field]: text, ...(personSpans.length && { [field + 'PersonSpans']: personSpans }) };
   };
   return { ...fields, ...text('value', value), ...text('scope', scope),

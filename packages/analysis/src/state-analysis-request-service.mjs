@@ -5,7 +5,7 @@ import { assertEventSourceExecutionCurrent, executionEventSourceView, appliedRep
   PreferenceStateValidationError } from '@suzu-memory/core';
 import { resolveExtractedCandidateIdentity, fallbackStateAnalysisToProvisionalReview } from '@suzu-memory/extraction';
 import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
-import { STATE_FAMILY_POLICY, stateJudgmentLayer } from './state-family-policy.mjs';
+import { STATE_FAMILY_POLICY } from './state-family-policy.mjs';
 import { buildPreferenceEvidenceSnapshot, currentPreferenceBehavior } from './preference-snapshot.mjs';
 import { analysisSourceMaterial } from './source-material.mjs';
 import { isStateAnalysisBudgetError } from './request-budget.mjs';
@@ -14,6 +14,7 @@ import { proposeReportedStateFromReview } from './reported-state-persistence.mjs
 import { withStateAnalysisExecution, withStateAnalysisExecutions, isStateAnalysisExecutionObsolete } from './state-analysis-execution.mjs';
 import { buildStateJudgmentCheckpointRequest, createStateJudgmentBatch, stateJudgmentLanguage } from './state-judgment-batch.mjs';
 import { applyPreferenceJudgment, bindStateJudgment, formReportedState, resolveStateJudgmentMatch } from './state-judgment-engine.mjs';
+import { hasNameAddressReviewCandidates, reviewStateIdentityBatch } from './identity-name-review.mjs';
 import { recordStateJudgment, previousIdentityValues, STATE_JUDGMENT_VERSION, stateJudgmentHash } from './state-judgment-storage.mjs';
 import { queueCounterpartRelationshipRequests } from './relationship-requests.mjs';
 import { prepareExtractedRelationship } from './extracted-relationship-judgment.mjs';
@@ -26,6 +27,12 @@ export const REPORTED_STATE_REQUEST_REVIEW_VERSIONS = Object.freeze(Object.fromE
 
 const clean = value => String(value ?? '').trim();
 const sameMembers = (left, right) => isDeepStrictEqual([...new Set(left)].sort(), [...new Set(right)].sort());
+
+function stripPendingReviewFlag(generation) {
+  if (!generation?.metadata || !Object.hasOwn(generation.metadata, 'nameAddressReviewPending')) return generation;
+  const { nameAddressReviewPending: _ignored, ...metadata } = generation.metadata;
+  return { ...generation, metadata };
+}
 
 function supportedRequest(request) {
   if (!STATE_FAMILY_POLICY[request.state_family] || !isStateAnalysisTargetComplete(request.state_family, request.targetSpec)) return false;
@@ -101,6 +108,9 @@ function evidenceSnapshot(repository, request, snapshotOptions, extra = {}) {
   });
 }
 
+const MAX_PREFERENCE_HISTORY_SUPPORT = 8;
+const MAX_PREFERENCE_HISTORY_OPPOSITION = 4;
+
 function appendPreferenceHistory(repository, request, snapshot, context) {
   const keys = [...new Set(context.candidates.map(item => item.anchor.canonicalKey).filter(Boolean))];
   if (!keys.length) return;
@@ -135,16 +145,22 @@ function appendPreferenceHistory(repository, request, snapshot, context) {
       tried.add(row.item.memory_id);
       return include(row.item);
     });
-    for (let comparisons = 0; comparisons < 3; comparisons++) {
-      const newContext = ({ item }) => contexts.size < 2 && item.context_id && !contexts.has(item.context_id);
-      const newDay = row => days.size < 2 && row.day && !days.has(row.day);
+    for (let comparisons = 0; comparisons < MAX_PREFERENCE_HISTORY_SUPPORT; comparisons++) {
+      const newContext = ({ item }) => item.context_id && !contexts.has(item.context_id);
+      const newDay = row => row.day && !days.has(row.day);
       const next = (!comparisons && pick(row => row.item.signal === 'active_choice'))
         || pick(row => newContext(row) && newDay(row)) || pick(newContext) || pick(newDay) || pick(() => true);
       if (!next) break;
       if (next.item.context_id) contexts.add(next.item.context_id);
       if (next.day) days.add(next.day);
     }
-    observations.find(item => item.effective_direction === 'opposition' && include(item));
+    let oppositions = 0;
+    for (const item of observations) {
+      if (item.effective_direction === 'opposition' && include(item)) {
+        oppositions++;
+        if (oppositions >= MAX_PREFERENCE_HISTORY_OPPOSITION) break;
+      }
+    }
   }
   snapshot.comparisonMemories = comparisonMemories;
   snapshot.sourceRecords = [...sources.values()];
@@ -383,23 +399,57 @@ async function processClaimed(options, batch, staged) {
         const { snapshot } = fresh;
         const draft = repository.materializeStateAnalysisMemory(agentId, requestId);
         if (draft) snapshot.world = memoryWorldScope(draft);
-        const { judgment, canonicalKey, candidates } = prepareExtractedRelationship(repository, current, snapshot);
+        let { judgment, canonicalKey, candidates } = prepareExtractedRelationship(repository, current, snapshot);
+        const language = stateJudgmentLanguage(snapshot, current.state_family);
+        const extractedJob = {
+          ...fresh,
+          context: { draft, candidates, defaultCanonicalKey: canonicalKey },
+          material: analysisSourceMaterial({ ...snapshot, stateCandidates: [], semanticMemory: draft }),
+          language,
+          execution: analysisExecution,
+          extractedJudgment: judgment,
+        };
+        if (hasNameAddressReviewCandidates(extractedJob, judgment)) {
+          retryStage = 'name-address-review';
+          const reviewed = await reviewStateIdentityBatch({
+            entries: [{ job: extractedJob, judgment }],
+            repository,
+            agentId: current.agent_id,
+            language,
+            generator: options.generator,
+            usageLedgerPath: options.usageLedgerPath,
+          });
+          if (reviewed.results[0].error) throw reviewed.results[0].error;
+          judgment = reviewed.results[0].judgment;
+          extractedJob.extractedJudgment = judgment;
+        }
+        analysisExecution.finishAnalysis();
         retryStage = 'apply-state-judgment';
-        return applyJudgment(options, { ...fresh, context: { draft, candidates, defaultCanonicalKey: canonicalKey },
-          extractedJudgment: judgment }, judgment, current.metadata.extractionReceipt || {});
+        return applyJudgment(options, extractedJob, judgment, current.metadata.extractionReceipt || {});
       }
 
       if (staged) {
-        const previousId = staged.scope.earlier.get(staged.result.matchRef);
+        const previousId = staged.scope.earlier.get(clean(staged.result.matchRef));
         const previous = previousId && repository.getStateAnalysisRequest(agentId, previousId);
         const target = previous?.metadata.stateJudgmentResult;
         if (previous && previous.status !== 'pending' && !target?.stateId && !target?.evidence?.length
-          && staged.job.checkpoint.contractHash === job.checkpoint.contractHash && staged.scope.codec.isCurrent()) {
+          && staged.job.checkpoint.contractHash === job.checkpoint.contractHash && staged.scope.codec.isCurrent({ displayNames: false })) {
           // The old wire scope is only valid for auditing this unavailable
           // predecessor, not as a checkpoint for a new comparison.
           retryStage = 'bind-state-judgment';
-          const judgment = bindStateJudgment(staged.result, staged.scope, job.snapshot, job.inputHash, request.state_family);
+          let judgment = bindStateJudgment(staged.result, staged.scope, job.snapshot, job.inputHash, request.state_family);
           if (judgment.match.predecessorId === previousId) {
+            retryStage = 'name-address-review';
+            const reviewed = await reviewStateIdentityBatch({
+              entries: [{ job, judgment }],
+              repository,
+              agentId: job.request.agent_id,
+              language: job.language,
+              generator: options.generator,
+              usageLedgerPath: options.usageLedgerPath,
+            });
+            if (reviewed.results[0].error) throw reviewed.results[0].error;
+            judgment = reviewed.results[0].judgment;
             analysisExecution.finishAnalysis();
             retryStage = 'apply-state-judgment';
             return applyJudgment(options, job, judgment, { ...staged.generation, usage: null, costAmount: 0 });
@@ -417,11 +467,66 @@ async function processClaimed(options, batch, staged) {
       const response = await batch.submit({ ...job, finished: finished.promise, refresh });
       if (response.predecessorId) return waiting(response);
       job = response.job;
-      const generation = response.generation;
-      let judgment = generation.output;
+      if (response.reviewError) {
+        if (!isStateAnalysisExecutionObsolete(response.reviewError) && response.stage1Checkpoint) {
+          try {
+            const { generation: stage1Generation, judgment: stage1Judgment } = response.stage1Checkpoint;
+            job.checkpoint.save({
+              ...stage1Generation,
+              output: stage1Judgment,
+              metadata: { ...stage1Generation.metadata, nameAddressReviewPending: true },
+            });
+          } catch (saveError) {
+            if (isStateAnalysisExecutionObsolete(saveError)) throw saveError;
+          }
+        }
+        retryStage = 'name-address-review';
+        throw response.reviewError;
+      }
+      let generation = response.generation;
+      let judgment = response.judgment ?? generation.output;
       if (response.result) {
-        retryStage = 'bind-state-judgment';
-        judgment = bindStateJudgment(response.result, response.scope, job.snapshot, job.inputHash, job.request.state_family);
+        if (!response.judgment) {
+          retryStage = 'bind-state-judgment';
+          judgment = bindStateJudgment(response.result, response.scope, job.snapshot, job.inputHash, job.request.state_family);
+          if (hasNameAddressReviewCandidates(job, judgment)) {
+            retryStage = 'save-state-judgment-checkpoint';
+            job.checkpoint.save({
+              ...generation,
+              output: judgment,
+              metadata: { ...generation.metadata, nameAddressReviewPending: true },
+            });
+            retryStage = 'name-address-review';
+            const reviewed = await reviewStateIdentityBatch({
+              entries: [{ job, judgment }],
+              repository,
+              agentId: job.request.agent_id,
+              language: job.language,
+              generator: options.generator,
+              usageLedgerPath: options.usageLedgerPath,
+            });
+            if (reviewed.results[0].error) throw reviewed.results[0].error;
+            judgment = reviewed.results[0].judgment;
+          }
+          job.execution.finishAnalysis();
+        }
+        generation = stripPendingReviewFlag(generation);
+        retryStage = 'save-state-judgment-checkpoint';
+        job.checkpoint.save({ ...generation, output: judgment });
+      } else if (generation?.metadata?.nameAddressReviewPending) {
+        retryStage = 'name-address-review';
+        const reviewed = await reviewStateIdentityBatch({
+          entries: [{ job, judgment }],
+          repository,
+          agentId: job.request.agent_id,
+          language: job.language,
+          generator: options.generator,
+          usageLedgerPath: options.usageLedgerPath,
+        });
+        if (reviewed.results[0].error) throw reviewed.results[0].error;
+        judgment = reviewed.results[0].judgment;
+        job.execution.finishAnalysis();
+        generation = stripPendingReviewFlag(generation);
         retryStage = 'save-state-judgment-checkpoint';
         job.checkpoint.save({ ...generation, output: judgment });
       }
@@ -477,8 +582,8 @@ export async function processPendingStateAnalysisRequests({ maxRequests = DEFAUL
     after = page.at(-1);
   }
   const results = [];
-  for (const group of Map.groupBy(requests, request => request.batch_id).values()) {
-    const ids = group.map(request => request.id);
+  if (requests.length) {
+    const ids = requests.map(request => request.id);
     const batch = makeBatch(options, ids);
     let proposalOrder = ids;
     const settled = await withStateAnalysisExecutions(options, ids, claimed => processClaimed(claimed, batch), {

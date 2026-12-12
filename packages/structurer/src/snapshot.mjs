@@ -4,6 +4,7 @@ import {
   DIRECT_INGESTION_MEMORY_KINDS,
   executionEventSourceView,
   eventSourceMaterial,
+  isFixedScopeMaterial,
   modelCalendarFields,
   readStructureSummaryMaterial,
   unavailableStructureSummaryIds,
@@ -47,7 +48,9 @@ function entityView(repository, memoryId) {
   }));
 }
 
-function memoryView(repository, memory, maximumContentChars) {
+function memoryView(repository, memory, maximumContentChars, sourceView = null) {
+  const sources = repository.listMemorySources(memory.id)
+    .filter(source => !sourceView || sourceView.sourceIds.has(source.id));
   return {
     id: memory.id,
     kind: memory.kind,
@@ -60,8 +63,7 @@ function memoryView(repository, memory, maximumContentChars) {
     worldId: memory.world_id,
     worldFrame: memory.world_frame,
     temporalState: memory.temporal_state,
-    ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'knownAt'],
-      repository.listMemorySources(memory.id)),
+    ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'knownAt'], sources),
     confidence: Number(memory.confidence),
     importance: Number(memory.importance),
     actorRoles: actorView(repository, memory.id),
@@ -70,26 +72,22 @@ function memoryView(repository, memory, maximumContentChars) {
 }
 
 function containerView(repository, memory, maximumContentChars, maximumMemberIds, sourceView, materialIds) {
-  const allMembers = memory.kind === "episode"
-    ? repository.listEpisodeMembers({
-      agentId: memory.agent_id,
-      episodeId: memory.id,
-      statuses: ["active", "superseded", "disputed", "archived"],
-    })
-    : repository.listTopicMembers({
-      agentId: memory.agent_id,
-      topicId: memory.id,
-      statuses: ["active", "superseded", "disputed", "archived"],
-    });
-  const members = allMembers.filter(member => !sourceView || sourceView.allows(member));
-  if (members.length > maximumMemberIds) {
+  const allMemberIds = repository.listContainerMemberIds({
+    agentId: memory.agent_id,
+    containerId: memory.id,
+    containerKind: memory.kind,
+    relation: memory.kind === "episode" ? "part_of_episode" : "supports_topic",
+    statuses: ["active", "superseded", "disputed", "archived"],
+  });
+  const memberIds = sourceView ? allMemberIds.filter(id => sourceView.memoryIds.has(id)) : allMemberIds;
+  if (memberIds.length > maximumMemberIds) {
     throw memoryBudgetError(`Container ${memory.id} exceeds the complete ${maximumMemberIds}-member budget.`);
   }
-  for (const member of members) materialIds.add(member.id);
+  materialIds.add(memory.id);
   return {
-    ...memoryView(repository, memory, maximumContentChars),
-    memberIds: members.map((member) => member.id),
-    memberCount: members.length,
+    ...memoryView(repository, memory, maximumContentChars, sourceView),
+    memberIds,
+    memberCount: memberIds.length,
     memberIdsTruncated: false,
   };
 }
@@ -153,6 +151,7 @@ export function buildStructureSnapshot({
   nearbyContainerIds = [],
   discoverContainers = true,
   excludedGraphMemoryIds = new Set(),
+  includePendingLegacyDynamicTopics = false,
   maxMemories = Infinity,
   maxContainers = 12,
   maxMemberIdsPerContainer = Infinity,
@@ -197,7 +196,8 @@ export function buildStructureSnapshot({
     if (sourceView && !sourceView.memoryIds.has(normalized)) return;
     unavailableSummaries ??= unavailableStructureSummaryIds(repository, normalizedAgentId);
     if (unavailableSummaries.has(normalized)
-      && readStructureSummaryMaterial(repository, repository.getMemory(normalized))?.topicScope) return;
+      && (!includePendingLegacyDynamicTopics
+        || isFixedScopeMaterial(readStructureSummaryMaterial(repository, repository.getMemory(normalized))))) return;
     candidateIds.add(normalized);
   };
   for (const id of uniqueStrings(nearbyContainerIds)) {
@@ -286,7 +286,7 @@ export function buildStructureSnapshot({
   const snapshot = {
     schemaVersion: 1,
     batchId: clean(batchId),
-    currentMemories: current.map(memory => memoryView(repository, memory, perMemoryLimit)),
+    currentMemories: current.map(memory => memoryView(repository, memory, perMemoryLimit, sourceView)),
     candidateContainers,
     ...(eventContinuity ? { eventContinuity } : {}),
     retrospectiveContext,

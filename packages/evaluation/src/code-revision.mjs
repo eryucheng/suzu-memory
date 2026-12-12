@@ -3,17 +3,6 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function evaluationPreparationKey(value) {
-  const revision = value?.codeRevision;
-  if (!value?.configSha256 || typeof value.withoutEmbedding !== 'boolean' || !revision
-    || (!revision.commit && !revision.workingTreeHash)
-    || (revision.dirty !== false && !revision.workingTreeHash)) {
-    throw new Error('Missing original memory preparation configuration, overrides or code identity.');
-  }
-  return JSON.stringify([value.configSha256, value.withoutEmbedding,
-    revision.commit, revision.dirty, revision.workingTreeHash]);
-}
-
 export function readEvaluationCodeRevision({ repositoryRoot = path.resolve(import.meta.dirname, '../../..') } = {}) {
   const root = path.resolve(repositoryRoot);
   const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8',

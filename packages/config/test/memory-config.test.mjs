@@ -24,10 +24,9 @@ test('generation output defaults agree across config and direct providers while 
     const expected = maximum ?? 32768;
     const config = normalizeMemoryConfig({ version: 1, agentId: 'agent-test', providers: {
       generation: { ...connection, ...(maximum === undefined ? {} : { maxOutputTokens: maximum }) },
-      intervention: connection,
     } });
     assert.equal(config.providers.generation.maxOutputTokens, expected);
-    assert.equal(config.providers.intervention.maxOutputTokens, 512);
+    assert.equal(Object.hasOwn(config.providers, 'intervention'), false);
     const requests = [];
     const fetchImpl = async (_url, request) => {
       requests.push(JSON.parse(request.body));
@@ -54,9 +53,9 @@ test("config resolves portable paths relative to its own file", () => {
   assert.equal(config.agentId, "companion-test");
   assert.equal(config.sourcePath, configPath);
   assert.deepEqual(config.defaults.ingestion, {
-    maximumCoreTokens: 13_000, maximumCoreMessages: 100, maximumContextTokens: 3_000,
+    maximumCoreTokens: 8_000, maximumCoreMessages: 100, maximumContextTokens: 3_000,
     maximumEventCharacters: 12_000,
-    maximumBatchTokens: 13_000,
+    maximumBatchTokens: 8_000,
     leaseSeconds: 1800,
   });
 });
@@ -74,7 +73,7 @@ test("config validates and exposes ingestion safety budgets", () => {
     },
   });
   assert.deepEqual(config.defaults.ingestion, {
-    maximumCoreTokens: 13_000, maximumCoreMessages: 100, maximumContextTokens: 3_000,
+    maximumCoreTokens: 8_000, maximumCoreMessages: 100, maximumContextTokens: 3_000,
     maximumEventCharacters: 8_000,
     maximumBatchCharacters: 32_000,
     leaseSeconds: 900,
@@ -146,7 +145,7 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
       },
     },
   });
-  assert.equal(config.providers.intervention, config.providers.generation);
+  assert.equal(Object.hasOwn(config.providers, "intervention"), false);
   const requests = [];
   const providers = createProvidersFromMemoryConfig(config, {
     environment: { TEST_API_KEY: "secret" },
@@ -169,7 +168,7 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
   });
   assert.equal(providers.generator.supportsCombinedConsolidation, true);
   assert.equal(providers.generator.supportsPlannedOrganization, true);
-  assert.equal(providers.interventionGenerator, providers.generator);
+  assert.equal(Object.hasOwn(providers, "interventionGenerator"), false);
   const generated = await providers.generator({ input: "test", systemPrompt: "test", schema: {} });
   assert.deepEqual(generated.output, { ok: true });
   const embedded = await providers.embedding("test");
@@ -179,7 +178,6 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
   const controller = new AbortController();
   controller.abort();
   for (const embed of [text => providers.generator({ input: text, signal: controller.signal }),
-    text => providers.interventionGenerator({ input: text, signal: controller.signal }),
     text => providers.embedding(text, { signal: controller.signal }),
     text => providers.embedding.embedMany([text], { signal: controller.signal })]) {
     await assert.rejects(embed('cancelled'), { name: 'AbortError' });
@@ -249,52 +247,6 @@ test("config preserves generation endpoints and retry settings from existing con
   assert.equal(config.providers.generation.endpoint, "beta/chat/completions");
   assert.equal(config.providers.generation.maximumTransportAttempts, 4);
   assert.equal(config.providers.generation.transportRetryDelayMs, 750);
-});
-
-test("config can use a dedicated small intervention model", async () => {
-  const config = normalizeMemoryConfig({
-    version: 1,
-    agentId: "companion-test",
-    providers: {
-      generation: {
-        baseUrl: "https://generation.example.test/v1",
-        model: "large-memory-model",
-        apiKey: "generation-secret",
-      },
-      intervention: {
-        baseUrl: "https://policy.example.test/v1",
-        model: "small-policy-model",
-        apiKeyEnv: "POLICY_API_KEY",
-      },
-    },
-  });
-  assert.equal(config.providers.intervention.model, "small-policy-model");
-  assert.equal(config.providers.intervention.timeoutMs, 30_000);
-  assert.equal(config.providers.intervention.maxOutputTokens, 512);
-  const requests = [];
-  const providers = createProvidersFromMemoryConfig(config, {
-    environment: { POLICY_API_KEY: "policy-secret" },
-    fetchImpl: async (url, request) => {
-      requests.push({ url: String(url), body: JSON.parse(request.body) });
-      return new Response(JSON.stringify({
-        model: "small-policy-model",
-        choices: [{ message: { content: '{"action":"skip"}' } }],
-        usage: {},
-      }), { status: 200, headers: { "content-type": "application/json" } });
-    },
-  });
-  const result = await providers.interventionGenerator({
-    input: "test",
-    systemPrompt: "test",
-    schema: {},
-  });
-  assert.deepEqual(result.output, { action: "skip" });
-  assert.equal(requests.length, 1);
-  const [{ url, body }] = requests;
-  assert.equal(url, "https://policy.example.test/v1/chat/completions");
-  assert.equal(body.model, "small-policy-model");
-  assert.equal(body.max_tokens, 512);
-  assert.deepEqual(body.response_format, { type: "json_object" });
 });
 
 test("config accepts DashScope and routes generation and embeddings through compatible mode", async () => {
@@ -405,4 +357,50 @@ test("provider preflight validates credentials without contacting the configured
   assert.throws(() => validateMemoryProviderConfig(config, { environment: {}, requireGeneration: true }), /REQUIRED_KEY/);
   assert.deepEqual(validateMemoryProviderConfig(config, { environment: { REQUIRED_KEY: "fixture" }, requireGeneration: true }),
     { generation: true, embedding: false });
+});
+
+test("config separates generation and embedding fields and forwards embedding transport retry settings", async () => {
+  const config = normalizeMemoryConfig({
+    version: 1,
+    agentId: "companion-test",
+    providers: {
+      generation: {
+        baseUrl: "https://example.test/v1",
+        model: "test-chat",
+        apiKey: "secret",
+        dimensions: 1536,
+      },
+      embedding: {
+        baseUrl: "https://example.test/v1",
+        model: "test-embedding",
+        apiKey: "secret",
+        dimensions: 3,
+        maxOutputTokens: 2048,
+        maximumTransportAttempts: 2,
+        transportRetryDelayMs: 0,
+      },
+    },
+  });
+  assert.equal(Object.hasOwn(config.providers.generation, "dimensions"), false);
+  assert.equal(Object.hasOwn(config.providers.generation, "maxOutputTokens"), true);
+  assert.equal(Object.hasOwn(config.providers.embedding, "maxOutputTokens"), false);
+  assert.equal(config.providers.embedding.dimensions, 3);
+  assert.equal(config.providers.embedding.maximumTransportAttempts, 2);
+  assert.equal(config.providers.embedding.transportRetryDelayMs, 0);
+
+  let attempts = 0;
+  const providers = createProvidersFromMemoryConfig(config, {
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) return new Response("temporary outage", { status: 503 });
+      return new Response(JSON.stringify({
+        model: "test-embedding",
+        data: [{ index: 0, embedding: [1, 0, 0] }],
+        usage: {},
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const embedded = await providers.embedding("retry test");
+  assert.equal(attempts, 2);
+  assert.deepEqual([...embedded.vector], [1, 0, 0]);
 });

@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
   MemoryRepository,
+  materializeStateEvidenceMemory,
   openMemoryDatabase,
 } from "../src/index.mjs";
 
@@ -320,4 +321,255 @@ test("rejects cross-Agent sources and analysis runs before writing evidence", ()
     0,
   );
   database.close();
+});
+
+function createLongLetter(repository, {
+  agentId = "agent-test",
+  externalId,
+  utteranceId,
+  occurredAt,
+  content,
+}) {
+  const source = repository.upsertSource({
+    agentId, sourceKind: "conversation", externalId, occurredAt, speaker: "Mio", content,
+    metadata: { speakerIdentity: { actorRole: "other", actorKey: "mio" } },
+  });
+  const utterance = repository.upsertMemory({
+    id: utteranceId, agentId, kind: "utterance", layer: "evidence", content,
+    subjectRole: "other", subjectKey: "mio", reality: "real", evidenceMode: "imported",
+    temporalState: "historical", eventStart: occurredAt, knownAt: occurredAt,
+    actorRoles: [{ role: "speaker", actorRole: "other", actorKey: "mio", isPrimary: true, confidence: 1 }],
+  });
+  repository.linkSource(utterance.id, source.id, "verbatim", { authority: "verbatim_record", sourceTrust: 1, evidenceStrength: 1 });
+  return { source, utterance };
+}
+
+function recordLetterObservation(repository, { source, utterance }, {
+  agentId = "agent-test",
+  batchId,
+  groupId,
+  prefix,
+  index,
+  family,
+  subjectKey = "entity:linlan",
+  subjectName = "林岚",
+  key,
+  label,
+  value,
+  targetSpec = {},
+}) {
+  const req = repository.recordStateAnalysisRequest({
+    agentId, batchId, candidateIndex: index,
+    stateFamily: family, subjectRole: "other", subjectKey,
+    canonicalKey: key, targetLabel: label, targetSpec,
+    representationLayer: "reported", evidenceMode: "explicit",
+    memoryIds: [utterance.id], sourceIds: [source.id],
+    metadata: { subjectName },
+  });
+  const run = analysisRun(repository, { memory: utterance, source }, {
+    id: `run-${prefix}-${index}`, batchId, stateFamily: family,
+    subjectRole: "other", subjectKey, canonicalKey: key,
+    metadata: { stateAnalysisRequestId: req.id },
+  });
+  return repository.recordStateEvidenceObservation({
+    id: `obs-${prefix}-${index}`, agentId, batchId, stateFamily: family,
+    subjectRole: "other", subjectKey, canonicalKey: key,
+    memoryId: utterance.id, evidenceGroupId: groupId, signal: "evidence",
+    claimedDirection: "support", effectiveDirection: "support", qualification: "qualified",
+    confidence: 0.9, origin: "llm", payloadSchemaVersion: "state-judgment-v1",
+    payload: {
+      analysisRequest: { id: req.id },
+      stateJudgment: {
+        verdict: "evidence", basis: "report", direct: false, subjectMatch: "same",
+        targetMatch: "exact", stance: "affirm", time: "current", value, sourceIds: [source.id],
+      },
+    },
+    sourceIds: [source.id], analysisRunIds: [run.id],
+  });
+}
+
+test("state-evidence deduplicates by source_id, bounds long-letter copies, and tracks observation lifecycle", t => {
+  const { database, repository } = setup();
+  t.after(() => database.close());
+  const agentId = "agent-test";
+  const filler = "这是一段很长的家书背景寒暄内容，讲述最近天气、花园里的桂花、邻里琐事和日常买菜安排。".repeat(20);
+  const longLetter = `${filler}另外林岚说她退休前是测绘工程师。她还提到每周二晚上固定去合唱团排练。排练的时候她必须随身带便携制氧机。${filler}`;
+  assert.ok(longLetter.length > 900);
+  const occurredAt = "2026-09-05T10:00:00.000Z";
+  const letter = createLongLetter(repository, {
+    agentId, externalId: "long-letter-1", utteranceId: "utterance-long-letter", occurredAt, content: longLetter,
+  });
+  const specs = [
+    { family: "identity", key: "linlan:occupation", label: "测绘工程师", value: "测绘工程师",
+      targetSpec: { identityField: "occupation", fieldCardinality: "single" } },
+    { family: "habit", key: "linlan:choir", label: "周二合唱", value: "每周二晚上去合唱团排练" },
+    { family: "condition", key: "linlan:oxygen", label: "便携制氧机", value: "随身带便携制氧机" },
+  ];
+  const observations = specs.map((spec, index) => recordLetterObservation(repository, letter, {
+    agentId, batchId: "long-letter-batch", groupId: "long-letter-group", prefix: "long", index, ...spec,
+  }));
+
+  const materialized = observations.map(obs => materializeStateEvidenceMemory(repository, obs));
+  assert.ok(materialized.every(item => item?.memory));
+  assert.equal(new Set(materialized.map(item => item.memory.id)).size, 1);
+
+  const activeEvidence = repository.listMemories(agentId, { statuses: ["active"], limit: 50 }).items
+    .filter(node => node.metadata?.stateEvidence);
+  assert.equal(activeEvidence.length, 1);
+  const [node] = activeEvidence;
+  assert.deepEqual(node.metadata.stateEvidence.observationIds, observations.map(obs => obs.id));
+  assert.ok(node.content.length <= 240 + "Mio：".length, `content too long: ${node.content.length}`);
+  assert.ok(!node.content.includes(longLetter));
+  assert.match(node.content, /测绘工程师/u);
+  assert.match(node.content, /合唱团排练/u);
+  assert.match(node.content, /便携制氧机/u);
+
+  // Withdrawing 1 of 3 observations keeps the deduplicated node active and purges stale title/content/FTS.
+  repository.withdrawStateEvidenceObservation({ agentId, observationId: observations[0].id });
+  const afterWithdrawOne = repository.getMemory(node.id);
+  assert.equal(afterWithdrawOne.status, "active");
+  assert.deepEqual(afterWithdrawOne.metadata.stateEvidence.observationIds, [observations[1].id, observations[2].id]);
+  assert.ok(!afterWithdrawOne.title.includes("测绘工程师"), `stale title: ${afterWithdrawOne.title}`);
+  assert.ok(!afterWithdrawOne.content.includes("测绘工程师"), `stale content: ${afterWithdrawOne.content}`);
+  assert.match(afterWithdrawOne.content, /合唱团排练/u);
+  assert.match(afterWithdrawOne.content, /便携制氧机/u);
+  assert.ok(!repository.search(agentId, "测绘工程师").some(hit => hit.id === node.id));
+  assert.ok(repository.search(agentId, "合唱团排练").some(hit => hit.id === node.id));
+  assert.ok(repository.search(agentId, "便携制氧机").some(hit => hit.id === node.id));
+
+  // Deleting the utterance archives the node; restoring recovers it.
+  repository.setMemoryDeleted({ agentId, memoryId: letter.utterance.id, deleted: true });
+  assert.equal(repository.getMemory(node.id).status, "archived");
+  repository.setMemoryDeleted({ agentId, memoryId: letter.utterance.id, deleted: false });
+  assert.equal(repository.getMemory(node.id).status, "active");
+
+  // Editing the source content invalidates and archives the node immediately.
+  repository.upsertSource({
+    agentId, sourceKind: "conversation", externalId: "long-letter-1", occurredAt, speaker: "Mio",
+    content: "家书内容已修改。", metadata: { speakerIdentity: { actorRole: "other", actorKey: "mio" } },
+  });
+  assert.equal(repository.getMemory(node.id).status, "archived");
+});
+
+test("state-evidence isolates multiple subjects in one long letter and preserves each subject on withdrawal", t => {
+  const { database, repository } = setup();
+  t.after(() => database.close());
+  const agentId = "agent-test";
+  const laoHan = repository.upsertEntity({ id: "laohan", agentId, kind: "person", canonicalName: "老韩" });
+  const luQing = repository.upsertEntity({ id: "luqing", agentId, kind: "person", canonicalName: "陆青" });
+  const filler = "这段长信里先聊了小区修剪梧桐树、梅雨季晾晒衣物和周末去菜场买藕的琐碎安排。".repeat(16);
+  const longLetter = `${filler}老韩平时特别爱喝普洱熟茶。${filler}陆青这周因为项目上线最近加班到很晚。${filler}`;
+  assert.ok(longLetter.length > 900);
+  const letter = createLongLetter(repository, {
+    agentId, externalId: "multi-subject-letter-1", utteranceId: "utterance-multi-subject",
+    occurredAt: "2026-09-06T10:00:00.000Z", content: longLetter,
+  });
+  const observations = [
+    { index: 0, family: "habit", subjectKey: "entity:laohan", subjectName: "老韩", key: "laohan:puer", label: "喝普洱", value: "爱喝普洱" },
+    { index: 1, family: "condition", subjectKey: "entity:luqing", subjectName: "陆青", key: "luqing:overtime", label: "加班", value: "最近加班" },
+  ].map(spec => recordLetterObservation(repository, letter, {
+    agentId, batchId: "multi-subject-batch", groupId: "multi-subject-group", prefix: "multi", ...spec,
+  }));
+
+  const [hanRes, qingRes] = observations.map(obs => materializeStateEvidenceMemory(repository, obs));
+  assert.ok(hanRes?.memory && qingRes?.memory);
+  assert.notEqual(hanRes.memory.id, qingRes.memory.id);
+  assert.equal(repository.listMemories(agentId, { statuses: ["active"], limit: 50 }).items
+    .filter(node => node.metadata?.stateEvidence).length, 2);
+
+  const hanNode = repository.getMemory(hanRes.memory.id);
+  const qingNode = repository.getMemory(qingRes.memory.id);
+  assert.equal(hanNode.subject_key, "entity:laohan");
+  assert.equal(qingNode.subject_key, "entity:luqing");
+  assert.deepEqual(repository.listMemoryEntities(hanNode.id).map(e => e.id), [laoHan.id]);
+  assert.deepEqual(repository.listMemoryEntities(qingNode.id).map(e => e.id), [luQing.id]);
+  assert.ok(hanNode.content.length <= 240 + "Mio：".length);
+  assert.ok(qingNode.content.length <= 240 + "Mio：".length);
+  assert.match(hanNode.content, /普洱/u);
+  assert.doesNotMatch(hanNode.content, /加班/u);
+  assert.match(qingNode.content, /加班/u);
+  assert.doesNotMatch(qingNode.content, /普洱/u);
+
+  // Withdrawing subject A archives only subject A; subject B remains intact.
+  repository.withdrawStateEvidenceObservation({ agentId, observationId: observations[0].id });
+  assert.equal(repository.getMemory(hanNode.id).status, "archived");
+  const qingAfter = repository.getMemory(qingNode.id);
+  assert.equal(qingAfter.status, "active");
+  assert.equal(qingAfter.title, qingNode.title);
+  assert.equal(qingAfter.content, qingNode.content);
+});
+
+test("state-evidence paraphrased fallback never resurrects withdrawn subject sentence and bounds dual long sentences", t => {
+  const { database, repository } = setup();
+  t.after(() => database.close());
+  const agentId = "agent-test";
+  const filler = "家书里详细描述了秋游路线、车票预订、沿途风景和民宿早餐安排。".repeat(16);
+  const occurredAt = "2026-09-07T10:00:00.000Z";
+  const paraLetter = createLongLetter(repository, {
+    agentId, externalId: "paraphrase-letter-1", utteranceId: "utterance-paraphrase", occurredAt,
+    content: `${filler}另外林岚说她退休前是测绘工程师。她还提到每周二晚上固定去合唱团排练。${filler}`,
+  });
+  const obs0 = recordLetterObservation(repository, paraLetter, {
+    agentId, batchId: "paraphrase-batch", groupId: "paraphrase-group", prefix: "para", index: 0,
+    family: "identity", key: "linlan:occupation", label: "测绘工程师", value: "测绘工程师",
+    targetSpec: { identityField: "occupation", fieldCardinality: "single" },
+  });
+  const obs1 = recordLetterObservation(repository, paraLetter, {
+    agentId, batchId: "paraphrase-batch", groupId: "paraphrase-group", prefix: "para", index: 1,
+    family: "habit", key: "linlan:vocal", label: "声乐活动", value: "固定参加声乐活动",
+  });
+  materializeStateEvidenceMemory(repository, obs0);
+  const merged = materializeStateEvidenceMemory(repository, obs1);
+  assert.ok(merged?.memory);
+  repository.withdrawStateEvidenceObservation({ agentId, observationId: obs0.id });
+  const after = repository.getMemory(merged.memory.id);
+  assert.equal(after.status, "active");
+  assert.match(after.content, /固定参加声乐活动/u);
+  assert.ok(!after.content.includes("测绘工程师"), `withdrawn sentence resurrected: ${after.content}`);
+  assert.ok(!after.title.includes("测绘工程师"), `withdrawn title persisted: ${after.title}`);
+  assert.ok(!repository.search(agentId, "测绘工程师").some(hit => hit.id === after.id));
+
+  // Dual long sentences (> 150 chars each) stay within 240 chars and retain both anchor keywords.
+  const pad = "补充记录了很多现场细节与沿途所见以及时间地点安排说明内容".repeat(5);
+  const sentenceA = `前半段${pad}主线关键词星海天文馆观测计划${pad}结束。`;
+  const sentenceB = `后半段${pad}次线关键词青岚植物园标本整理${pad}结束。`;
+  assert.ok(sentenceA.length > 150 && sentenceB.length > 150);
+  const dualLetter = createLongLetter(repository, {
+    agentId, externalId: "dual-long-sentence-1", utteranceId: "utterance-dual-long", occurredAt,
+    content: `${filler}${sentenceA}${sentenceB}${filler}`,
+  });
+  const dualObs = [
+    { index: 0, key: "linlan:astro", label: "星海天文馆", value: "星海天文馆观测计划" },
+    { index: 1, key: "linlan:botany", label: "青岚植物园", value: "青岚植物园标本整理" },
+  ].map(item => recordLetterObservation(repository, dualLetter, {
+    agentId, batchId: "dual-long-batch", groupId: "dual-long-group", prefix: "dual", family: "habit", ...item,
+  }));
+  materializeStateEvidenceMemory(repository, dualObs[0]);
+  const dualNode = materializeStateEvidenceMemory(repository, dualObs[1]).memory;
+  assert.ok(dualNode.content.length <= 240 + "Mio：".length, `dual content too long: ${dualNode.content.length}`);
+  assert.match(dualNode.content, /星海天文馆观测计划/u);
+  assert.match(dualNode.content, /青岚植物园标本整理/u);
+});
+
+test("preference-evidence bounds long-letter content to excerpt instead of copying full text", t => {
+  const { database, repository } = setup();
+  t.after(() => database.close());
+  const agentId = "agent-test";
+  const filler = "这封长信先聊了最近天气转凉、阳台上绿植长势和邻居家装修进度等闲话。".repeat(20);
+  const longLetter = `${filler}林岚跟我提过她最喜欢喝桂花乌龙茶。${filler}`;
+  assert.ok(longLetter.length > 900);
+  const letter = createLongLetter(repository, {
+    agentId, externalId: "pref-long-letter-1", utteranceId: "utterance-pref-long",
+    occurredAt: "2026-09-08T10:00:00.000Z", content: longLetter,
+  });
+  const obs = recordLetterObservation(repository, letter, {
+    agentId, batchId: "pref-long-batch", groupId: "pref-long-group", prefix: "pref-long", index: 0,
+    family: "preference", key: "linlan:pref:osmanthus-oolong", label: "桂花乌龙茶", value: "桂花乌龙茶",
+  });
+  const prefNode = materializeStateEvidenceMemory(repository, obs)?.memory;
+  assert.ok(prefNode);
+  assert.ok(prefNode.id.startsWith("preference-evidence-"));
+  assert.ok(prefNode.content.length <= 240 + "Mio：".length, `pref content too long: ${prefNode.content.length}`);
+  assert.ok(!prefNode.content.includes(longLetter));
+  assert.match(prefNode.content, /桂花乌龙茶/u);
 });

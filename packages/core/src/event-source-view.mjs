@@ -1,7 +1,7 @@
 import { assertEventSourceScope } from './event-source-state.mjs';
 import { eventSourceEligible, eventSourceInputEligible } from './event-source-contract.mjs';
 import { readStructureDependencies } from './structure-provenance.mjs';
-import { reportedStateEvidenceAvailable } from './memory-input.mjs';
+import { reportedStateEvidenceAvailable } from './evidence-source-helpers.mjs';
 
 const parse = value => { try { return JSON.parse(value); } catch { return {}; } };
 const uniqueEvents = events => [...new Map(events.map(event => [`${event.owner}:${event.eventId}`, event])).values()];

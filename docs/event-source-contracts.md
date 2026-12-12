@@ -1,6 +1,6 @@
 # Product Event 来源、检索范围与清理
 
-本接口面向拥有正式 Event 存储的宿主。Memory 接收宿主提供的事件与来源范围，保留实际发送者、接收 Agent、互动空间和观察位置。入口位于 `@suzu-memory/service`，当前数据库为 schema 62。`initialize()` 沿既有迁移升级数据库，保留记忆、向量和激活状态。
+本接口面向拥有正式 Event 存储的宿主。Memory 接收宿主提供的事件与来源范围，保留实际发送者、接收 Agent、互动空间和观察位置。入口位于 `@suzu-memory/service`，当前数据库为 schema v75。`initialize()` 沿既有迁移升级数据库，保留记忆、向量和激活状态。
 
 来源范围支持按 Event 全局提交位置限定的 v1 格式，以及按 Agent 已接纳经历位置限定的 v2 格式。以下两种范围按宿主已有的坐标模型选用；现有 companion API 继续可用。
 
@@ -167,7 +167,7 @@ memory.recoverEventSourceCleanups();
 
 ## 提取校验与验证
 
-`@suzu-memory/service` 导出 `validateMemoryExtractionOutput(request, output)`，支持 `long-term-memory-extraction-v4` 和 `long-term-memory-extraction-repair-v5`，拒绝未知 schema。首抽将 `modelInput` 和 `modelSchema` 发送给模型。首抽和修复使用同一套字段还原与候选校验。已知的完整消息编号和片段编号统一还原为 `sourceRefs`，日期字符串还原为时间对象。事件和反思的动作从 `classification` 还原。事件动作留空时，程序按已明确的时间状态填 `cancel` 或默认 `add`，保留显式动作。状态候选使用提取标题和程序生成的稳定草稿键，后续状态分析决定最终动作。旧标签和键仍可读取。身份维度、关系对象等实际目标须提供。已声明的动物或组织可以作为参与者，原话的发言人从事件身份读取。
+`@suzu-memory/service` 导出 `validateMemoryExtractionOutput(request, output)`，支持 `long-term-memory-extraction-v4` 和 `long-term-memory-extraction-repair-v5`，拒绝未知 schema。首抽将 `modelInput` 和 `modelSchema` 发送给模型。首抽和修复使用同一套字段还原与候选校验。已知的完整消息编号和片段编号统一还原为 `sourceRefs`，日期字符串还原为时间对象。每条记忆在顶层直接声明 `category`、`target`、`revisionAction` 和 `key`，并兼容解码历史带 `classification` 外壳及旧 `target.object`/`target.trigger` 包装的输入。事件动作留空时，程序按已明确的时间状态填 `cancel` 或默认 `add`，保留显式动作。状态候选使用提取标题和程序生成的稳定草稿键，后续状态分析决定最终动作。旧标签和键仍可读取。身份维度、关系对象等实际目标须提供。已声明的动物或组织可以作为参与者，原话的发言人从事件身份读取。
 
 模型在 `reality` 标记每条语义记忆。原话和来源保留输入事件的世界，一条原话可以同时支持现实和叙事内容。有明确叙事框架的输入沿用其 `world_frame`。从普通对话提取时，虚构和角色扮演使用 `fictional` 框架并保留各自的 `reality`，假设使用 `hypothetical`，梦中情节 `dream` 存为 `reality: fictional` 与 `world_frame: dream`。语义记忆及派生状态继承来源的世界 ID。接入方可为独立叙事提供不同的 `world.id`；非现实状态、实体和整理以 `reality`、框架与 ID 一起限定范围。偏好判断可以引用固定证据边界内的原话，并按该任务的叙事世界比较语义材料。默认搜索按可用来源和查询相关度召回各世界，显式 `world` 可以限定结果。
 
@@ -175,7 +175,7 @@ memory.recoverEventSourceCleanups();
 
 对于以发言日为基准的相对日期，模型在同一次回包的 `time` 中填写 `ref` 和 `offset`，例如 `"0day"` 表示发言当天，`"1month"` 表示下个月。事项就在消息发出时发生，用 `ref` 和 `clock: "now"` 取消息时间戳。明确的相对区间填写起点和 `through`，事件持续整个区间时填写 `spansRange: true`。抽取层以本条证据中的发言时间和配置时区换算，也是初抽、修复和通用校验接口处理 `time` 的同一个入口。日期基准或参数不可用时，保留正文与其他有效字段。读取历史修复稿时丢弃已退役的 `timeEvidence`，继续使用已有的有效日期。范围存于 `metadata.eventTimeRange`。日期未定的范围须被查询日期完整覆盖，明确持续的事件按重叠日期匹配。范围和计算得到的具体日期都绑定原始时间来源。
 
-抽取 v3 的模型输出使用 `classification` 选择语义类别，`subject` 和 `actors[].person` 引用本批人物表中的 `P` 编号，表外人物使用明确名称，`time` 保存已知日期或时刻，未知时为 `null`。类别对应的状态目标由同一合同限定。
+抽取模型输出在每条记忆顶层用 `category` 选择语义类别，按类别填写 `target`、`revisionAction` 与 `key`，`subject` 和 `actors[].person` 引用本批人物表中的 `P` 编号，表外人物使用明确名称，`time` 保存已知日期或时刻，未知时为 `null`。类别对应的状态目标由同一合同限定，解码层兼容历史 `classification` 外壳。
 
 `parseGeneratedLongTermExtraction` 校验模型输出；`normalizeGeneratedLongTermExtraction(output, built)` 使用 `buildLongTermExtractionInput` 返回的人物表，将其转换成归档所需的主体、人物角色和状态目标。正常事件处理入口已完成这一步；直接调用 `archiveLongTermEvidence` 的接入方传入转换后的 `memories`。人物引用只在所属批次解析，真实身份及存储键由程序处理。
 
@@ -229,7 +229,7 @@ HTTP SDK 的 `processPendingEvents`、`runMaintenance` 和 `search` 同样通过
 
 生成请求的 `input` 与 `schema` 声明发送材料和结果合同。其他任务可用 `modelInput`、`modelSchema` 及 `decodeOutput` 处理短引用。状态分析使用 `memory-state-judgment-v1`，每个家族有一份静态 Schema。`sourceRecords`、`memories`、`candidates` 复用同一版本的材料，原文与记忆正文一致时使用 `contentSourceId` 引用。候选包含识别用的历史锚点及当时可比较的当前版本。
 
-事件延续和归组、因果共用整理请求的记忆、原话表及新旧材料预算。重复候选列表可引用 `candidatePools`，每项 `candidatePool` 是从零开始的下标，排除当前事件自身后得到其允许候选。定向修复仅带有问题的事件和需比较的候选，可用 `memoryDefaults` 保存共同元数据，单条记忆字段覆盖默认值。正文、来源及修复中的 `allowNew` 保持完整，程序侧 input 仍使用逐项合同。
+事件延续和归组、因果共用整理请求的记忆、原话表及新旧材料预算，每条待判断事件通过 `candidateIds` 列出其允许候选。整理与定向修复可用 `memoryDefaults` 保存共同元数据，单条记忆字段覆盖默认值。定向修复仅带有问题的事件、对应候选与 `validationErrors`，模型在修复模式下可对独立事件返回 `resolution: "new"`；正文与来源保持完整，程序侧 `input` 仍使用逐项合同。
 
 状态判断请求按同一抽取批、Agent、主体、世界、家族、语言及时区组装。默认维护轮最多领取 500 项，可用 `maximumStateRequests` 或 `maxRequests` 限制领取数。完整输入与输出预留以 24,000 token 为默认分批目标，输出按供应商上限预留最多 8,192 token。每次请求的 `stateAnalysisTasks` 声明原任务 ID 和短编号，`input.tasks` 列出各任务可以引用的材料。输出 `results` 中的每项都含 `taskId`、`matchRef`、`observations` 和 `links`。程序按证据顺序应用，更早任务的 tN 只能指向其实际提交的可用版本。可解析响应的缺项、重复项或形状错误各自处理。
 

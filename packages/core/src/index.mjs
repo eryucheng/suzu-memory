@@ -9,13 +9,17 @@ export { detectTextLanguage, memoryTextLanguage } from './text-language.mjs';
 export { personWorldKey, personEntity, storedPersonText, actorEntityId, boundActorEntity, worldActorIdentity } from './person-storage.mjs';
 export { projectIndexedParticipantTexts } from './person-storage.mjs';
 export { listPersonFacts, personRoleCode } from './person-facts.mjs';
-export { createPersonFactView, listObservedPersonNames, visiblePersonRoleLabels } from './person-view.mjs';
+export { createPersonFactView, isDisplayLabel, isObservedName, isReusablePersonName, listObservedPersonNames, visiblePersonRoleLabels } from './person-view.mjs';
 export { searchPersonLexical } from './person-search.mjs';
+export { deduplicateHistoricalPersonEntities } from './person-entity-dedup.mjs';
 export { withRepositoryWriteGuard } from './repository-execution.mjs';
 export { readMemoryInput, isCurrentEvidenceSource, reportedStateEvidenceAvailable, evidenceSourceSpeakerIdentity,
-  evidenceSpeakerMatchesSubject } from './memory-input.mjs';
-export { withModelReferences, compactModelMemoryDefaults, compactModelSourceRecord, resolveModelOutput, markDecodedModelOutput } from './model-references.mjs';
-export { validateWireShape } from './model-schema-validation.mjs';
+  evidenceSourceSpaceKind, evidenceSpeakerMatchesSubject, evidenceUserReportsOtherSubject,
+  evidenceSpeakerAuthorizesReportedState } from './memory-input.mjs';
+export { withModelReferences, compactModelMemoryDefaults, compactModelSourceRecord, resolveModelOutput,
+  markDecodedModelOutput, truncatedModelReceipt } from './model-references.mjs';
+export { canonicalJsonValue, canonicalJson, canonicalHash } from './canonical-hash.mjs';
+export { validateWireShape, stripJsonObjectTypeEcho } from './model-schema-validation.mjs';
 export { MODEL_TOKEN_BUDGETS, countModelTokens, countInputEventTokens, measureModelInputTokens,
   modelRequestTokenBudget, prepareModelRequest, fittingPrefix, fitModelRequestBatch, fitModelRequestContext,
   splitModelRequestItems, modelRequestFailureKind, runModelRequestBatches, runCheckpointedModelParts } from './model-token-budget.mjs';
@@ -27,7 +31,7 @@ export { buildMemorySearchDocument, conceptSearchText, hasLeadingDialogueReferen
 export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, memoryMaintenanceTaskPayload, enqueueMemoryMaintenanceTasks } from './maintenance-tasks.mjs';
 export { createStateReadView, isProvisionalMemory, isStructuredStateMemory, STATE_REPRESENTATION_LAYERS } from './state-read.mjs';
 export { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, calendarDateKey, isValidCalendarDate, timestampInTimeZone, instantForLocalClock, sourceCalendarTimeKnown,
-  eventSourceCalendarDate, eventCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel, legacyGoalCalendarDate } from './calendar-time.mjs';
+  eventSourceCalendarDate, eventCalendarRange, expectedCalendarDate, expectedCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel, legacyGoalCalendarDate } from './calendar-time.mjs';
 export { resolveCalendarExpression, CALENDAR_DATE_EXCLUSION, addCalendarDays, resolveRelativeCalendarDate,
   normalizeCalendarRange, calendarArgumentFields, resolveCalendarArguments, recentCalendarWindows } from './calendar-expression.mjs';
 export { EVENT_SOURCE_VERSION, EVENT_SOURCE_PROTOCOL_VERSION, eventSourceError, sourceSnapshot, sourceHash,
@@ -146,7 +150,8 @@ export {
 } from "./relation-policy.mjs";
 export { materializePendingMemoryRelationProposals } from './relation-recovery.mjs';
 export { expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
-  unavailableStructureSummaryIds, structureSummaryMembersMatch } from './structure-provenance.mjs';
+  unavailableStructureSummaryIds, structureSummaryMembersMatch, isFixedScopeMaterial, MAX_SUMMARY_SCOPE_MEMBERS,
+  selectBoundedSummaryMemberIds } from './structure-provenance.mjs';
 export { isCurrentDisputeAnchor, readVisibleMemoryDisputes, MEMORY_DISPUTE_PROVENANCE } from './memory-disputes.mjs';
 export { preferenceEvidenceContext, isPreferenceBehaviorObservation, currentPreferenceBehavior, preferenceObservationProof,
   preferenceProofCounts, satisfiesPreferenceProof } from './preference-behavior-proof.mjs';
@@ -216,6 +221,7 @@ export {
 } from "./schema.mjs";
 
 export {
+  UTTERANCE_EMBEDDING_MINIMUM_WEIGHT,
   buildMemoryRetrievalContextSource,
   memoryRetrievalContextSourceHash,
   buildMemoryEmbeddingDocument,

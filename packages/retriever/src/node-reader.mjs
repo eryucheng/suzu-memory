@@ -209,6 +209,13 @@ export function createRecallEligibility(database, agentId, { reader, provisional
           UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date IS NULL AND event_start IS NULL
             AND json_extract(metadata_json, '$.eventTimeRange.startDate')<=last_date
             AND json_extract(metadata_json, '$.eventTimeRange.endDate')>=first_date
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent
+            AND json_extract(metadata_json, '$.expectedDate') BETWEEN first_date AND last_date
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent
+            AND json_extract(metadata_json, '$.expectedStart')>=first_stamp AND json_extract(metadata_json, '$.expectedStart')<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent
+            AND json_extract(metadata_json, '$.expectedTimeRange.startDate')<=last_date
+            AND json_extract(metadata_json, '$.expectedTimeRange.endDate')>=first_date
           UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND state_family='goal'
             AND event_date IS NULL AND event_start IS NULL AND COALESCE(json_extract(metadata_json, '$.reportedStateDraft.goalClaim.deadlineDate'),
               json_extract(metadata_json, '$.goalClaim.deadlineDate')) BETWEEN first_date AND last_date

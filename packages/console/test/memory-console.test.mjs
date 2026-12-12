@@ -14,10 +14,16 @@ test("console exposes a self-contained review application without a build step",
   ]);
   const page = getMemoryConsoleAsset("/console/");
   assert.equal(page.contentType, "text/html; charset=utf-8");
-  assert.match(page.content.toString("utf8"), /记忆审核台/u);
+  const html = page.content.toString("utf8");
+  assert.match(html, /记忆审核台/u);
+  assert.match(html, /已自动生效/u);
+  assert.doesNotMatch(html, /尚未进入正式长期记忆|进入正式长期记忆前|准备写入/u);
   const application = getMemoryConsoleAsset("/console/app.js");
   assert.equal(application.contentType, 'text/javascript; charset=utf-8');
+  const script = application.content.toString("utf8");
   assert.ok(application.content.length > 0);
+  assert.match(script, /已自动生效，待按需审计复核或撤回/u);
+  assert.doesNotMatch(script, /尚未进入正式长期记忆|进入正式长期记忆前/u);
   assert.equal(getMemoryConsoleAsset("/console/unknown"), null);
 });
 
@@ -75,4 +81,107 @@ test('switching reviews preserves the new selection and draft when an old read o
   assert.equal(review.state.selected.id, 'B');
   assert.match(element('#review-detail').innerHTML, /Candidate B/);
   assert.equal(draft.value, 'New B draft');
+});
+
+test('console lists all 8 proposal types and shows accurate revoke labels for non-relation proposals', async () => {
+  const expectedTypes = [
+    'ingestion',
+    'reported-state',
+    'preference-state',
+    'state-promotion',
+    'structure',
+    'relation',
+    'event-continuity',
+    'maintenance-failure',
+  ];
+  const html = getMemoryConsoleAsset('/console/').content.toString('utf8');
+  const selectMatch = html.match(/<select id="type-filter"[^>]*>([\s\S]*?)<\/select>/u);
+  assert.ok(selectMatch);
+  const optionValues = [...selectMatch[1].matchAll(/<option value="([^"]*)">/gu)]
+    .map(match => match[1])
+    .filter(Boolean);
+  assert.deepEqual(optionValues, expectedTypes);
+
+  const elements = new Map();
+  const toasts = [];
+  const element = selector => {
+    if (selector === '#decision-reason') return { value: 'withdraw reason' };
+    if (selector.startsWith('meta[')) return null;
+    if (!elements.has(selector)) {
+      const item = {
+        value: selector === '#state-filter' ? 'accepted' : '',
+        innerHTML: '',
+        textContent: '',
+        className: '',
+        addEventListener() {},
+        classList: { toggle() {} },
+        append(node) { toasts.push(node.textContent); },
+      };
+      elements.set(selector, item);
+    }
+    return elements.get(selector);
+  };
+  const detailsByKey = new Map([
+    ['preference-state:p1', {
+      id: 'p1', type: 'preference-state', title: '抹茶偏好', reviewState: 'accepted', applied: true,
+      permissions: { canAccept: false, canDismiss: false, canRevoke: true }, writePreview: {},
+    }],
+    ['structure:s1', {
+      id: 's1', type: 'structure', title: '周末活动', reviewState: 'accepted', applied: true,
+      permissions: { canAccept: false, canDismiss: false, canRevoke: true }, writePreview: {},
+    }],
+    ['relation:r1', {
+      id: 'r1', type: 'relation', title: '因果关系', reviewState: 'accepted', applied: true,
+      permissions: { canAccept: false, canDismiss: false, canRevoke: true }, writePreview: {},
+    }],
+  ]);
+  const revokedEndpoints = [];
+  const context = vm.createContext({
+    URL,
+    URLSearchParams,
+    location: { href: 'http://console.test/' },
+    sessionStorage: { getItem() { return ''; } },
+    setTimeout() {},
+    document: {
+      querySelector: element,
+      querySelectorAll: () => [],
+      createElement: () => ({ className: '', textContent: '', remove() {} }),
+    },
+    fetch: async (endpoint, options = {}) => {
+      const target = String(endpoint);
+      if (options.method === 'POST') {
+        revokedEndpoints.push(target);
+        return { ok: true, json: async () => ({ status: 'success', data: { status: 'revoked' } }) };
+      }
+      if (target.startsWith('/v1/review-console?')) {
+        return { ok: true, json: async () => ({ status: 'success', data: { agentId: 'owner', reviews: { items: [], total: 0 } } }) };
+      }
+      const match = target.match(/\/v1\/review-console\/proposals\/([^/]+)\/([^/]+)$/u);
+      const data = detailsByKey.get(`${decodeURIComponent(match[1])}:${decodeURIComponent(match[2])}`);
+      return { ok: true, json: async () => ({ status: 'success', data }) };
+    },
+  });
+  const source = getMemoryConsoleAsset('/console/app.js').content.toString('utf8')
+    .replace(/loadOverview\(\{ preserveSelection: false \}\);\s*$/u, '');
+  vm.runInContext(`${source}\nglobalThis.review = { TYPE_LABELS, loadDetail, resolveSelected };`, context);
+
+  assert.deepEqual(Object.keys(context.review.TYPE_LABELS), expectedTypes);
+
+  await context.review.loadDetail('preference-state', 'p1');
+  assert.match(element('#review-detail').innerHTML, /data-action="revoke">撤回本次结果<\/button>/u);
+  assert.doesNotMatch(element('#review-detail').innerHTML, /撤销关系/u);
+  await context.review.resolveSelected('revoke');
+  assert.equal(revokedEndpoints.at(-1), '/v1/high-level-proposals/preference-state/p1/revoke');
+  assert.equal(toasts.at(-1), '已撤回本次结果');
+
+  await context.review.loadDetail('structure', 's1');
+  assert.match(element('#review-detail').innerHTML, /data-action="revoke">撤回本次结果<\/button>/u);
+  await context.review.resolveSelected('revoke');
+  assert.equal(toasts.at(-1), '已撤回本次结果');
+
+  await context.review.loadDetail('relation', 'r1');
+  assert.match(element('#review-detail').innerHTML, /data-action="revoke">撤销关系<\/button>/u);
+  await context.review.resolveSelected('revoke');
+  assert.equal(revokedEndpoints.at(-1), '/v1/high-level-proposals/relation/r1/revoke');
+  assert.equal(toasts.at(-1), '关系已安全撤销');
 });

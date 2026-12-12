@@ -31,7 +31,7 @@
           <div>
             <p class="eyebrow">HUMAN-IN-THE-LOOP MEMORY</p>
             <h1 id="view-title">审核队列</h1>
-            <p class="subtitle" id="view-subtitle">在候选进入正式长期记忆前，核对内容、证据和状态变化。</p>
+            <p class="subtitle" id="view-subtitle">已生效记忆支持在此核对内容、证据与状态变化，并按需确认或撤回。</p>
           </div>
           <div class="top-actions">
             <button class="button secondary" id="connection-button">连接设置</button>
@@ -48,7 +48,7 @@
               <div class="panel-head">
                 <div>
                   <h2>记忆候选</h2>
-                  <p id="queue-caption">等待人工判断的高层记忆</p>
+                  <p id="queue-caption">已自动生效、待事后审计复核或撤回的记录</p>
                 </div>
                 <div class="filters">
                   <select id="state-filter" aria-label="审核状态">
@@ -61,8 +61,11 @@
                     <option value="">全部类型</option>
                     <option value="ingestion">记忆升级</option>
                     <option value="reported-state">人物状态</option>
+                    <option value="preference-state">偏好状态</option>
+                    <option value="state-promotion">状态晋升</option>
                     <option value="structure">主题与事件簇</option>
                     <option value="relation">因果关系</option>
+                    <option value="event-continuity">事件关联</option>
                     <option value="maintenance-failure">维护失败</option>
                   </select>
                 </div>
@@ -74,7 +77,7 @@
               <div class="empty-detail">
                 <span class="empty-orbit" aria-hidden="true"></span>
                 <h2>选择一条候选</h2>
-                <p>这里会显示准备写入的内容、直接证据和它对现有记忆的影响。</p>
+                <p>这里会显示已生效或待处理的内容、直接证据和它对现有记忆的影响。</p>
               </div>
             </aside>
           </div>

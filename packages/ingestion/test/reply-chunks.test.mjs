@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { MODEL_TOKEN_BUDGETS, modelRequestTokenBudget } from '@suzu-memory/core';
 import { planReplyChunk } from '../src/reply-chunks.mjs';
+import { measureCompanionExtractionRequest } from '../src/processing-stages.mjs';
 
 function rounds(from, through) {
   return Array.from({ length: through - from + 1 }, (_, n) => n + from).flatMap(round =>
@@ -88,4 +90,56 @@ test('character request guard includes context and retains an oversized complete
   assert.equal(rejected.status, 'blocked');
   assert.equal(rejected.reason, 'input-event-exceeds-character-limit');
   assert.equal(source[0].content.text.length, 200);
+});
+
+test('default token chunking bounds dense long messages within safe core budget and keeps boundary context', async () => {
+  const longMessage = (round, role) => ({
+    id: `m-${round}-${role}`,
+    external_id: `m-${round}-${role}`,
+    actor_role: role,
+    actor_key: role === 'companion' ? 'assistant' : 'user',
+    occurred_at: new Date(Date.UTC(2026, 7, 8, 0, round, role === 'companion' ? 30 : 0)).toISOString(),
+    known_at: new Date(Date.UTC(2026, 7, 8, 0, round, role === 'companion' ? 30 : 0)).toISOString(),
+    event_type: 'message',
+    content: {
+      text: `第${round}轮${role === 'companion' ? '回复' : '来信'}：今天在城西旧书店和老周整理完一批地方志和装帧样本，顺路把下周三下午三点去档案馆核对照片目录的安排记进了日程。`
+        + '下午回工作室后继续核对胶片清单，确认了两箱底片的编号、保存湿度和借阅日期，顺便把下个月要寄给编辑部的样书名单也重新排了一遍顺序。'
+        + '晚饭后又核对了一遍各章节的注释和人名索引，把缺失页码的条目逐一标记出来，准备明天上午先发给校对同事确认后再定稿。'
+        + '另外，档案馆管理员提醒我们把借阅函和展陈授权表的原件一并带去复核，如果下周四之前能补齐剩余五张老照片的拍摄年份与捐赠者信息，就可以赶在月底印厂排期前把整本图录的附录部分一起送校。'
+        + '我把目前查到的口述记录、旧报剪贴和书信摘抄都按年份归进了同一个文件夹，等明天和老周碰面后再逐条对照原件编号，确认没有遗漏任何一处地名变更或人物别名。',
+    },
+    metadata: { host: { turnId: `turn-${round}` } },
+  });
+  const stream = Array.from({ length: 45 }, (_, index) => [
+    longMessage(index + 1, 'user'),
+    longMessage(index + 1, 'companion'),
+  ]).flat();
+  const identity = {
+    agentId: 'dense-agent', spaceId: 'dense-agent',
+    primaryUserId: 'user', primaryUserName: '林',
+    companionId: 'assistant', companionName: '周',
+  };
+  const budget = modelRequestTokenBudget(null);
+  const measure = selection => measureCompanionExtractionRequest({ ...selection, identity, budget, useCharacters: false });
+
+  assert.equal(MODEL_TOKEN_BUDGETS.archive.coreTokens, 8_000);
+  const first = await planReplyChunk({ pending: stream, measure, requestBudget: budget });
+  assert.equal(first.status, 'ready');
+  assert.equal(first.maximumCoreTokens, MODEL_TOKEN_BUDGETS.archive.coreTokens);
+  assert.ok(first.coreTokens <= MODEL_TOKEN_BUDGETS.archive.coreTokens, `expected <= ${MODEL_TOKEN_BUDGETS.archive.coreTokens}, got ${first.coreTokens}`);
+  assert.ok(first.coreTokens > 4_000, `expected 8K default budget to hold more than 4,000 tokens, got ${first.coreTokens}`);
+  assert.ok(first.estimatedRequestTokens <= MODEL_TOKEN_BUDGETS.request.maximumRequestTokens);
+  assert.ok(first.continuationGuidanceEvents.length > 0, 'boundary continuation context should stay intact');
+  assert.ok(first.coreMessages < 80, `dense long messages should split below 80 messages, got ${first.coreMessages}`);
+
+  const second = await planReplyChunk({
+    pending: stream.slice(first.events.length),
+    previous: first.events,
+    measure,
+    requestBudget: budget,
+  });
+  assert.equal(second.status, 'ready');
+  assert.ok(second.coreTokens <= MODEL_TOKEN_BUDGETS.archive.coreTokens);
+  assert.ok(second.previousContextEvents.length > 0, 'boundary previous context should stay intact');
+  assert.ok(second.continuationGuidanceEvents.length > 0, 'boundary continuation context should stay intact');
 });

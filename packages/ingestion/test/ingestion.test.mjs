@@ -99,7 +99,7 @@ test('resuming the same E keeps its validated identity when the original draft c
       assert.equal(repaired.recoveredCount, 2);
       assert.equal(repaired.state, null);
       const mentions = repaired.memories.map(row => row.entityMentions[0]);
-      assert.deepEqual(mentions.map(mention => mention.aliases), [[], []]);
+      assert.deepEqual(mentions.map(mention => mention.aliases), [[alias], [alias]]);
       assert.equal(mentions[0].entityId, mentions[1].entityId);
     });
   }
@@ -620,15 +620,15 @@ test('binding and category failures only return the affected drafts and preserve
   const result = await processPendingCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY, generator: async request => {
     if (++calls === 1) {
       return { output: { memories: [
-        { ...rows[0], content: 'User 觉得说明越解释越乱。', classification: { category: 'belief' } },
-        { ...rows[1], classification: { ...rows[1].classification, label: rows[1].title } },
+        { ...rows[0], content: 'User 对写说明越解释越乱感到焦虑。', category: 'affective_association' },
+        { ...rows[1], label: rows[1].title },
         { ...rows[2], subject: { ref: 'P99' } },
       ] } };
     }
     const { candidates } = JSON.parse(request.input);
     if (calls === 2) {
       assert.deepEqual(candidates.map(item => item.candidateIndex), [0, 2]);
-      assert.match(candidates[0].validationError, /classification.*target/);
+      assert.match(candidates[0].validationError, /target/);
       assert.match(candidates[1].validationError, /未知人物引用/u);
     } else assert.deepEqual(candidates.map(item => item.candidateIndex), [2]);
     return { output: { results: candidates.map(item => item.candidateIndex === 0
@@ -1385,22 +1385,21 @@ test('recovers malformed provider output in extraction and repair and bills each
   const initialSchema = modelSchemas[0].properties.memories.items;
   const repairSchema = modelSchemas[1].properties.results.items.anyOf
     .find(branch => branch.properties.memories).properties.memories.items;
-  const habitFields = schema => Object.keys(schema.properties.classification.anyOf
-    .find(branch => branch.properties.category.enum.includes('habit')).properties);
   const { sourceRefs, ...repairFields } = repairSchema.properties;
   const { evidence, ...initialFields } = initialSchema.properties;
   assert.deepEqual(new Set(Object.keys(repairFields)), new Set(Object.keys(initialFields)));
-  const classificationFor = (schema, category) => schema.properties.classification.anyOf
-    .find(branch => branch.properties.category.enum.includes(category));
-  assert.equal(Object.hasOwn(classificationFor(initialSchema, 'habit').properties, 'revisionAction'), false);
-  assert.ok(classificationFor(initialSchema, 'event').properties.revisionAction.enum.includes(null));
-  assert.ok(!classificationFor(initialSchema, 'reflection').properties.revisionAction.enum.includes(null));
+  assert.equal(Object.hasOwn(initialSchema.properties, 'classification'), false);
+  assert.equal(Object.hasOwn(repairSchema.properties, 'classification'), false);
+  assert.ok(initialSchema.properties.revisionAction.enum.includes(null));
+  assert.equal(initialSchema.required.includes('revisionAction'), false);
+  assert.equal(initialSchema.required.includes('target'), false);
+  assert.equal(initialSchema.required.includes('key'), false);
   assert.equal(evidence.type, 'array');
   assert.equal(evidence.minItems, 1);
   assert.equal(initialSchema.properties.time.anyOf.find(branch => branch.type === 'string').pattern, '^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
   assert.equal(sourceRefs.type, 'array');
   assert.ok(!Object.hasOwn(repairSchema.properties, 'timeEvidence'));
-  assert.deepEqual(habitFields(repairSchema), habitFields(initialSchema));
+  assert.deepEqual(repairSchema.properties.category.enum, initialSchema.properties.category.enum);
   const [repair, retried] = requests.slice(1).map(request => JSON.parse(request.messages[1].content).candidates[0]);
   assert.deepEqual(repair.draft, { rebuildFromEvidence: true });
   assert.match(repair.validationError, /不是有效 JSON/u);
@@ -1420,8 +1419,8 @@ test('stores all drafts when one unclosed classification moved record fields int
   appendCompanionEvents({ repository, agentId: AGENT_ID, identity: IDENTITY,
     events: event({ content: { text: contents.join(' ') } }) });
   const [first, second] = extractionModelFixture(contents.map(content => generatedEventCandidate({ content, title: content, sourceRefs: ['M0001'] })));
-  const { classification, sourceRefs, ...fields } = second;
-  const last = '{"classification":' + JSON.stringify(classification).slice(0, -1)
+  const { category, sourceRefs, ...fields } = second;
+  const last = '{"classification":' + JSON.stringify({ category }).slice(0, -1)
     + ',' + JSON.stringify({ ...fields, evidence: sourceRefs }).slice(1);
   const replyContent = '{"memories":[' + JSON.stringify(first) + ',' + last + ']}';
   assert.throws(() => JSON.parse(replyContent), SyntaxError);
@@ -1628,7 +1627,7 @@ test('an incomplete repair response cannot replace the latest split draft or its
   let calls = 0;
   const generated = await generateCompanionEventBatch({ identity: IDENTITY,
     events: [event({ content: { text: 'We completed the design and confirmed the scope.' } })], generator: async request => {
-      if (++calls === 1) return { output: { memories: [{ ...memories[0], classification: { category: 'invalid' } }] } };
+      if (++calls === 1) return { output: { memories: [{ ...memories[0], category: 'invalid' }] } };
       if (calls === 2) return { output: { results: [{ candidateIndex: 0, status: 'repaired',
         memories: [memories[0], { ...memories[1], unexpectedRepairField: true }] }] } };
       if (calls === 3) return { output: { results: [{ candidateIndex: 0, status: 'repaired' }] } };
@@ -1646,21 +1645,21 @@ test('an incomplete repair response cannot replace the latest split draft or its
 
 test('repairs each invalid candidate against its own family contract and reports complete recovery', async () => {
   const valid = generatedEventCandidate({ sourceRefs: ['M0001'] });
-  const belief = generatedEventCandidate({ kind: 'belief_state', stateFamily: 'belief', stateLabel: '阅读能提神',
-    subjectRole: 'user', subjectName: 'User', canonicalKey: 'reading', stateTarget: { objectRole: 'world', objectName: '阅读' }, sourceRefs: ['M0001'] });
+  const affective = generatedEventCandidate({ kind: 'belief_state', stateFamily: 'affective_association', stateLabel: '阅读让人放松',
+    subjectRole: 'user', subjectName: 'User', canonicalKey: 'reading', stateTarget: { triggerRole: 'world', triggerName: '阅读' }, sourceRefs: ['M0001'] });
   const goal = generatedEventCandidate({ kind: 'plan', stateFamily: 'goal', stateLabel: '阅读计划',
     subjectRole: 'user', subjectName: 'User', canonicalKey: 'reading-plan', sourceRefs: ['M0001'] });
   let calls = 0;
   const generated = await generateCompanionEventBatch({ events: [event()], identity: IDENTITY,
     generator: async request => {
       if (++calls === 1) return { output: extractionModelFixture({ memories: [valid,
-        { ...belief, stateTarget: undefined }, { ...goal, kind: 'belief_state' }] }), usage: {} };
+        { ...affective, stateTarget: undefined }, { ...goal, kind: 'belief_state' }] }), usage: {} };
       const input = JSON.parse(request.input);
       assert.equal(input.candidates.length, 2);
       assert.deepEqual(input.candidates.map(item => item.candidateIndex), [1, 2]);
       assert.match(input.candidates[0].validationError, /target/u);
-      assert.match(input.candidates[1].validationError, /classification.category 无效/u);
-      return { output: extractionModelFixture({ results: [belief, goal].map((memory, index) => ({ candidateIndex: index + 1, status: "repaired", memories: [memory] })) }), usage: {} };
+      assert.match(input.candidates[1].validationError, /\.category 无效/u);
+      return { output: extractionModelFixture({ results: [affective, goal].map((memory, index) => ({ candidateIndex: index + 1, status: "repaired", memories: [memory] })) }), usage: {} };
     } });
   assert.equal(calls, 2);
   assert.equal(generated.generation.output.memories.length, 3);
@@ -1711,7 +1710,7 @@ test('a non-state fact classification error is repaired before asking for a stat
   })], identity: IDENTITY, generator: async request => {
     if (++calls === 1) return { output: extractionModelFixture({ memories: [invalid] }) };
     const input = JSON.parse(request.input);
-    assert.match(input.candidates[0].validationError, /classification\.category/u);
+    assert.match(input.candidates[0].validationError, /\.category/u);
     assert.doesNotMatch(input.candidates[0].validationError, /canonicalKey/u);
     return { output: extractionModelFixture({ results: [{ candidateIndex: 0, status: "repaired", memories: [corrected] }] }) };
   } });
@@ -2278,7 +2277,7 @@ test('ordinary extraction and its repair drop input context that has become unav
       if (requests.length === 1) {
         repository.setMemoryDeleted({ agentId: AGENT_ID, memoryId: utterance(reply) });
         reviseCompanionEvent({ ...scope, targetEventId: guidance.eventId, action: 'retract' });
-        return { output: { memories: [{ ...candidate, classification: { category: 'invalid' } }] } };
+        return { output: { memories: [{ ...candidate, category: 'invalid' }] } };
       }
       return { output: { results: [{ candidateIndex: 0, status: 'repaired', memories: [candidate] }] } };
     } });
@@ -3086,7 +3085,7 @@ for (const planned of [true, false]) test(`all eight failed drafts reach repair 
   const result = await withUsageRecorder(charge => charges.push(charge), () => processPendingCompanionEvents({
     repository, agentId: AGENT_ID, identity: IDENTITY, generator, usageLedgerPath: path.join(os.tmpdir(), 'unused-eight-repairs.jsonl'),
   }));
-  assert.deepEqual(sizes, planned ? [2, 2, 2, 2, 2, 2] : [8, 4, 4, 2, 2, 2, 2, 2, 2]);
+  assert.deepEqual(sizes, planned ? [2, 2, 2, 2, 2, 2] : [8, 4, 2, 6, 3, 1, 5, 2, 3, 1, 2, 2, 2]);
   assert.equal(new Set(charges.map(charge => charge.requestId)).size, sizes.length);
   assert.equal(charges.length, sizes.length);
   assert.equal(result.generationDiagnostics.unresolvedCandidateCount, 0);
@@ -3634,7 +3633,7 @@ for (const mode of ['complete-table', 'used-entities-only', 'later-retry']) test
     archiveWindows: [{ id: 'france', coreEventIds: ['event-1'] }, { id: 'texas', coreEventIds: ['event-2'] }],
     generator: async request => {
       if (++calls === 1) return { output: { entities, memories: [{ ...base, entityRefs: ['E1'] },
-        { ...second, classification: { category: 'invalid' } }] } };
+        { ...second, category: 'invalid' }] } };
       const input = JSON.parse(request.input);
       assert.deepEqual(input.entities, [entities[0]]);
       assert.deepEqual(input.candidates[0].draft.entities, [entities[1]]);
@@ -3671,7 +3670,7 @@ test('partial repair retains newly declared entity references for remaining cand
   let calls = 0, continuationRefs;
   const generated = await generateCompanionEventBatch({ identity: IDENTITY, events: [event({ content: { text: first.content + ' ' + second.content } })],
     generator: async request => {
-      if (++calls === 1) return { output: { memories: [first, second].map(row => ({ ...row, classification: { category: 'invalid' } })) } };
+      if (++calls === 1) return { output: { memories: [first, second].map(row => ({ ...row, category: 'invalid' })) } };
       if (calls === 2) return { output: { entities: [{ ref: 'E1', kind: 'place', name: 'Paris', aliases: ['Paris France'] }],
         results: [{ candidateIndex: 0, status: 'repaired', memories: [{ ...first, entityRefs: ['E1'] }] },
           { candidateIndex: 1, status: 'pending', reason: 'The second location remains to be checked.' }] } };
@@ -3729,7 +3728,7 @@ test('repair preserves accepted entity types and keeps earlier successful memori
   let calls = 0, finalInput;
   const generated = await generateCompanionEventBatch({ identity: IDENTITY, events: [event({ content: { text: first.content + ' ' + second.content } })],
     generator: async request => {
-      if (++calls === 1) return { output: { memories: [first, second].map(memory => ({ ...memory, classification: { category: 'invalid' } })) } };
+      if (++calls === 1) return { output: { memories: [first, second].map(memory => ({ ...memory, category: 'invalid' })) } };
       if (calls === 2) return { output: { entities: [paris], results: [
         { candidateIndex: 0, status: 'repaired', memories: [{ ...first, entityRefs: ['E1'] }] },
         { candidateIndex: 1, status: 'pending', reason: 'Check the person.' }] } };
@@ -3785,4 +3784,513 @@ test('repair isolates an attempt to rename an established entity and stores inde
   assert.deepEqual(entities.map(entity => entity.canonical_name), ['Mira', 'Noah']);
   assert.notEqual(entities[0].id, entities[1].id);
   assert.deepEqual(entities[0].aliases, []);
+});
+
+test('evidence-only repairDraftForModel and resumeSavedDrafts handle both flat and legacy classification drafts', async () => {
+  const messages = [{ id: 'm1', memoryRef: 'M0001', role: 'user', speaker: 'User', timestamp: '2026-08-04T09:00:00Z', text: 'Rain makes me calm.' }];
+  const baseMemory = {
+    title: 'Rain calm', content: 'Rain makes ⟦P2⟧ calm.', subject: { ref: 'P2' }, actors: [],
+    reality: 'real', evidenceMode: 'explicit', temporalState: 'current', revisionAction: null,
+    time: null, confidence: 0.9, importance: 0.5, sourceRefs: ['M9999'],
+  };
+  const flatDraft = { ...baseMemory, category: 'affective_association', key: 'rain', label: 'Rain calm', target: { world: 'rain' } };
+  const legacyDraft = { ...baseMemory, classification: { category: 'affective_association', key: 'rain', label: 'Rain calm', target: { trigger: { world: 'rain' } } } };
+
+  for (const [draftMemory, resumeSavedDrafts] of [[flatDraft, false], [legacyDraft, true]]) {
+    let seenDraft;
+    const repaired = await repairExtractionCandidates({
+      resumeSavedDrafts,
+      state: {
+        messages,
+        participants: [
+          { actorRole: 'agent', actorKey: AGENT_ID, name: 'Companion', aliases: [] },
+          { actorRole: 'user', actorKey: 'user', name: 'User', aliases: [] },
+        ],
+        candidates: [{ index: 0, repairField: 'sourceRefs', evidenceSourceRefs: ['M0001'],
+          reason: 'sourceRefs cites unavailable messages: M9999.', draft: { memories: [draftMemory] } }],
+      },
+      generator: async request => {
+        seenDraft = JSON.parse(request.input).candidates[0].draft.memories[0];
+        return { output: { results: [{ candidateIndex: 0, status: 'repaired', sourceRefs: ['M0001'] }] } };
+      },
+    });
+    assert.equal(seenDraft.category, 'affective_association');
+    assert.equal(Object.hasOwn(seenDraft, 'classification'), false);
+    assert.equal(repaired.memories.length, 1);
+    assert.deepEqual(repaired.memories[0].stateTarget, { triggerRole: 'world', triggerName: 'rain', triggerKey: '', triggerIdentityStatus: 'scope' });
+  }
+
+  let generatorCalls = 0;
+  const resumed = await repairExtractionCandidates({
+    resumeSavedDrafts: true,
+    state: {
+      messages,
+      participants: [
+        { actorRole: 'agent', actorKey: AGENT_ID, name: 'Companion', aliases: [] },
+        { actorRole: 'user', actorKey: 'user', name: 'User', aliases: [] },
+      ],
+      candidates: [{ index: 0, evidenceSourceRefs: ['M0001'], reason: 'legacy draft',
+        draft: { memories: [{ ...legacyDraft, sourceRefs: ['M0001'] }] } }],
+    },
+    generator: async () => { generatorCalls++; return { output: { results: [] } }; },
+  });
+  assert.equal(generatorCalls, 0);
+  assert.equal(resumed.memories.length, 1);
+  assert.deepEqual(resumed.memories[0].stateTarget, { triggerRole: 'world', triggerName: 'rain', triggerKey: '', triggerIdentityStatus: 'scope' });
+});
+
+test('repairExtractionCandidates recovers candidates when repair-v5 echoes type:json_object and nests entities inside results[i]', async () => {
+  const messages = [{
+    id: 'm1', memoryRef: 'M0001', role: 'user', speaker: 'User',
+    timestamp: '2026-08-04T09:00:00Z', text: '今天在楼下遇到扫地阿姨，她夸我家猫很可爱。',
+  }];
+  const brokenDraft = {
+    category: 'event', title: '扫地阿姨夸猫', content: '扫地阿姨夸⟦P2⟧家猫很可爱。',
+    subject: { ref: 'E1' }, actors: [], reality: 'real', evidenceMode: 'explicit',
+    temporalState: 'completed', revisionAction: 'add', time: null,
+    confidence: 0.9, importance: 0.5, sourceRefs: ['M0001'],
+  };
+  let calls = 0;
+  const repaired = await repairExtractionCandidates({
+    state: {
+      messages,
+      participants: [
+        { actorRole: 'agent', actorKey: AGENT_ID, name: 'Companion', aliases: [] },
+        { actorRole: 'user', actorKey: 'user', name: 'User', aliases: [] },
+      ],
+      candidates: [{
+        index: 27, evidenceSourceRefs: ['M0001'],
+        reason: 'E1 缺少实体声明。', draft: { memories: [brokenDraft] },
+      }],
+    },
+    generator: async () => {
+      calls++;
+      return {
+        output: {
+          type: 'json_object',
+          results: [{
+            candidateIndex: 27,
+            status: 'repaired',
+            entities: [{ ref: 'E1', kind: 'person', name: '扫地阿姨', aliases: [], evidence: { sourceRef: 'M0001', quote: '扫地阿姨' } }],
+            memories: [brokenDraft],
+          }],
+        },
+      };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(repaired.state, null);
+  assert.equal(repaired.memories.length, 1);
+  assert.equal(repaired.memories[0].subjectName, '扫地阿姨');
+});
+
+test('B06: selectReplyChunk waits instead of skipping an earlier processing chunk in the same session', async t => {
+  const { database, repository } = repositoryFixture();
+  t.after(() => database.close());
+  const scope = { hostId: 'codex', sessionId: 'chunk-order-session' };
+  const mkEvent = (id, role, text, occurredAt) => ({
+    protocolVersion: 1,
+    eventId: id,
+    spaceId: AGENT_ID,
+    eventType: 'conversation.turn',
+    occurredAt,
+    knownAt: occurredAt,
+    recordedAt: occurredAt,
+    actor: role === 'user'
+      ? { id: IDENTITY.primaryUserId, role: 'user', name: IDENTITY.primaryUserName }
+      : { id: IDENTITY.companionId, role: 'companion', name: IDENTITY.companionName },
+    content: { text },
+    source: { kind: 'chat-host', locator: `host://codex/${id}` },
+    metadata: { host: { id: scope.hostId, sessionId: scope.sessionId, turnId: id.slice(0, 6), role } },
+  });
+  appendCompanionEvents({
+    repository,
+    agentId: AGENT_ID,
+    events: [
+      mkEvent('turn-1-u', 'user', '第一轮消息。', '2026-08-05T01:00:00.000Z'),
+      mkEvent('turn-1-a', 'companion', '第一轮回复。', '2026-08-05T01:00:01.000Z'),
+      mkEvent('turn-2-u', 'user', '第二轮消息。', '2026-08-05T01:01:00.000Z'),
+      mkEvent('turn-2-a', 'companion', '第二轮回复。', '2026-08-05T01:01:01.000Z'),
+    ],
+  });
+  // Claim turn-1 as processing (simulating another in-flight worker).
+  const firstClaim = repository.claimPendingInputEvents(AGENT_ID, {
+    maximumEvents: 2,
+    leaseSeconds: 600,
+    createdAt: '2026-08-05T01:02:00.000Z',
+  });
+  assert.equal(firstClaim.events.length, 2);
+
+  let generatorCalled = false;
+  const second = await processPendingCompanionEvents({
+    repository,
+    agentId: AGENT_ID,
+    identity: IDENTITY,
+    chunkPolicy: { ...scope, maximumCoreMessages: 2, flush: true },
+    generator: async () => { generatorCalled = true; return { output: { memories: [] } }; },
+    now: '2026-08-05T01:02:05.000Z',
+  });
+  assert.equal(generatorCalled, false);
+  assert.equal(second.status, 'waiting');
+  assert.equal(second.reason, 'processing-preceding-events');
+  assert.equal(second.eventsProcessed, 0);
+});
+
+test('B08: extraction repair receives intact title, content, and offending ⟦P99⟧ token when initial draft has unassigned person ref', async t => {
+  const { database, repository } = repositoryFixture();
+  t.after(() => database.close());
+  const events = [
+    event({
+      id: 'evt-b08-1',
+      external_id: 'evt-b08-1',
+      occurred_at: '2026-08-05T09:00:00.000Z',
+      known_at: '2026-08-05T09:00:00.000Z',
+      content: { text: '小陈刚发消息说周三的项目会改到周四下午三点。' },
+    }),
+  ];
+  let repairSeenMemory = null;
+  let userRef = 'P2';
+  let calls = 0;
+  const result = await generateCompanionEventBatch({
+    events,
+    identity: { ...IDENTITY, agentId: AGENT_ID, personRepository: repository },
+    generator: async request => {
+      calls += 1;
+      if (calls === 1) {
+        const model = request.extractionContext.personModel;
+        const user = request.extractionContext.participants.find(p => p.actorRole === 'user');
+        userRef = model.reference(user);
+        return {
+          output: {
+            memories: [{
+              category: 'event',
+              title: `⟦${userRef}⟧转述⟦P99⟧改期通知`,
+              content: `⟦${userRef}⟧说⟦P99⟧把周三的项目会改到了周四下午三点。`,
+              subject: { ref: userRef },
+              actors: [],
+              reality: 'real',
+              evidenceMode: 'explicit',
+              temporalState: 'planned',
+              revisionAction: 'add',
+              time: null,
+              confidence: 0.9,
+              importance: 0.7,
+              sourceRefs: ['M0001'],
+            }],
+          },
+        };
+      }
+      const payload = JSON.parse(request.input);
+      repairSeenMemory = payload.candidates[0].draft.memories[0];
+      return {
+        output: {
+          entities: [{ ref: 'E1', kind: 'person', name: '小陈', aliases: [], evidence: { sourceRef: 'M0001', quote: '小陈' } }],
+          results: [{
+            candidateIndex: 0,
+            status: 'repaired',
+            memories: [{
+              category: 'event',
+              title: `⟦${userRef}⟧转述⟦E1⟧改期通知`,
+              content: `⟦${userRef}⟧说⟦E1⟧把周三的项目会改到了周四下午三点。`,
+              subject: { ref: userRef },
+              actors: [{ role: 'participant', person: { ref: 'E1' }, confidence: 0.9 }],
+              entityRefs: ['E1'],
+              reality: 'real',
+              evidenceMode: 'explicit',
+              temporalState: 'planned',
+              revisionAction: 'add',
+              time: null,
+              confidence: 0.9,
+              importance: 0.7,
+              sourceRefs: ['M0001'],
+            }],
+          }],
+        },
+      };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.ok(repairSeenMemory, 'repair request should be issued');
+  assert.equal(repairSeenMemory.title, `⟦${userRef}⟧转述⟦P99⟧改期通知`);
+  assert.equal(repairSeenMemory.content, `⟦${userRef}⟧说⟦P99⟧把周三的项目会改到了周四下午三点。`);
+  assert.equal(result.generation.output.memories.length, 1);
+  assert.match(result.generation.output.memories[0].content, /小陈.*周四下午三点/u);
+});
+
+test('B11: archive failure rawEvidenceFallback preserves non-Shanghai timeZone', async t => {
+  const tz = 'America/Los_Angeles';
+  const occurredAt = '2026-08-05T02:30:00.000Z';
+  const mkTurn = id => ({
+    protocolVersion: 1,
+    eventId: id,
+    spaceId: AGENT_ID,
+    eventType: 'conversation.turn',
+    occurredAt,
+    knownAt: occurredAt,
+    recordedAt: occurredAt,
+    actor: { id: IDENTITY.primaryUserId, role: 'user', name: IDENTITY.primaryUserName },
+    content: { text: '今晚九点半去机场接人。' },
+    source: { kind: 'chat-host', locator: `host://b11/${id}` },
+    metadata: {},
+  });
+
+  // Reference 1: generation-stage exhaustion fallback (already forwards timeZone).
+  const genFixture = repositoryFixture();
+  t.after(() => genFixture.database.close());
+  appendCompanionEvents({ repository: genFixture.repository, agentId: AGENT_ID, events: [mkTurn('b11-gen')] });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(() => processPendingCompanionEvents({
+      repository: genFixture.repository,
+      agentId: AGENT_ID,
+      identity: IDENTITY,
+      timeZone: tz,
+      generator: async () => { throw new Error('generation failed'); },
+      now: occurredAt,
+    }), /generation failed/u);
+  }
+  const genFallback = await processPendingCompanionEvents({
+    repository: genFixture.repository,
+    agentId: AGENT_ID,
+    identity: IDENTITY,
+    timeZone: tz,
+    generator: async () => { throw new Error('generation failed'); },
+    now: occurredAt,
+  });
+  assert.equal(genFallback.generationDiagnostics.degraded, true);
+  const genFallbackPromptChars = genFallback.promptCharacters;
+
+  // Compare against Asia/Shanghai fallback prompt length for the same UTC timestamp.
+  const shanghaiBatch = await generateCompanionEventBatch({
+    events: genFixture.repository.listInputEvents(AGENT_ID, { statuses: ['archived'], limit: 10 }).items,
+    identity: { ...IDENTITY, agentId: AGENT_ID, personRepository: genFixture.repository },
+    memoriesOverride: [],
+    timeZone: 'Asia/Shanghai',
+  });
+  const shanghaiFallbackPromptChars = shanghaiBatch.input.length;
+  assert.notEqual(genFallbackPromptChars, shanghaiFallbackPromptChars);
+
+  // Test target: archive-stage exhaustion fallback must also forward timeZone.
+  const archFixture = repositoryFixture();
+  t.after(() => archFixture.database.close());
+  appendCompanionEvents({ repository: archFixture.repository, agentId: AGENT_ID, events: [mkTurn('b11-arch')] });
+  const originalUpsertMemory = archFixture.repository.upsertMemory.bind(archFixture.repository);
+  archFixture.repository.upsertMemory = input => {
+    if (input.kind !== 'utterance') throw new Error('simulated archive failure');
+    return originalUpsertMemory(input);
+  };
+  const eventMemory = {
+    category: 'event',
+    title: '去机场接人',
+    content: '⟦P2⟧今晚九点半去机场接人。',
+    subject: { ref: 'P2' },
+    actors: [],
+    reality: 'real',
+    evidenceMode: 'explicit',
+    temporalState: 'planned',
+    revisionAction: 'add',
+    time: null,
+    confidence: 0.9,
+    importance: 0.6,
+    sourceRefs: ['M0001'],
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(() => processPendingCompanionEvents({
+      repository: archFixture.repository,
+      agentId: AGENT_ID,
+      identity: IDENTITY,
+      timeZone: tz,
+      memoriesOverride: [eventMemory],
+      now: occurredAt,
+    }), /simulated archive failure/u);
+  }
+  const archFallback = await processPendingCompanionEvents({
+    repository: archFixture.repository,
+    agentId: AGENT_ID,
+    identity: IDENTITY,
+    timeZone: tz,
+    memoriesOverride: [eventMemory],
+    now: occurredAt,
+  });
+  assert.equal(archFallback.status, 'processed');
+  assert.equal(archFallback.generationDiagnostics.degraded, true);
+  assert.equal(archFallback.messagesArchived, 1);
+  assert.equal(archFallback.promptCharacters, genFallbackPromptChars);
+  assert.notEqual(archFallback.promptCharacters, shanghaiFallbackPromptChars);
+});
+
+test('truncated initial extraction throws MAX_TOKENS and auto-splits the batch in half', async t => {
+  const { database, repository } = repositoryFixture();
+  t.after(() => database.close());
+  const texts = ['独立长信0', '独立长信1', '独立长信2', '独立长信3'];
+  appendCompanionEvents({
+    repository,
+    agentId: AGENT_ID,
+    identity: IDENTITY,
+    events: texts.map((text, index) => event({
+      eventId: `trunc-empty-${index}`,
+      occurredAt: `2026-08-04T03:0${index}:00.000Z`,
+      content: { text },
+    })),
+  });
+
+  // Direct call: outputTruncated must throw MAX_TOKENS retaining receipt fields and never set allowPartialOutput.
+  const pendingEvents = repository.listInputEvents(AGENT_ID, { statuses: ['pending'], limit: 10 }).items;
+  await assert.rejects(
+    generateCompanionEventBatch({
+      events: pendingEvents,
+      identity: { ...IDENTITY, agentId: AGENT_ID, personRepository: repository },
+      generator: async request => {
+        assert.equal(Object.hasOwn(request, 'allowPartialOutput'), false);
+        return {
+          output: { entities: [{ ref: 'E1', kind: 'place', name: '旧书店', aliases: [] }] },
+          usage: { prompt_tokens: 120, completion_tokens: 400 },
+          model: 'fixture-model',
+          requestId: 'trunc-zero-req',
+          durationMs: 321,
+          metadata: { provider: 'fixture', outputTruncated: true },
+        };
+      },
+    }),
+    error => error.code === 'MAX_TOKENS'
+      && error.requestId === 'trunc-zero-req'
+      && error.model === 'fixture-model'
+      && error.durationMs === 321
+      && error.usage?.completion_tokens === 400
+      && error.metadata?.outputTruncated === true,
+  );
+
+  // End-to-end through createOpenAiCompatibleStructuredGenerator + processPendingCompanionEvents:
+  // a 4-message batch truncated right after entities must trigger MAX_TOKENS -> 2+2 half-split.
+  const batchSizes = [];
+  const generator = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://example.test/v1', model: 'fixture', apiKey: 'secret' },
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      const userContent = payload.messages[1].content;
+      const sources = [...userContent.matchAll(/^\[(M\d{4})\].*?(独立长信\d)/gmu)];
+      batchSizes.push(sources.length);
+      if (sources.length > 2) {
+        const entitiesOnlyTruncated = '{"entities":[{"ref":"E1","kind":"place","name":"旧书店","aliases":[]}],"memories":[{"category":"event","title":"cut';
+        return Response.json({
+          id: 'trunc-entities-only',
+          model: 'fixture',
+          usage: { prompt_tokens: 150, completion_tokens: 800 },
+          choices: [{ finish_reason: 'length', message: { content: entitiesOnlyTruncated } }],
+        });
+      }
+      const memories = extractionModelFixture(sources.map(([, ref, text]) => generatedEventCandidate({
+        title: text,
+        content: text,
+        subjectRole: 'user',
+        subjectName: 'User',
+        actorRoles: [{ role: 'experiencer', actorRole: 'user', actorName: 'User', confidence: 1 }],
+        sourceRefs: [ref],
+      })));
+      return Response.json({
+        id: `split-ok-${batchSizes.length}`,
+        model: 'fixture',
+        usage: { prompt_tokens: 80, completion_tokens: 120 },
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ memories }) } }],
+      });
+    },
+  });
+
+  for (let pass = 0; pass < 2; pass++) {
+    const result = await processPendingCompanionEvents({
+      repository,
+      agentId: AGENT_ID,
+      identity: IDENTITY,
+      generator,
+      now: new Date(`2026-08-04T03:1${pass}:00.000Z`),
+    });
+    assert.equal(result.status, 'processed');
+    assert.equal(result.generationDiagnostics.degraded, false);
+  }
+  assert.deepEqual(batchSizes, [4, 2, 2]);
+  assert.equal(repository.listInputEvents(AGENT_ID, { statuses: ['archived'] }).total, 4);
+  assert.equal(repository.listMaintenanceTasks(AGENT_ID, { taskTypes: ['long-term-extraction'] }).length, 0);
+  const stored = repository.listMemories(AGENT_ID, { kinds: ['event'], limit: 20 }).items.map(item => item.content).sort();
+  assert.deepEqual(stored, texts);
+});
+
+test('initial extraction omitting evidenceMode defaults to explicit end-to-end with zero repair-v5 calls', async t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+
+  appendCompanionEvents({
+    repository,
+    agentId: AGENT_ID,
+    identity: IDENTITY,
+    events: [
+      event({
+        eventId: 'omit-em-1',
+        occurredAt: '2026-08-04T04:00:00.000Z',
+        content: { text: '今天和朋友去了博物馆，顺便买了展册。' },
+      }),
+    ],
+  });
+
+  const seenSchemas = [];
+  const generator = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: 'https://example.test/v1', model: 'fixture', apiKey: 'secret' },
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      seenSchemas.push(payload.messages[0].content.includes('validationError')
+        ? 'long-term-memory-extraction-repair-v5'
+        : 'long-term-memory-extraction-v4');
+      return Response.json({
+        id: 'omit-em-ok',
+        model: 'fixture',
+        usage: { prompt_tokens: 90, completion_tokens: 60 },
+        choices: [{
+          finish_reason: 'stop',
+          message: {
+            content: JSON.stringify({
+              memories: [
+                {
+                  category: 'event',
+                  subject: { ref: 'P2' },
+                  evidence: ['M0001'],
+                  title: '参观博物馆',
+                  content: '⟦P2⟧去了博物馆并买了展册。',
+                  temporalState: 'completed',
+                  confidence: 0.9,
+                  importance: 0.6,
+                },
+                {
+                  category: 'event',
+                  subject: { ref: 'P2' },
+                  evidence: ['M0001'],
+                  title: '购买展册',
+                  content: '⟦P2⟧在博物馆买了展册。',
+                  evidenceMode: null,
+                  temporalState: 'completed',
+                  confidence: 0.85,
+                  importance: 0.5,
+                },
+              ],
+            }),
+          },
+        }],
+      });
+    },
+  });
+
+  const result = await processPendingCompanionEvents({
+    repository,
+    agentId: AGENT_ID,
+    identity: IDENTITY,
+    generator,
+    now: new Date('2026-08-04T04:05:00.000Z'),
+  });
+  assert.equal(result.status, 'processed');
+  assert.deepEqual(seenSchemas, ['long-term-memory-extraction-v4']);
+  assert.equal(result.generationDiagnostics.degraded, false);
+  assert.equal(result.generationDiagnostics.repaired, false);
+  assert.equal(result.generationDiagnostics.repairAttempts, 0);
+  assert.equal(result.memoriesStored, 2);
+  const stored = repository.listMemories(AGENT_ID, { kinds: ['event'], limit: 10 }).items;
+  assert.equal(stored.length, 2);
+  assert.ok(stored.every(memory => memory.evidence_mode === 'explicit'));
 });

@@ -6,6 +6,8 @@ import { MemoryRepository, openMemoryDatabase, proposeMemoryRelation } from '@su
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
 import { createMemorySearchSession } from '../../service/src/search-session.mjs';
 import { closeRetrievalWorker, retrieveMemories } from '../src/index.mjs';
+import { createEvidencePacker } from '../src/evidence-folding.mjs';
+import { prepareLexicalQuery } from '../src/query.mjs';
 
 const agentId = 'fold-recall';
 const reportedAt = '2026-07-03T08:00:00Z';
@@ -29,7 +31,7 @@ function fixture(t) {
   return { repository, source, add, search };
 }
 
-test('complete quotations replace the derived body and keep the event week and applied explanation in recall', async t => {
+test('distilled memories stay ahead of same-source quotations and search sessions paginate long records', async t => {
   const { repository, source, add, search } = fixture(t);
   const first = 'Robin said the riverside cleanup drew volunteers after the flood.';
   const second = 'The riverside cleanup happened the week before my trip. '
@@ -53,15 +55,12 @@ test('complete quotations replace the derived body and keep the event week and a
   const world = { id: story.worldId, frame: story.worldFrame };
   const options = { maximumContextMemories: 3, minimumChainPathScore: 0.99 };
   const result = await search(query, { world, options });
-  assert.deepEqual(new Set(result.records.map(record => record.memoryId)), new Set(['first-quote', 'dated-quote']));
-  assert.ok(result.context.includes(first));
-  assert.ok(result.context.includes(second));
-  assert.doesNotMatch(result.context, /began the week after the storm/u);
-  const dated = result.records.find(record => record.memoryId === 'dated-quote');
-  assert.match(dated.text, /\[Fictional\] Riverside cleanup \[Event week: 2026-06-22 to 2026-06-28\]/u);
-  assert.match(dated.text, /Source message date: 2026-07-03/u);
-  assert.match(dated.text, /Reason for the decision \(Volunteer response\): Robin organized/u);
-  assert.doesNotMatch(result.records.find(record => record.memoryId === 'first-quote').text, /Event week/u);
+  assert.deepEqual(new Set(result.records.map(record => record.memoryId)), new Set(['cleanup']));
+  assert.match(result.context, /began the week after the storm/u);
+  const cleanupRecord = result.records.find(record => record.memoryId === 'cleanup');
+  assert.match(cleanupRecord.text, /\[Event week: 2026-06-22 to 2026-06-28\]/u);
+  assert.match(cleanupRecord.text, /Source message date: 2026-07-03/u);
+  assert.match(cleanupRecord.text, /Reason for the decision \(Volunteer response\): Robin organized/u);
   const anchored = await search(query, { world, options, anchorMemoryIds: ['cleanup'] });
   assert.ok(anchored.records.some(record => record.memoryId === 'cleanup'));
 
@@ -72,15 +71,16 @@ test('complete quotations replace the derived body and keep the event week and a
     maximumContextMemories: 3 });
   t.after(() => session.close());
   const model = await session.execute({ query });
-  assert.deepEqual(new Set(model.memoryIds), new Set(['first-quote', 'dated-quote']));
-  assert.match(model.text, /Robin organized[\s\S]*brass compass/u);
+  assert.deepEqual(new Set(model.memoryIds), new Set(['cleanup']));
+  assert.match(session.decodeReply(model.text), /Robin organized/u);
   assert.match(model.text, /Event week: 2026-06-22 to 2026-06-28/u);
 
   const paged = createMemorySearchSession({ memory, language: 'en', maximumSearches: Infinity,
-    maximumContextMemories: 3, maximumContextChars: 750 });
+    maximumContextMemories: 3, maximumContextChars: 750,
+    searchOptions: { options: { excludedMemoryIds: ['cleanup', 'flood'] } } });
   t.after(() => paged.close());
   const page = await paged.execute({ query });
-  assert.ok(page.memoryIds.includes('cleanup'));
+  assert.ok(page.memoryIds.includes('dated-quote'));
   assert.ok(page.text.length <= 750);
   const quotePage = page.records.find(record => record.memoryId === 'dated-quote');
   assert.ok(quotePage.nextOffset > 0);
@@ -100,7 +100,7 @@ test('complete quotations replace the derived body and keep the event week and a
   assert.match(quote, /brass compass/u);
 });
 
-test('an aggregate uses its stored summary inputs and stays when quotations cover only one member', async t => {
+test('an aggregate summary stays in recall alongside quotations without being evicted by raw quotes', async t => {
   const { repository, source, add, search } = fixture(t);
   const first = 'The harbor renewal opened the north walkway.', second = 'The harbor renewal also rebuilt an accessible ramp.';
   const a = source('walkway-source', first), b = source('ramp-source', second);
@@ -120,8 +120,10 @@ test('an aggregate uses its stored summary inputs and stays when quotations cove
   assert.deepEqual(new Set(partial.records.map(record => record.memoryId)), new Set(['walkway', 'summary']));
   assert.match(partial.context, /rebuilt the accessible ramp/u);
   const complete = await recall([]);
-  assert.deepEqual(new Set(complete.records.map(record => record.memoryId)), new Set(['walkway', 'ramp']));
-  assert.ok(complete.context.includes(first) && complete.context.includes(second));
+  assert.ok(complete.records.some(record => record.memoryId === 'summary'));
+  assert.equal(complete.graph.contextSelection.slotQuota.rawCap, 1);
+  assert.equal(complete.graph.contextSelection.slotQuota.selectedRawCount, 1);
+  assert.match(complete.context, /rebuilt the accessible ramp/u);
 });
 
 test('same-world derived subsets share the superset slot and refill with independent evidence', async t => {
@@ -317,4 +319,77 @@ test('identical names attached to distinct people do not establish summary cover
   const references = [...result.text.matchAll(/⟦(P\d+)⟧的包裹送到街角便利店/gu)].map(([, id]) => id);
   assert.equal(new Set(references).size, 2);
   assert.equal(result.text.match(/同名人物/gu)?.length, 2);
+});
+
+test('evidence folding keeps a parent derived record when evicting it would orphan a child mentioning a requested person', async t => {
+  for (const order of [['derived-parent', 'derived-child', 'quote-1', 'quote-2'],
+    ['derived-child', 'derived-parent', 'quote-1', 'quote-2']]) {
+    await t.test(order.join(' -> '), async t => {
+      const { repository, source, add, search } = fixture(t);
+      const { entity: p1 } = repository.ensureActorEntity({
+        agentId, actorRole: 'user', actorKey: 'p1', displayName: 'Lin',
+      });
+      const { entity: p2 } = repository.ensureActorEntity({
+        agentId, actorRole: 'agent', actorKey: 'p2', displayName: 'Suzu',
+      });
+      const s1Text = 'He inspected the lighthouse lantern.';
+      const s2Text = 'I replaced the cracked lantern lens.';
+      const s1 = source('s1', s1Text);
+      const s2 = source('s2', s2Text);
+      const childBody = {
+        text: 'Lin inspected the lighthouse lantern.',
+        personSpans: [{ start_utf16: 0, end_utf16: 3, entity_id: p1.id }],
+      };
+      const parentBody = {
+        text: 'Lin inspected the lighthouse lantern. Lin replaced the cracked lantern lens.',
+        personSpans: [
+          { start_utf16: 0, end_utf16: 3, entity_id: p1.id },
+          { start_utf16: 38, end_utf16: 41, entity_id: p1.id },
+        ],
+      };
+      add('quote-1', s1Text, [s1], {
+        kind: 'utterance', subjectRole: 'agent', subjectKey: 'p2', metadata: { speaker: 'Suzu' },
+      });
+      add('quote-2', s2Text, [s2], {
+        kind: 'utterance', subjectRole: 'user', subjectKey: 'p1', metadata: { speaker: 'Lin' },
+      });
+      add('derived-child', childBody, [s1], {
+        title: 'Lighthouse lantern', eventDate: '2026-06-22', subjectRole: 'user', subjectKey: 'p1',
+      });
+      add('derived-parent', parentBody, [s1, s2], {
+        title: 'Lighthouse lantern repair', subjectRole: 'user', subjectKey: 'p1',
+      });
+
+      const byId = new Map(order.map(id => [id, repository.getMemory(id)]));
+      const speakerEntity = node => node.subject_key === 'p1' ? p1.id : node.subject_key === 'p2' ? p2.id : null;
+      const pack = createEvidencePacker({
+        repository,
+        database: repository.database,
+        agentId,
+        eligibleMemoryIds: new Set(order),
+        relationsFor: () => [],
+        protectedIds: new Set(),
+        maximum: 4,
+        requestedPeople: new Set([p1.id]),
+        speakerEntity,
+        actorNames: new Map([['p1', 'Lin'], ['p2', 'Suzu']]),
+        preparedQuery: prepareLexicalQuery('Lin lighthouse lantern'),
+        scoreLexical: () => ({ exactPhrase: false }),
+      });
+      const packed = pack(order.map(id => byId.get(id)));
+      const keptIds = new Set(packed.nodes.map(node => node.id));
+      assert.ok(keptIds.has('derived-parent'));
+      assert.ok(keptIds.has('quote-1') && keptIds.has('quote-2'));
+      assert.deepEqual(packed.folded.map(({ node, recipientId }) => ({ memoryId: node.id, recipientId })), [
+        { memoryId: 'derived-child', recipientId: 'derived-parent' },
+      ]);
+      for (const item of packed.folded) assert.ok(keptIds.has(item.recipientId));
+
+      const recalled = await search('Lin lighthouse lantern', {
+        options: { maximumContextMemories: 4 },
+      });
+      assert.ok(recalled.records.length > 0);
+      assert.ok(recalled.context.includes('Lin'));
+    });
+  }
 });

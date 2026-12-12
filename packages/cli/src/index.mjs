@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { createMemoryServiceFromConfig } from "@suzu-memory/config";
-import { createMemoryService } from "@suzu-memory/service";
+import { createMemoryService, HIGH_LEVEL_PROPOSAL_TYPES } from "@suzu-memory/service";
 import { runMemoryWorker } from "./worker.mjs";
 
 const BOOLEAN_OPTIONS = new Set([
@@ -172,10 +172,10 @@ export function memoryCliUsage() {
     "  restore-database <backup.db> --confirm-agent <agent-id>",
     "  maintenance-status",
     "  maintenance [--lane embedding|semantic|all] [--no-input-events]",
-    "  worker [--continuous] [--interval-ms <1000-86400000>] [--max-cycles <n>] [maintenance options]",
-    "  reviews [--type <reported-state,structure,relation,ingestion,maintenance-failure>] [--state <pending,accepted,dismissed,revoked>]",
+    "  worker [--once | --continuous] [--interval-ms <1000-86400000>] [--max-cycles <n>] [maintenance options]",
+    `  reviews [--type <${HIGH_LEVEL_PROPOSAL_TYPES.join(",")}>] [--state <pending,accepted,dismissed,revoked>]`,
     "  review <type> <proposal-id>",
-    "  resolve <type> <proposal-id> --action <accept|dismiss> [--reason <text>]",
+    "  resolve <type> <proposal-id> --action <accept|dismiss|revoke> [--reason <text>]",
     "  revoke-relation <proposal-id> [--reason <text>]",
     "  list [--query <text>] [--kind <kind>] [--all]",
     "  get <memory-id>",
@@ -284,7 +284,7 @@ export async function runMemoryCli({
     data = await runMemoryWorker({
       service,
       maintenanceOptions: maintenanceOptions(parsed.options),
-      once: !Boolean(parsed.options.continuous),
+      once: Boolean(parsed.options.once) || !Boolean(parsed.options.continuous),
       intervalMs: numberOption(parsed.options["interval-ms"], "--interval-ms") || 15_000,
       maximumCycles: numberOption(parsed.options["max-cycles"], "--max-cycles") || 0,
     });

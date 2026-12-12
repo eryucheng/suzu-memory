@@ -226,11 +226,11 @@ export const REPORTED_STATE_ACTIONS_BY_FAMILY = Object.freeze({
   habit: values(["create", "reinforce", "narrow_scope", "supersede", "interrupt", "stop", "correct_attribution"]),
   disposition: values(["create", "reinforce", "narrow_scope", "add_scoped_exception", "supersede", "correct_attribution"]),
   value: values(["create", "reinforce", "narrow_scope", "supersede"]),
-  goal: values(["create", "reinforce", "pause", "resume", "progress_update", "complete", "cancel", "supersede"]),
+  goal: values(["create", "reinforce", "pause", "resume", "progress_update", "complete", "cancel", "supersede", "correct_attribution"]),
   capability: values(["create", "reinforce", "narrow_scope", "supersede", "retire"]),
-  relationship: values(["create", "reinforce", "narrow_scope", "supersede", "revoke"]),
+  relationship: values(["create", "reinforce", "narrow_scope", "supersede", "revoke", "correct_attribution"]),
   affective_association: values(["create", "reinforce", "narrow_scope", "supersede", "retire", "correct_attribution"]),
-  self_concept: values(["create", "reinforce", "narrow_scope", "supersede", "correct_attribution"]),
+  self_concept: values(["create", "reinforce", "narrow_scope", "supersede", "retire", "correct_attribution"]),
   condition: values(["create", "reinforce", "narrow_scope", "supersede", "end", "correct_attribution"]),
 });
 

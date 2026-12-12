@@ -1240,7 +1240,7 @@ for (const changed of ['title', 'phase', 'original source']) {
       previous: repository.getMemory(plan.id), time: '2026-08-04T08:00:00Z' }));
     if (changed === 'original source') repository.setMemoryDeleted({ agentId, memoryId: first.draft.evidenceMemoryIds[0] });
     assert.equal(repository.getMemory(topic.result_memory_id).status, 'deleted');
-    assert.ok(pendingSummaryIds(repository, agentId).includes(episode.result_memory_id));
+    assert.deepEqual([repository.getMemory(episode.result_memory_id).status, repository.getStructureProposal(agentId, episode.id).metadata.evidenceSuspended, pendingSummaryIds(repository, agentId)], ['active', 1, []]);
   });
 }
 
@@ -1273,12 +1273,11 @@ for (const originalActive of [true, false]) {
     assert.deepEqual(sources(), surviving.sort());
     assert.equal(repository.getStructureProposal(agentId, topic.id).review_state, originalActive ? 'pending' : 'dismissed');
     assert.equal(repository.getMemory(topic.result_memory_id).status, originalActive ? 'active' : 'deleted');
-    assert.equal(repository.getMemory(episode.result_memory_id).status, 'active');
-    assert.deepEqual(pendingSummaryIds(repository, agentId), originalActive ? [] : [episode.result_memory_id]);
+    assert.deepEqual([repository.getMemory(episode.result_memory_id).status, Boolean(repository.getStructureProposal(agentId, episode.id).metadata.evidenceSuspended), pendingSummaryIds(repository, agentId)], ['active', !originalActive, []]);
   });
 }
 
-test('applying and dismissing a state dispute each retire the dependent topic and refresh the episode', t => {
+test('applying and dismissing a state dispute each retire the dependent topic without enqueuing episode summary refresh', t => {
   const { repository, propose } = pendingGoalFixture(t);
   const agentId = 'agent-test';
   const original = propose({ id: 'visit', content: '我打算周末去看展。' });
@@ -1293,8 +1292,7 @@ test('applying and dismissing a state dispute each retire the dependent topic an
   const assertInvalidated = ({ topic, episode }) => {
     assert.equal(repository.getStructureProposal(agentId, topic.id).review_state, 'dismissed');
     assert.equal(repository.getMemory(topic.result_memory_id).status, 'deleted');
-    assert.equal(repository.getMemory(episode.result_memory_id).status, 'active');
-    assert.equal(pendingSummaryIds(repository, agentId).filter(id => id === episode.result_memory_id).length, 1);
+    assert.deepEqual([repository.getMemory(episode.result_memory_id).status, repository.getStructureProposal(agentId, episode.id).metadata.evidenceSuspended, pendingSummaryIds(repository, agentId)], ['active', 1, []]);
   };
   const initial = publish('小夏计划周末看展。');
   const dispute = propose({ id: 'visit-dispute', action: 'dispute', previous: plan,

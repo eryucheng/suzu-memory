@@ -1,4 +1,4 @@
-import { createPersonTextAccessor, MEMORY_EXPLANATORY_RELATIONS } from '@suzu-memory/core';
+import { MEMORY_EXPLANATORY_RELATIONS, normalizePersonText } from '@suzu-memory/core';
 
 export function minimumRelationStrength(options) {
   const value = Number(options.minimumActivationContribution ?? 0.12);
@@ -51,13 +51,9 @@ export function readRelationContext({ database, agentId, nodes, eligibleMemoryId
     .map(edge => {
       const metadata = JSON.parse(edge.metadata_json);
       const spans = JSON.parse(edge.person_spans);
-      const excerpt = (field, limit) => {
-        const text = String(metadata[field] || '');
-        const end = Array.from(text).slice(0, limit).join('').length;
-        return createPersonTextAccessor({ text, personSpans: spans?.[field] }).page(0, end);
-      };
-      const scope = excerpt('scope', 120);
-      const rationaleValue = excerpt('rationale', 240);
+      const fullText = (field) => normalizePersonText({ text: String(metadata[field] || ''), personSpans: spans?.[field] });
+      const scope = fullText('scope');
+      const rationaleValue = fullText('rationale');
       return { edgeId: edge.id, relation: edge.relation, fromMemoryId: edge.from_memory_id, toMemoryId: edge.to_memory_id,
         rationale: rationaleValue.text,
         scope: scope.text, personSpans: { rationale: rationaleValue.personSpans, scope: scope.personSpans },

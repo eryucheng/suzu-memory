@@ -1,4 +1,5 @@
-import { calendarDateKey, eventCalendarRange, isStatefulMemoryKind, legacyGoalCalendarDate, sourceCalendarTimeKnown } from '@suzu-memory/core';
+import { calendarDateKey, eventCalendarRange, isStatefulMemoryKind, legacyGoalCalendarDate,
+  normalizeCalendarRange, sourceCalendarTimeKnown } from '@suzu-memory/core';
 
 const DAY_MS = 86_400_000;
 const dayNumber = day => Date.parse(`${day}T00:00:00Z`) / DAY_MS;
@@ -31,17 +32,46 @@ export function memoryCalendarRange(node, timeZone) {
   return startDate && endDate > startDate ? { startDate, endDate, precision: 'range', spansRange: true } : null;
 }
 
+export function memoryExpectedCalendarExtent(node, timeZone) {
+  if (!node || node.kind === 'utterance' || !sourceCalendarTimeKnown(node)) return null;
+  const range = normalizeCalendarRange(node.metadata?.expectedTimeRange);
+  if (range) return range;
+  const date = calendarDateKey(node.metadata?.expectedDate || node.metadata?.expectedStart, timeZone);
+  return date ? point(date) : null;
+}
+
 function memoryCalendarExtents(node, timeZone) {
   const range = memoryCalendarRange(node, timeZone);
-  if (range && !isState(node)) return [range];
+  const expected = memoryExpectedCalendarExtent(node, timeZone);
+  const extents = [];
+  const seen = new Set();
+  const push = extent => {
+    if (!extent) return;
+    const key = `${extent.startDate}|${extent.endDate}|${extent.precision || ''}|${Boolean(extent.spansRange)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    extents.push(extent);
+  };
+  if (range && !isState(node)) {
+    push(range);
+    push(expected);
+    return extents;
+  }
+  push(range);
   const date = memoryCalendarDate(node, timeZone);
-  const dates = new Set([date]);
-  if (isState(node)) dates.add(memoryRecordedCalendarDate(node, timeZone));
-  return [...(range ? [range] : []), ...[...dates].filter(Boolean).map(point)];
+  if (date) push(point(date));
+  if (isState(node)) {
+    const recorded = memoryRecordedCalendarDate(node, timeZone);
+    if (recorded) push(point(recorded));
+  }
+  push(expected);
+  return extents;
 }
 
 export function memoryKnownBy(node, cutoff, timeZone) {
-  const date = isState(node) ? memoryRecordedCalendarDate(node, timeZone) : memoryCalendarExtents(node, timeZone)[0]?.endDate;
+  if (isState(node)) return !(memoryRecordedCalendarDate(node, timeZone) > cutoff);
+  const primary = memoryCalendarRange(node, timeZone)?.endDate || memoryCalendarDate(node, timeZone);
+  const date = primary || (memoryExpectedCalendarExtent(node, timeZone) ? memoryRecordedCalendarDate(node, timeZone) : '');
   return !(date > cutoff);
 }
 
@@ -169,6 +199,40 @@ export function temporalOverviewCandidates(nodes, temporal, options) {
     if (['topic', 'reflection'].includes(node.kind)) return [];
     const extent = bestExtent(node, temporal, options.timeZone);
     if (!extent || (temporal.toleranceWindow && !matchingExtent(extent, temporal.toleranceWindow))) return [];
+    return [{ node, score: 1,
+      lexical: { score: 0, overlap: 0, exactPhrase: false, queryTerms: [], matchedTerms: [] },
+      entityScore: 0, similarity: null, admission: 'temporal-overview', routeContributions: {},
+      routeMatches: [{ route: 'temporal', strength: temporal.precision, independentlyAdmissible: true,
+        rawScore: extentAffinity(extent, temporal), normalizedScore: 1, contribution: 1 }],
+    }];
+  });
+  return rankTemporalCandidates(eligible, temporal, { ...options, topicless: true });
+}
+
+const CLOSED_GOAL_PHASES = new Set(['completed', 'cancelled', 'ended', 'retired', 'interrupted']);
+const DUE_REMINDER_KINDS = new Set(['open_loop', 'plan', 'commitment']);
+
+export function temporalDueReminderCandidates(nodes, temporal, options) {
+  const window = temporal?.coreWindow;
+  if (!window) return [];
+  const eligible = nodes.flatMap(node => {
+    if (node.status !== 'active' || ['utterance', 'topic', 'reflection'].includes(node.kind)) return [];
+    if (node.state_family === 'goal' && CLOSED_GOAL_PHASES.has(clean(node.state_phase))) return [];
+    const expected = memoryExpectedCalendarExtent(node, options.timeZone);
+    let extent = expected && matchingExtent(expected, window) ? expected : null;
+    if (!extent && (DUE_REMINDER_KINDS.has(node.kind) || node.state_family === 'goal')) {
+      const range = memoryCalendarRange(node, options.timeZone);
+      if (range && matchingExtent(range, window)) {
+        extent = range;
+      } else {
+        const explicitDate = node.metadata?.sourceTimeKnown === false
+          ? legacyGoalCalendarDate(node)
+          : (calendarDateKey(node.event_date || node.event_start, options.timeZone) || legacyGoalCalendarDate(node));
+        const planned = explicitDate ? point(explicitDate) : null;
+        if (planned && matchingExtent(planned, window)) extent = planned;
+      }
+    }
+    if (!extent) return [];
     return [{ node, score: 1,
       lexical: { score: 0, overlap: 0, exactPhrase: false, queryTerms: [], matchedTerms: [] },
       entityScore: 0, similarity: null, admission: 'temporal-overview', routeContributions: {},

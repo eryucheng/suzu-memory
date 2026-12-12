@@ -20,7 +20,12 @@ import {
   stateEvidenceMayRestore,
 } from './state-evidence-memory.mjs';
 import { createHash, randomUUID } from "node:crypto";
-import { deriveEpisodeBoundary, isValidCalendarDate } from './calendar-time.mjs';
+import { isValidCalendarDate } from './calendar-time.mjs';
+import {
+  expandEpisodeToMemories,
+  listContainerMemberIds,
+  listContainerMembers,
+} from './repository-container-members.mjs';
 import { enqueueMemoryEmbeddingRefresh, withEmbeddingInputMutation } from './embedding-invalidation.mjs';
 import { eventContinuityFingerprint, invalidateEventContinuity } from './event-continuity-policy.mjs';
 import { enqueueStructureSummaryRefresh, finishOrganizationInputMutation } from './organization-invalidation.mjs';
@@ -36,6 +41,7 @@ import { currentEventSourceExecution, executionEventSourceView } from './event-s
 import { isDeepStrictEqual } from 'node:util';
 import { memoryTextFields, writeMemoryPersonSpans } from './person-storage.mjs';
 import { normalizePersonStateDraft, ownsPersonFacts } from './person-facts.mjs';
+import { queueNonHostPersonEntitiesForMemoryChange } from './person-projection.mjs';
 import {
   MEMORY_STATE_FAMILY_STORAGE_VALUES,
   MEMORY_STATE_PHASES,
@@ -61,53 +67,11 @@ import {
   validTimestamp,
   normalizeSource,
   normalizeEdge,
+  normalizeEvidenceSource,
+  normalizeStructureProposal,
+  normalizeRelationProposal,
+  nodeSnapshot,
 } from './repository-shared.mjs';
-
-function normalizeEvidenceSource(row) {
-  if (!row) return null;
-  return {
-    ...normalizeSource(row),
-    source_trust: Number(row.source_trust),
-    evidence_strength: Number(row.evidence_strength),
-    evidenceMetadata: parseJson(row.link_metadata_json, {}),
-  };
-}
-
-function normalizeStructureProposal(row) {
-  if (!row) return null;
-  return {
-    ...row,
-    operation: clean(row.operation) || "create",
-    targetMemoryId: clean(row.target_memory_id),
-    memberIds: parseJson(row.member_ids_json, []),
-    actorRoles: parseJson(row.actor_roles_json, []),
-    confidence: Number(row.confidence),
-    metadata: parseJson(row.metadata_json, {}),
-  };
-}
-
-function normalizeRelationProposal(row, evidence = []) {
-  if (!row) return null;
-  return {
-    ...row,
-    weight: Number(row.weight),
-    confidence: Number(row.confidence),
-    metadata: parseJson(row.metadata_json, {}),
-    evidence: evidence.map((item) => ({
-      ...normalizeSource(item),
-      endpointCoverage: item.endpoint_coverage,
-    })),
-  };
-}
-
-function nodeSnapshot(node) {
-  if (!node) return {};
-  const {
-    metadata_json: _metadataJson,
-    ...snapshot
-  } = node;
-  return snapshot;
-}
 
 export const memoryMethods = {
   upsertMemory({
@@ -504,92 +468,16 @@ export const memoryMethods = {
     });
   },
 
-  expandEpisodeToMemories({ agentId, episodeId, memoryIds = [] }) {
-    const normalizedAgentId = clean(agentId);
-    const episode = this.getMemory(clean(episodeId));
-    if (!normalizedAgentId || !episode || episode.agent_id !== normalizedAgentId) {
-      throw new Error("Episode expansion target must exist for this Agent.");
-    }
-    if (episode.kind !== "episode" || episode.status === "deleted") {
-      throw new Error("Episode expansion target must be a non-deleted episode.");
-    }
-    const members = cleanStringList(memoryIds).map((id) => this.getMemory(id));
-    if (members.some((memory) => !memory || memory.agent_id !== normalizedAgentId)) {
-      throw new Error("Episode expansion members must exist for the same Agent.");
-    }
-    if (members.some((memory) => (
-      memory.status === "deleted"
-      || ["episode", "topic", "topic_or_episode"].includes(memory.kind)
-    ))) {
-      throw new Error("Episode expansion accepts only non-deleted concrete memories.");
-    }
-    if (members.some(memory => !memoryWorldsCompatible(episode, memory, { allowRealSpaces: true }))) {
-      throw new Error("Episode expansion members must share the episode's reality and world scope.");
-    }
-
-    const linked = this.listEpisodeMembers({ agentId: normalizedAgentId, episodeId: episode.id,
-      statuses: ['active', 'superseded', 'disputed', 'archived'] });
-    const memories = [...new Map([...linked, ...members].map(memory => [memory.id, memory])).values()];
-    if ((!episode.metadata.structureProposalId || episode.metadata.manuallyEdited)
-      && (episode.event_date || episode.event_start || episode.event_end)) {
-      memories.push(episode);
-    }
-    const { eventDate, eventStart, eventEnd } = deriveEpisodeBoundary(memories, this.timeZone);
-
-    withEmbeddingInputMutation(this, [episode.id], () => this.database.prepare(`
-      UPDATE memory_nodes
-      SET event_date = ?, event_start = ?, event_end = ?, updated_at = ?
-      WHERE agent_id = ? AND id = ? AND kind = 'episode' AND status <> 'deleted'
-    `).run(
-      eventDate,
-      eventStart,
-      eventEnd,
-      nowIso(),
-      normalizedAgentId,
-      episode.id,
-    ));
-    return this.getMemory(episode.id);
+  expandEpisodeToMemories(options) {
+    return expandEpisodeToMemories(this, options);
   },
 
-  listContainerMembers({
-    agentId,
-    containerId,
-    containerKind,
-    relation,
-    statuses = ["active"],
-  }) {
-    const normalizedAgentId = clean(agentId);
-    const container = this.getMemory(clean(containerId));
-    if (!normalizedAgentId || !container || container.agent_id !== normalizedAgentId) {
-      throw new Error("Membership target must exist for this Agent.");
-    }
-    if (container.kind !== containerKind) {
-      throw new Error(`Membership target must be a ${containerKind} node.`);
-    }
-    const normalizedStatuses = [...new Set(
-      (Array.isArray(statuses) ? statuses : [statuses]).map(clean).filter(Boolean),
-    )];
-    if (!normalizedStatuses.length) return [];
-    const edges = this.database.prepare(`
-      SELECT edge.*
-      FROM memory_edges AS edge
-      JOIN memory_nodes AS member ON member.id = edge.from_memory_id
-      WHERE edge.agent_id = ? AND edge.to_memory_id = ? AND edge.relation = ?
-        AND member.agent_id = ?
-        AND member.status IN (${normalizedStatuses.map(() => "?").join(", ")})
-      ORDER BY COALESCE(member.event_start, member.event_date, member.recorded_at) ASC,
-        member.id ASC
-    `).all(
-      normalizedAgentId,
-      container.id,
-      relation,
-      normalizedAgentId,
-      ...normalizedStatuses,
-    ).map(normalizeEdge);
-    return edges.map((edge) => ({
-      ...this.getMemory(edge.from_memory_id),
-      membership: edge,
-    }));
+  listContainerMemberIds(options) {
+    return listContainerMemberIds(this, options);
+  },
+
+  listContainerMembers(options) {
+    return listContainerMembers(this, options);
   },
 
   unlinkMemoryFromEpisode({ agentId, memoryId, episodeId }) {
@@ -618,7 +506,7 @@ export const memoryMethods = {
         .run(owner, memberId, targetId, clean(relation)).changes || 0);
       const container = removed && this.getMemory(targetId);
       if (isBigNeuronKind(container?.kind)) retireIneligibleStructureAssociations(this, owner, targetId);
-      if (container?.status === 'active' && isBigNeuronKind(container.kind)
+      if (container?.status === 'active' && container.kind === 'topic'
         && readStructureSummaryMaterial(this, container)?.memoryIds.includes(memberId)) {
         enqueueStructureSummaryRefresh(this, owner, container);
       } else if (container?.kind === 'topic' && this.getMemory(memberId)?.kind === 'episode') {
@@ -1432,6 +1320,9 @@ export const memoryRecordMethods = {
           WHERE agent_id=? AND memory_id=? AND state_family='preference' AND lifecycle='current'
             AND json_extract(scope_json, '$.currentRepresentationLayer')='inferred'`).all(agentId, memoryId);
         for (const { id } of observations) this.withdrawStateEvidenceObservation({ agentId, observationId: id });
+        if (spansChanged || before.content !== after.content || before.title !== after.title) {
+          queueNonHostPersonEntitiesForMemoryChange(this, agentId, memoryId, before.kind);
+        }
       }
       if (before.kind === 'utterance' && (spansChanged || before.content !== after.content || before.title !== after.title
         || before.subject_role !== after.subject_role || before.subject_key !== after.subject_key
@@ -1468,7 +1359,7 @@ export const memoryRecordMethods = {
     return { ...after, eventContinuityInvalidatedMemoryIds: invalidatedMemoryIds };
   },
 
-  updateStructureSummary({ agentId, memoryId, title, content, proposalId = '', sourceMemoryIds, topicScope = false,
+  updateStructureSummary({ agentId, memoryId, title, content, proposalId = '', sourceMemoryIds, fixedScope = false, topicScope = false,
     erasurePersonMemoryIds,
     actor = 'memory-structurer', reason = '' }) {
     const before = this.getMemory(memoryId);
@@ -1488,17 +1379,19 @@ export const memoryRecordMethods = {
     delete metadata.organizationInput;
     delete metadata.structureSummaryBefore;
     delete metadata.structureProposalRationale;
-    const members = sourceMemoryIds === undefined ? this.listContainerMembers({ agentId, containerId: memoryId,
+    const isTopicScope = before.kind === 'topic' && topicScope === true;
+    const scoped = Boolean(fixedScope || isTopicScope);
+    const members = sourceMemoryIds === undefined ? this.listContainerMemberIds({ agentId, containerId: memoryId,
       containerKind: before.kind, relation: before.kind === 'topic' ? 'supports_topic' : 'part_of_episode',
-      statuses: ['active', 'superseded', 'disputed', 'archived'] }).map(member => member.id) : sourceMemoryIds;
+      statuses: ['active', 'superseded', 'disputed', 'archived'] }) : sourceMemoryIds;
     if (members) metadata.structureSummaryMaterial = structureSummaryMaterial(fields.title.text, fields.content.text, members,
-      readOrganizationInput(this, before.agent_id, members), { topicScope, erasurePersonMemoryIds });
+      readOrganizationInput(this, before.agent_id, members), { fixedScope: scoped, topicScope: isTopicScope, erasurePersonMemoryIds });
     else delete metadata.structureSummaryMaterial;
     if (proposalId) metadata.structureSummaryProposalId = proposalId;
     else delete metadata.structureSummaryProposalId;
     return withEmbeddingInputMutation(this, [before.id], () => {
       const organizationBefore = readOrganizationInput(this, before.agent_id, [before.id]);
-      const knownAt = topicScope && members ? structureKnownAt(members.map(id => this.getMemory(id))) : null;
+      const knownAt = scoped && members ? structureKnownAt(members.map(id => this.getMemory(id))) : null;
       this.database.prepare(`UPDATE memory_nodes SET title = ?, content = ?, metadata_json = ?,
         known_at = COALESCE(?, known_at), updated_at = ? WHERE agent_id = ? AND id = ?`)
         .run(fields.title.text, fields.content.text, json(metadata, {}), knownAt, nowIso(), before.agent_id, before.id);
@@ -1694,7 +1587,10 @@ export const memoryStatusMethods = {
         UPDATE memory_nodes SET status = ?, updated_at = ? WHERE id = ?
       `).run(status, nowIso(), id);
       if (status !== 'active' && isBigNeuronKind(before?.kind)) retireStructureAssociations(this, before.agent_id, id);
-      if (Number(changed.changes || 0) > 0) this.syncSearch(id);
+      if (Number(changed.changes || 0) > 0) {
+        this.syncSearch(id);
+        if (before) queueNonHostPersonEntitiesForMemoryChange(this, before.agent_id, id, before.kind);
+      }
       if (ownsPersonFacts(before)) this.queuePersonProjection({ factId: id });
       if (refreshDisputes && before) refreshMemoryDisputes(this, before.agent_id, [id]);
       return this.getMemory(id);

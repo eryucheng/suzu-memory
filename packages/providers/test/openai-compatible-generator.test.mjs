@@ -179,7 +179,7 @@ test('a malformed completed output retains the provider usage for failure accoun
     && error.model === 'fixture' && /有效 JSON/u.test(error.message));
 });
 
-test('a truncated reply preserves complete results when the task opts in', async () => {
+test('a truncated reply always throws MAX_TOKENS with complete partialOutput and billing metadata', async () => {
   const entry = { id: 'valid', explanation: 'A quoted "value" and a closing bracket ] in a string' };
   const content = '{"results":[' + JSON.stringify(entry) + ',{"id":';
   const generate = createOpenAiCompatibleStructuredGenerator({
@@ -188,10 +188,15 @@ test('a truncated reply preserves complete results when the task opts in', async
       choices: [{ finish_reason: 'length', message: { content } }] }),
   });
   const request = { input: 'evidence', schema: { type: 'object' } };
-  await assert.rejects(generate(request), error => error.code === 'MAX_TOKENS' && error.usage.total_tokens === 37);
-  const result = await generate({ ...request, allowPartialOutput: true });
-  assert.deepEqual(result.output, { results: [entry] });
-  assert.equal(result.metadata.outputTruncated, true);
+  await assert.rejects(generate(request), error => {
+    assert.equal(error.code, 'MAX_TOKENS');
+    assert.equal(error.outputTruncated, true);
+    assert.equal(error.rawOutput, content);
+    assert.deepEqual(error.partialOutput, { results: [entry] });
+    assert.equal(error.usage.total_tokens, 37);
+    assert.equal(error.metadata.outputTruncated, true);
+    return true;
+  });
 });
 
 test("OpenAI-compatible generator requests JSON and returns the shared generator envelope", async () => {
@@ -406,6 +411,85 @@ test("recovers a complete JSON object followed by trailing prose while rejecting
       () => runContent(corrupted),
       error => error.code === "MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT" && /不是有效 JSON/u.test(error.message),
       `Expected strict rejection for: ${corrupted}`,
+    );
+  }
+});
+
+test("strips echoed top-level type:json_object only when target schema does not declare a type property", async () => {
+  const run = async (content, request, finishReason = "stop") => {
+    const generate = createOpenAiCompatibleStructuredGenerator({
+      connection: { baseUrl: "https://api.example.test/v1", model: "deepseek-chat", apiKey: "secret" },
+      fetchImpl: async () => response({ choices: [{ finish_reason: finishReason, message: { content } }] }),
+    });
+    return generate(request);
+  };
+
+  const noTypeSchema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["memories"],
+    properties: { memories: { type: "array", items: { type: "object" } } },
+  };
+  const stripped = await run('{"type":"json_object","memories":[{"id":1}]}', { input: "evidence", schema: noTypeSchema });
+  assert.deepEqual(stripped.output, { memories: [{ id: 1 }] });
+
+  await assert.rejects(() => run('{"type":"json_object","memories":[{"id":1},{"id":', {
+    input: "evidence", schema: noTypeSchema,
+  }, "length"), error => {
+    assert.equal(error.code, 'MAX_TOKENS');
+    assert.equal(error.outputTruncated, true);
+    assert.deepEqual(error.partialOutput, { memories: [{ id: 1 }] });
+    assert.equal(error.metadata.outputTruncated, true);
+    return true;
+  });
+
+  // Non-json_object unexpected type values stay intact so downstream validation can reject them.
+  const otherType = await run('{"type":"event","memories":[]}', { input: "evidence", schema: noTypeSchema });
+  assert.deepEqual(otherType.output, { type: "event", memories: [] });
+
+  // Schemas that genuinely declare top-level `type` retain `"type": "json_object"`.
+  const typedSchema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["type", "value"],
+    properties: { type: { type: "string" }, value: { type: "string" } },
+  };
+  const preserved = await run('{"type":"json_object","value":"format-name"}', { input: "evidence", schema: typedSchema });
+  assert.deepEqual(preserved.output, { type: "json_object", value: "format-name" });
+
+  const anyOfTypedSchema = {
+    anyOf: [
+      { type: "object", properties: { type: { type: "string" } }, required: ["type"] },
+      { type: "object", properties: { other: { type: "string" } }, required: ["other"] },
+    ],
+  };
+  const preservedAnyOf = await run('{"type":"json_object"}', { input: "evidence", schema: anyOfTypedSchema });
+  assert.deepEqual(preservedAnyOf.output, { type: "json_object" });
+});
+
+test("both Chinese and English structured requests instruct compact single-line JSON output", async () => {
+  for (const type of ["openai-compatible", "anthropic-compatible"]) {
+    const payloads = [];
+    const generate = createOpenAiCompatibleStructuredGenerator({
+      connection: { type, baseUrl: "https://api.example.test/v1", model: "fixture", apiKey: "secret" },
+      fetchImpl: async (_url, init) => {
+        payloads.push(JSON.parse(init.body));
+        return type === "anthropic-compatible"
+          ? response({ stop_reason: "end_turn", content: [{ type: "text", text: '{"ok":true}' }] })
+          : response({ choices: [{ message: { content: '{"ok":true}' } }] });
+      },
+    });
+    const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
+    await generate({ input: "evidence", systemPrompt: "analyze", promptLanguage: "zh", schema });
+    await generate({ input: "evidence", systemPrompt: "analyze", promptLanguage: "en", schema });
+    const systemText = payload => type === "anthropic-compatible" ? payload.system : payload.messages[0].content;
+    assert.ok(
+      systemText(payloads[0]).includes("按 Output 返回一个单行紧凑 JSON 对象（不要换行和缩进空格）。"),
+      `Chinese ${type} payload should require compact single-line JSON`,
+    );
+    assert.ok(
+      systemText(payloads[1]).includes("Return one compact single-line JSON object matching Output without line breaks or indentation."),
+      `English ${type} payload should require compact single-line JSON`,
     );
   }
 });

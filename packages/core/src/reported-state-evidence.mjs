@@ -3,14 +3,15 @@ import { finishOrganizationInputMutation } from './organization-invalidation.mjs
 import { memoryWorldScope } from './ontology.mjs';
 import { runImmediateMemoryMaintenance } from './immediate-maintenance.mjs';
 import { MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
-import { eventGoalEvidenceIsCurrent } from './event-continuity-policy.mjs';
-import { isCurrentDisputeAnchor, refreshMemoryDisputes } from './memory-disputes.mjs';
-import { reportedStateEvidenceAvailable } from './memory-input.mjs';
+import { eventGoalEvidenceIsCurrent } from './event-continuity-evidence.mjs';
+import { isCurrentDisputeAnchor } from './memory-dispute-predicates.mjs';
+import { refreshMemoryDisputes } from './memory-disputes.mjs';
+import { reportedStateEvidenceAvailable } from './evidence-source-helpers.mjs';
 import { ownsPersonFacts } from './person-facts.mjs';
 import { personFactSourceVersion, personWorldCompatible } from './person-storage.mjs';
 import { readReportedStateTransition, reportedStateMaterializedMemory,
   restorePreviousReportedState, reapplyReportedStateTransition,
-  reportedStateEvidenceMemoryFingerprint, reportedStateSourceFingerprint } from './reported-state-policy.mjs';
+  reportedStateEvidenceMemoryFingerprint, reportedStateSourceFingerprint } from './reported-state-evidence-review.mjs';
 
 const liveReview = proposal => ['pending', 'accepted'].includes(proposal?.review_state);
 
