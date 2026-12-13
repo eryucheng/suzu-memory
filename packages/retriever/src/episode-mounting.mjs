@@ -62,15 +62,16 @@ function isSameClusterLink(prevRecord, currRecord, prevMounted, currMounted) {
 export function createMountedRecordLayout(episodeChildLabel) {
   const childPrefix = `  └─ [${episodeChildLabel}] `;
   const indentLines = value => value.split('\n').map(line => CHILD_INDENT + line).join('\n');
+  const formatBody = (label, body, mounted) => mounted ? childPrefix + label + indentLines(body) : label + body;
 
   return {
+    formatBody,
     formatRecordText(record, label, body, seenRoots) {
       const parentId = record.parentEpisodeId;
       const mounted = Boolean(parentId && seenRoots.has(parentId));
       const rootId = record.clusterRootId || record.memoryId;
       if (rootId) seenRoots.add(rootId);
-      const text = mounted ? childPrefix + label + indentLines(body) : label + body;
-      return { text, mounted };
+      return { text: formatBody(label, body, mounted), mounted };
     },
     joinRecords(records, selected, mountedFlags) {
       let joined = '';
@@ -84,8 +85,9 @@ export function createMountedRecordLayout(episodeChildLabel) {
       }
       return joined;
     },
-    measureRequiredChars(parts, capped) {
+    measureRequiredChars(parts) {
       const seenRoots = new Set();
+      const quotations = new Map();
       let required = 0;
       let prevMounted = false;
       for (let index = 0; index < parts.length; index++) {
@@ -99,11 +101,13 @@ export function createMountedRecordLayout(episodeChildLabel) {
         const rootId = record.clusterRootId || record.memoryId;
         if (rootId) seenRoots.add(rootId);
         prevMounted = mounted;
-        const end = part.endings[capped[index] - 1] + part.base;
-        required += part.label.length + end - part.offset + Number(end < part.sourceLength);
+        const limit = part.endings.at(-1) + part.base;
+        const page = mounted || part.quotes.length ? part.valueAt(limit, quotations) : null;
+        const end = page?.end ?? limit;
+        const text = page?.value.text;
+        required += part.label.length + (text?.length ?? end - part.offset) + Number(end < part.sourceLength);
         if (mounted) {
-          const sliceText = part.accessor.slice(part.offset - part.base, end - part.base).text;
-          required += childPrefix.length + sliceText.split('\n').length * CHILD_INDENT.length;
+          required += childPrefix.length + text.split('\n').length * CHILD_INDENT.length;
         }
       }
       return required;

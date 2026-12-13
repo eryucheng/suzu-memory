@@ -227,6 +227,7 @@ export {
   buildMemoryEmbeddingDocument,
   memoryEmbeddingContentHash,
   prepareMemoryEmbeddingDocument,
+  resolveEmbeddingModel,
 } from "./retrieval-context.mjs";
 export { createEventSourceView } from './event-source-view.mjs';
 export { cleanEventSourceDatabase } from './event-source-cleanup.mjs';

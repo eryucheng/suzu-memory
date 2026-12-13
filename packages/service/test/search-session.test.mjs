@@ -24,6 +24,8 @@ test('model search exposes a compact flat contract and accepts legacy and loose 
   assert.deepEqual(Object.keys(parameters.properties).sort(), ['anchors', 'date', 'limit', 'offset', 'order', 'personRefs', 'query', 'topic']);
   assert.ok(JSON.stringify([{ type: 'function', function: session.tool }]).length < 1300);
   const query = 'Museum visits';
+  await assert.rejects(session.execute({ query, date: '2023', offset: '-1month' }),
+    { code: 'INVALID_MEMORY_QUERY', message: /date.*offset/u });
   await session.execute({ query, date: ' 2023-05 .. 2023-07 ', topic: '', order: 'recent', limit: '4', extra: true });
   await session.execute({ query, time: { offset: '1week', weekday: '3', through: { offset: '1week', weekday: 5 } } });
   await session.execute({ query, order: 'latest', topic: 'museum' });
@@ -119,6 +121,49 @@ test('search continuation delivers an explanation and its scope with a stable me
   assert.deepEqual([...explanationIds], ['shift']);
   assert.ok(pages.length > 1); assert.equal(versions.size, 1);
   assert.ok(pages.join('').includes(`决策理由（${scope}）：${rationale}`));
+});
+
+test('a witness and its source share one verbatim body across searches without losing either anchor', async t => {
+  const databasePath = path.join(createTestDirectory(path.join(os.tmpdir(), 'memory-quote-')), 'memory.db');
+  const database = closeAfterTests(openMemoryDatabase(databasePath)), repository = new MemoryRepository(database);
+  const agentId = 'test', quote = '北极星的约定。\n\n周五在青港见面，记得带书。' + '书单'.repeat(60);
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'plan', content: quote });
+  repository.upsertMemory({ agentId, id: 'turn', kind: 'utterance', layer: 'evidence', content: quote,
+    metadata: { speaker: '程砚' } });
+  repository.upsertMemory({ agentId, id: 'witness', kind: 'fact', layer: 'evidence', content: '程砚：' + quote,
+    metadata: { preferenceEvidence: { kind: 'report', memoryId: 'turn' } } });
+  repository.linkSource('turn', source.id, 'verbatim');
+  repository.linkSource('witness', source.id, 'evidence');
+  database.close();
+  const memory = { search(query, { options }) {
+    return retrieveMemories({ databasePath, agentId, query, options: { ...options, execution: 'inline' } });
+  } };
+  const session = createMemorySearchSession({ memory });
+  t.after(() => session.close());
+  const args = { query: '北极星', limit: 1 };
+  const first = await session.execute(args), second = await session.execute(args);
+  assert.deepEqual([...first.memoryIds, ...second.memoryIds].sort(), ['turn', 'witness']);
+  assert.ok(first.text.includes(quote));
+  assert.ok(!second.text.includes(quote));
+  assert.match(second.text, /m2[\s\S]*程砚：.*m1/u);
+
+  const extra = '青港图书馆：' + '借阅须知'.repeat(22) + '周五闭馆。';
+  const maximumContextChars = 230;
+  const tight = createMemorySearchSession({ maximumContextChars, maximumSearches: Infinity, memory: {
+    async search(query, request) {
+      const result = await memory.search(query, request);
+      return { ...result, guidance: '', records: request.options.excludedMemoryIds.length
+        ? [...result.records, record('extra', extra)] : result.records };
+    },
+  } });
+  t.after(() => tight.close());
+  assert.ok((await tight.execute(args)).text.includes(quote));
+  const page = await tight.execute({ query: args.query, limit: 2 });
+  assert.ok(page.text.length <= maximumContextChars);
+  assert.match(page.text, /↪ m1/u);
+  assert.doesNotMatch(page.text, /北极星|书单/u);
+  assert.ok(page.text.includes(extra));
+  assert.deepEqual(page.records.map(item => item.nextOffset), [null, null]);
 });
 
 test('a dated event can be followed to its quotation from a different day', async t => {
@@ -346,6 +391,10 @@ test('search output honors explicit budgets and otherwise inherits host or retri
 test('a budget too small for the response envelope does not mark evidence as seen', async () => {
   const session=createMemorySearchSession({maximumContextChars:1,memory:{async search(){return reply([record('one')]);}}});
   const result=await session.execute({query:'first'});
+  assert.equal(result.status, 'page-budget-insufficient');
+  assert.equal(result.result.status, 'ready');
+  assert.equal((await session.execute({ query: 'first' })).status, 'page-budget-insufficient');
+  assert.equal(session.stats.emittedRecords, 0);
   assert.deepEqual(result.memoryIds,[]);
   assert.ok(result.text.length<=1);
   await assert.rejects(session.execute({query:'follow-up',anchors:['m1']}),{code:'INVALID_MEMORY_QUERY'});
@@ -369,4 +418,40 @@ test('the total tool-call budget also bounds repeated and empty queries', async 
   await session.execute({ query: 'no results' }); await session.execute({ query: 'no results' });
   assert.equal((await session.execute({ query: 'another query' })).status, 'budget-exhausted');
   assert.equal(reads, 1);
+});
+
+test('partial pages deliver contiguous text and distinguish read, empty and call limit', async () => {
+  const body = '北极星'.repeat(25);
+  const session = createMemorySearchSession({ maximumContextChars: 65, maximumSearches: 6,
+    memory: { search: (query, { options }) => reply(query === '空' || options.excludedMemoryIds.includes('one') ? [] : [record('one', body)]) } });
+  const query = '北极星';
+  let text = '';
+  for (;;) {
+    const page = await session.execute({ query });
+    if (page.status === 'already-seen') break;
+    assert.equal(page.status, 'ready');
+    assert.ok(page.text.length <= 65);
+    text += page.records[0].text.split('\n')[1].replace(/…$/u, '');
+  }
+  assert.equal(text, body);
+  assert.equal((await session.execute({ query: '空' })).status, 'no-match');
+  while (session.remaining().searches) await session.execute({ query });
+  assert.equal((await session.execute({ query })).status, 'budget-exhausted');
+});
+
+test('a person table that cannot fit reserves neither person nor memory references', async t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'test';
+  const actor = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'user', displayName: '程砚' }).entity;
+  const document = { text: '用户', personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: actor.id }] };
+  const session = createMemorySearchSession({ maximumSearches: Infinity, maximumContextChars: 14,
+    memory: { agentId, withRepository: read => read(repository), search(query) {
+      return reply(query === '人物' ? [{ ...record('person', document.text), document }] : [record('plain', '青港')]);
+    } } });
+  t.after(() => session.close());
+  const page = await session.execute({ query: '人物' });
+  assert.equal(page.status, 'page-budget-insufficient');
+  await assert.rejects(session.execute({ query: '人物', personRefs: ['P1'] }), { code: 'INVALID_MEMORY_QUERY' });
+  assert.match((await session.execute({ query: '地点' })).text, /m1\n青港/u);
 });

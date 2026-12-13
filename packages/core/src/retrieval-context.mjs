@@ -159,3 +159,15 @@ function utteranceRetrievalContext(repository, agentId, memory, sourceView, incl
     sourceMemoryIds: [...new Set([...utterances.map(node => node.id), memory.id])],
   };
 }
+
+// Only aliases declared by this provider identify the same vector space.
+export function resolveEmbeddingModel(provider, receipt, expected = provider.model) {
+  const declared = clean(provider.model);
+  const label = clean(receipt);
+  const model = clean(expected) || label;
+  if (!model) throw new Error('Embedding 缺少模型身份。');
+  const alias = declared === model && Array.isArray(provider.modelAliases) && provider.modelAliases.includes(label);
+  const mismatch = declared && declared !== model ? declared : label && label !== model && !alias ? label : '';
+  if (mismatch) throw new Error(`Embedding 模型发生变化：预期 ${model}，实际 ${mismatch}。`);
+  return model;
+}

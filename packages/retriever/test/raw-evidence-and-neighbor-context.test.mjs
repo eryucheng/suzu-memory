@@ -16,6 +16,7 @@ import {
   resolveRecallSlotQuota,
 } from '../src/candidate-selection.mjs';
 import { closeRetrievalWorker, retrieveMemories } from '../src/index.mjs';
+import { renderRecallOutput } from '../src/context-renderer.mjs';
 
 const AGENT_ID = 'raw-evidence-neighbor-agent';
 const BASE_TIME = '2026-10-08T09:00:00Z';
@@ -597,6 +598,10 @@ test('selected neighbor-boosted utterances attach bidirectional neighbors in ord
   assert.ok(encodedAgent, `expected encoded speaker in neighbor line, got:\n${sessionResult.text}`);
   const encodedUser = sessionResult.text.match(/相邻上文：\[[^\]]+\] (⟦P\d+⟧)：下午去陶艺工作坊试了拉坯机。/u);
   assert.ok(encodedUser, `expected encoded user speaker in neighbor line, got:\n${sessionResult.text}`);
+  const followUp = await session.execute({ query: scopedItems[1].content });
+  assert.deepEqual(followUp.memoryIds, ['nb-prev-1']);
+  assert.ok(followUp.text.includes(encodedUser[1] + '：↪ m1'));
+  assert.ok(!followUp.text.includes(scopedItems[1].content));
   assert.equal(session.decodeReply(`${encodedUser[1]}提到过拉坯机。`), '林夏提到过拉坯机。');
 
   // English rendering uses English labels with zero Han characters
@@ -628,6 +633,96 @@ test('selected neighbor-boosted utterances attach bidirectional neighbors in ord
   assert.match(enResult.context, /Preceding context: \[[^\]]+\] Alice: We tried throwing clay bowls/u);
   assert.match(enResult.context, /Following context: \[[^\]]+\] Alice: The instructor slowed the wheel/u);
   assert.doesNotMatch(enResult.context, /[\p{Script=Han}]/u);
+});
+
+const planQuote = '北极星的约定。' + '书单'.repeat(90) + '周五在青港见面。';
+
+function pagedPlan(t, maximumContextChars) {
+  const turn = { id: 'turn', kind: 'utterance', event_start: BASE_TIME,
+    metadata: { speaker: '程砚' }, content: planQuote };
+  const witness = { id: 'report', kind: 'fact', known_at: BASE_TIME, content: '程砚：' + planQuote,
+    metadata: { preferenceEvidence: { kind: 'report', memoryId: turn.id } } };
+  const extra = { ...turn, id: 'extra', content: '记得带书。' };
+  const session = createMemorySearchSession({ maximumContextChars, maximumSearches: Infinity, memory: {
+    search(query, { options, anchors }) {
+      const nodes = { 原话: [turn], 转述: [witness, extra], 一起: [turn, witness], 追查: [extra] }[query];
+      if (query === '追查') assert.deepEqual(anchors, ['report', 'turn']);
+      return { status: 'ready', ...renderRecallOutput({
+        nodes: nodes.filter(node => !options.excludedMemoryIds.includes(node.id)),
+      }, options) };
+    },
+  } });
+  t.after(() => session.close());
+  return async (query, anchors) => {
+    const page = await session.execute({ query, anchors });
+    assert.ok(page.text.length <= maximumContextChars);
+    return page;
+  };
+}
+
+test('a quotation completed across two pages is cited by a subsequent witness', async t => {
+  const read = pagedPlan(t, 160);
+  const first = await read('原话'), second = await read('原话');
+  assert.ok(first.records[0].nextOffset > 0);
+  assert.equal(second.records[0].textOffset, first.records[0].nextOffset);
+  assert.equal(second.records[0].nextOffset, null);
+  assert.ok((first.text.slice(0, -1) + second.text.split('\n')[1]).endsWith(planQuote));
+  const third = await read('转述');
+  assert.match(third.text, /↪ m1/u);
+  assert.doesNotMatch(third.text, /北极星|书单|周五/u);
+  assert.ok(third.text.includes('记得带书。'));
+});
+
+test('competing records share one paged quotation and retain their own references and sources', async t => {
+  const read = pagedPlan(t, 230);
+  const first = await read('一起'), second = await read('一起');
+  assert.deepEqual(first.memoryIds, ['turn', 'report']);
+  assert.deepEqual(first.records.map(record => record.evidenceSources[0].memoryId), first.memoryIds);
+  assert.deepEqual(second.memoryIds, first.memoryIds);
+  assert.deepEqual(second.records.map(record => record.textOffset), first.records.map(record => record.nextOffset));
+  assert.deepEqual(second.records.map(record => record.nextOffset), [null, null]);
+  const original = first.records[0].text.replace(/…$/u, '') + second.records[0].text.replace(/^记忆编号：m1\n/u, '');
+  assert.ok(original.endsWith(planQuote));
+  for (const page of [first, second]) {
+    assert.match(page.records[1].text, /↪ m1/u);
+    assert.doesNotMatch(page.records[1].text, /北极星|书|单|周五/u);
+  }
+  assert.ok((await read('追查', ['m1', 'm2'])).text.includes('记得带书。'));
+});
+
+test('switching to a witness mid-quote cites only the delivered prefix and preserves the suffix', async t => {
+  const read = pagedPlan(t, 160);
+  const first = await read('原话'), witness = await read('转述'), last = await read('原话');
+  assert.ok(witness.text.includes('记得带书。'));
+  const prefix = first.text.slice(first.text.indexOf('北极星'), -1);
+  const middle = witness.records[0].text.split('↪ m1')[1].replace(/…$/u, '');
+  const suffix = last.text.split('↪ m2')[1];
+  assert.equal(prefix + middle + suffix, planQuote);
+});
+
+test('a compact neighbor advances the original continuation offset when the new message still needs paging', async t => {
+  const previous = { id: 'previous', kind: 'utterance', event_start: BASE_TIME,
+    metadata: { speaker: '程砚' }, content: '北极星安排。'.repeat(20) };
+  const current = { ...previous, id: 'current', content: '周五在青港见面。'.repeat(25) + '记得带书。' };
+  const maximumContextChars = 200;
+  const session = createMemorySearchSession({ maximumContextChars, maximumSearches: Infinity, memory: {
+    search(query, { options }) {
+      const first = query === '安排';
+      return { status: 'ready', ...renderRecallOutput({ nodes: [first ? previous : current],
+        utteranceContextNeighborsById: new Map([[current.id, { before: [previous] }]]) }, options) };
+    },
+  } });
+  t.after(() => session.close());
+  assert.ok((await session.execute({ query: '安排' })).text.includes(previous.content));
+  const page = await session.execute({ query: '见面' });
+  const continuation = await session.execute({ query: '见面' });
+  assert.ok(page.text.length <= maximumContextChars && continuation.text.length <= maximumContextChars);
+  assert.ok(page.records[0].nextOffset > maximumContextChars);
+  assert.equal(continuation.records[0].textOffset, page.records[0].nextOffset);
+  const joined = page.text.replace(/…$/u, '') + continuation.text.replace(/^记忆编号：m2\n/u, '');
+  assert.doesNotMatch(joined, /北极星/u);
+  assert.match(joined, /↪ m1/u);
+  assert.ok(joined.endsWith(current.content));
 });
 
 test('neighbor completion deduplicates already-selected records, shared neighbors, excluded IDs, and enforces budgets without changing rawCap', async t => {

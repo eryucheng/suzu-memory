@@ -146,6 +146,7 @@ export async function retrieveMemories(input = {}) {
     pool.worker.postMessage({ type: 'retrieve', id, input: clone, embedding: typeof embeddingProvider === 'function',
       embeddingBatch: typeof embeddingProvider?.embedMany === 'function',
       embeddingModel: typeof embeddingProvider?.model === 'string' ? embeddingProvider.model : '',
+      embeddingAliases: embeddingProvider?.modelAliases,
       embeddingDimensions: Number(embeddingProvider?.dimensions) || 0 });
     if (signal?.aborted) onAbort();
   });

@@ -107,7 +107,9 @@ for (const withHistory of [false, true]) test(`causal organization includes with
     return { output: withHistory ? { structure: { proposals: [] }, relations } : relations };
   };
   generator.supportsCombinedConsolidation = true;
-  const args = { repository, agentId, runId: plan.id, structureGenerator: generator, relationGenerator: generator };
+  const args = { repository, agentId, runId: plan.id, structureGenerator: generator, relationGenerator: generator,
+    relationOptions: { candidatePolicy: { requireRetrospectiveParticipation: true,
+      requiredTriggerMemoryIds: ['outside'], requiredHistoricalMemoryIds: ['outside'] } } };
   const result = await runMemoryConsolidation(args);
   assert.equal(result.status, 'completed', result.error);
   assert.equal(calls, 1);

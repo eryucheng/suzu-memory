@@ -17,8 +17,8 @@ export async function collectConversationEvidence({ messages, complete, searchSe
       searches.push({ query, status: page.status ?? (records.length ? 'ready' : 'no-match'),
         delivered: records.length, searchedMemories: result?.searchedMemories ?? null });
       if (!records.length) return;
-      // Keep the projected references and their lookup tables together, without tool controls.
-      contexts.push(page.evidenceText ?? records.map(record => searchSession.decodeReply?.(record.text) ?? record.text).join('\n\n'));
+      // Tool replies include lookup tables and controls; only the fitted body is evidence.
+      contexts.push(page.evidenceBody ?? records.map(record => searchSession.decodeReply?.(record.text) ?? record.text).join('\n\n'));
       for (const memoryId of page.personMemoryIds ?? []) evidenceSources.push({ kind: 'person', memoryId });
       for (const record of records) {
         evidenceSources.push(...(record.evidenceSources ?? [

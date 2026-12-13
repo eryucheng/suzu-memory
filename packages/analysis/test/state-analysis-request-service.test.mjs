@@ -15,6 +15,7 @@ import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/
 import { retrieveMemories } from '@suzu-memory/retriever';
 import { STATE_JUDGMENT_SCHEMAS, stateJudgmentSchema, inspectStateJudgmentResults, processStateAnalysisRequest, processPendingStateAnalysisRequests } from '../src/index.mjs';
 import { createStateJudgmentBatch } from '../src/state-judgment-batch.mjs';
+import { proposeReportedStateFromReview } from '../src/reported-state-persistence.mjs';
 import { applyPreferenceJudgment } from '../src/state-judgment-engine.mjs';
 import { stateJudgmentFixture, taskEvidence } from './state-judgment-fixture.mjs';
 import { rankEventContinuityCandidates } from '../src/event-continuity.mjs';
@@ -29,6 +30,7 @@ function setupRequest({
   targetLabel = "解谜游戏",
   createdAt = "2026-07-11T02:01:00.000Z",
   sourceAt = "2026-07-10T12:00:00.000Z",
+  occurredAt = sourceAt,
   stateFamily = "preference",
   targetSpec = {},
   eventFields = {},
@@ -49,7 +51,7 @@ function setupRequest({
     agentId: "agent-test",
     sourceKind: "transcript-message",
     externalId: `message-preference-${suffix}`,
-    occurredAt: sourceAt,
+    occurredAt,
     knownAt: sourceAt,
     recordedAt: "2026-07-11T02:00:00.000Z",
     speaker: "用户",
@@ -583,7 +585,7 @@ test('state drafts share an embedding request and retry only the invalid vector'
   const result = await processPendingStateAnalysisRequests({ repository: root.repository, agentId, embeddingProvider: provider,
     generator: async call => stateJudgmentFixture(call),
   });
-  assert.deepEqual(batches.map(texts => texts.length), [3, 1]);
+  assert.deepEqual(batches.map(texts => texts.length), [2, 1]);
   assert.ok(batches[1][0].includes('助听设备'));
   assert.equal(result.results.find(row => row.request.id === invalid.request.id).automaticRetries, 1);
   assert.ok(result.results.every(row => row.request.status === 'completed'));
@@ -3187,4 +3189,52 @@ test('multi-item identity priorValueRef follows same-batch supersede chains for 
     { valueText: '知秋', valueScope: '' },
     { valueText: '冬至', valueScope: '' },
   ]);
+});
+
+for (const mode of ['unresolved', 'replaces', 'chronological', 'equivalent']) test('same-time single occupation: ' + mode, async t => {
+  const outcomes = [];
+  for (const reverse of [false, true]) {
+    const config = { stateFamily: 'identity', targetLabel: '职业',
+      targetSpec: { identityField: 'occupation', fieldCardinality: 'single' } };
+    const peer = setupRequest({ ...config, suffix: '2', content: '我的职业是编辑。' });
+    t.after(() => peer.database.close());
+    const first = mode === 'equivalent' ? '编辑' : '馆员';
+    const f = add(peer, { ...config, ...(mode === 'chronological' && { occurredAt: '2026-07-09T12:00:00.000Z' }),
+      content: '我的职业是' + first + '。', additionalEvidence: [peer] });
+    const result = await analyze(f, async call => {
+      const response = stateJudgmentFixture(call);
+      const { observations: rows, links } = response.output.results[0];
+      rows[0].value = first;
+      rows[1].value = '编辑';
+      if (['replaces', 'equivalent'].includes(mode)) links.push({ from: rows[1].memoryId, to: rows[0].memoryId, relation: mode, overlap: 'exact' });
+      if (reverse) rows.reverse();
+      return response;
+    });
+    const current = result.proposal && f.repository.getMemory(result.proposal.resultMemoryId);
+    outcomes.push(current ? [readReportedStateDraft(current).identityClaim.valueText,
+      result.review.snapshot.observations.map(row => row.memory_id).sort()] : result.review?.reason);
+  }
+  assert.deepEqual(outcomes[0], outcomes[1]);
+  if (mode === 'unresolved') assert.equal(outcomes[0], 'conflicting-state-evidence');
+  else {
+    assert.equal(outcomes[0][0], '编辑');
+    if (mode !== 'equivalent') assert.deepEqual(outcomes[0][1], ['utterance-preference-2']);
+  }
+});
+
+test('legacy proposal-only review replay does not duplicate or revive an applied goal', async t => {
+  const f = setupRequest({ stateFamily: 'goal', targetLabel: '参观青港博物馆', content: '我计划参观青港博物馆。' });
+  t.after(() => f.database.close());
+  const result = await judgeOne(f);
+  const { repository } = f;
+  const { id, resultMemoryId, review_version: reviewVersion } = result.proposal;
+  assert.equal(repository.getMemory(resultMemoryId).status, 'active');
+  const { stage, ...review } = result.review;
+  const replay = allowed => proposeReportedStateFromReview({ repository, reviewVersion, batchId: result.evaluation.batchId,
+    reviewResult: { ...review, automaticStateWriteAllowed: allowed } });
+  assert.throws(() => replay(true), /proposal-only/u);
+  assert.throws(() => replay(false), /state changed after review/u);
+  resolveReportedStateProposal(repository, { agentId, proposalId: id, action: 'dismiss' });
+  assert.equal(replay(false).proposal.id, id);
+  assert.equal(repository.getMemory(resultMemoryId).status, 'deleted');
 });

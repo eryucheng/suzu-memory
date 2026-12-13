@@ -444,15 +444,15 @@ export async function retrieveMemories({
     const { preparedQuery, scoreLexical, bm25 } = searched[0];
     const entities = { matches: [...new Map(searched.flatMap(route => route.entities.matches)
       .map(match => [match.entityId, match])).values()] };
-    const vector = { ...(vectors.find(result => result.status === 'ready') || vectors[0]),
-      queryText: vectors[0].queryText, querySource: vectors[0].querySource,
-      usageRecorded: vectors.some(result => result.usageRecorded),
-      warning: [...new Set(vectors.map(result => result.warning).filter(Boolean))].join('；') };
-    const queryRoutes = searched.map(route => ({ name: route.name, query: route.query,
+    const vectorIndex = Math.max(0, vectors.findIndex(result => result.status === 'ready'));
+    const queryRoutes = searched.map(({ vector: { scores, vectors, ...vector }, ...route }) => ({ name: route.name, query: route.query,
       eligibleMemories: route.eligibleMemoryIds.size, candidateCount: route.candidates.length,
-      vector: { ...route.vector, scores: undefined, vectors: undefined },
+      vector,
       bm25: { status: route.bm25.status, audit: route.bm25.audit },
       ...(route.name === 'calendar-topic' ? { window: temporal.coreWindow } : {}) }));
+    const vector = { ...queryRoutes[vectorIndex].vector,
+      usageRecorded: vectors.some(result => result.usageRecorded),
+      warning: [...new Set(vectors.map(result => result.warning).filter(Boolean))].join('；') };
     let convergenceCandidates = searched.flatMap(route => route.candidates);
     // Topicless calendar browsing can seed records without lexical or vector matches.
     const overview = calendarOverview && (calendarWindow ? eligibleMemoryIds : eligible.selection({ ids: personIds, window: temporal.toleranceWindow }));
@@ -525,7 +525,7 @@ export async function retrieveMemories({
       ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
       primaryCandidate, candidates, convergenceCandidates, overflowDistilledCandidates, traversalCandidates, graphMemoryIds,
       eligibleMemoryIds: contextMemoryIds, plasticityPolicy, calendarWindow,
-      preparedQuery, scoreLexical, embeddingVectors: vector.vectors, stateView, preferredMemoryId, disputes, nodeById,
+      preparedQuery, scoreLexical, embeddingVectors: vectors[vectorIndex].vectors, stateView, preferredMemoryId, disputes, nodeById,
       eligibleSourceIds: sourceView?.sourceIds, allowsSource: sourceView?.allowsSource,
       cutoffDate: temporal.cutoffDate, requestedPeople, speakerEntity, actorNames,
       options: { ...options, companionUtteranceMultiplierExplicit, ...stateDisplay } })
@@ -647,7 +647,7 @@ export async function retrieveMemories({
       context: output.context, personAt, speakerEntityId, language: options.language, guidance: options.guidance,
       outputBudget: output.outputBudget, matchedEntities: entities.matches,
       disclosureLevel: !primary ? 'none' : primary.kind === 'utterance' ? 'evidence'
-        : selectedNodes.length > 1 ? 'related-memories' : 'conclusion', vector: { ...vector, scores: undefined, vectors: undefined },
+        : selectedNodes.length > 1 ? 'related-memories' : 'conclusion', vector,
       bm25: { status: bm25.status, audit: bm25.audit }, trace, seedRouting, queryRoutes,
       graph: { seedId: chain.seeds.candidates[0]?.node.id || primaryCandidate?.node.id || '', nodeIds: selectedMemoryIds,
         relations,

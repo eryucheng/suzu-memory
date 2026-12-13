@@ -3,6 +3,7 @@ import test from 'node:test';
 import { MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
 import { createMemorySearchSession } from '@suzu-memory/service';
 import { collectConversationEvidence } from '../src/memory-evidence.mjs';
+import { answerWithMemoryTools } from '../src/memory-tool-dialogue.mjs';
 
 test('passes the visible context to the tool planner and returns only delivered evidence', async () => {
   const messages = [{ role: 'user', content: '前文提到程砚。那个约定是什么？' }];
@@ -56,7 +57,7 @@ async function collect(t, memory, options = {}, args = { query: '北极星' }) {
         function: { name: searchSession.tool.name, arguments: JSON.stringify(args) } }] } }) });
 }
 
-test('hands off only fitted evidence including independent people and relationships', async t => {
+test('hands off readable evidence while keeping person references and relationships in the tool dialogue', async t => {
   const db = openMemoryDatabase();
   t.after(() => db.close());
   const repository = new MemoryRepository(db), agentId = 'test';
@@ -81,14 +82,98 @@ test('hands off only fitted evidence including independent people and relationsh
     records: [{ memoryId: 'a', document, sourceTextLength: document.text.length, contextNeighborMemoryIds: ['b'], laterReportMemoryId: 'c' }],
   }) };
   const evidence = await collect(t, memory);
-  assert.match(evidence.context, /⟦P1⟧请⟦P2⟧带书。/u);
-  const table = JSON.parse(evidence.context.split('\n\n').at(-1));
-  assert.ok(table.people.P1 && table.people.P2);
-  assert.deepEqual(table.relationships, [['P1', 'older_sister', 'P2']]);
-  assert.doesNotMatch(evidence.context, /工具说明|剩余检索次数/u);
+  assert.equal(evidence.context, '记忆编号：m1\n程砚请姐姐带书。');
   assert.deepEqual(new Set(evidence.memoryIds), new Set(['a', 'b', 'c', 'role']));
   assert.equal(evidence.searchedMemories, 7);
   assert.equal(evidence.retrievalMode, 'on-demand');
+
+  const assistant = repository.ensureActorEntity({ agentId, actorRole: 'agent', actorKey: 'assistant', displayName: '铃音' }).entity;
+  const calls = [];
+  const session = createMemorySearchSession({ memory: { ...memory, search(query, options) {
+    calls.push(options.personEntityIds);
+    const result = memory.search();
+    result.records[0].memoryId = query;
+    if (calls.length === 2) {
+      result.records[0].document = { ...document, text: '程砚向程岚还书。' };
+      result.records.push({ memoryId: 'reminder', sourceTextLength: 7,
+        document: { text: '助手提醒带书。', personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: assistant.id }] } });
+    }
+    return result;
+  } } });
+  t.after(() => session.close());
+  const merged = await collectConversationEvidence({ messages: [{ role: 'user', content: '带书的约定' }],
+    searchSession: session, complete: async history => {
+      const tools = history.filter(message => message.role === 'tool');
+      if (tools.length) {
+        const reply = tools.at(-1).content;
+        assert.ok(reply.includes(tools.length === 1 ? '⟦P1⟧请⟦P2⟧带书。' : '⟦P1⟧向⟦P2⟧还书。'));
+        const table = JSON.parse(reply.split('\n\n').at(-1).split('\n')[0]);
+        assert.deepEqual(Object.keys(table.people), tools.length === 1 ? ['P1', 'P2'] : ['P1', 'P2', 'P3']);
+        assert.deepEqual(table.relationships, [['P1', 'older_sister', 'P2']]);
+      }
+      if (tools.length === 2) return { message: { role: 'assistant', content: '完成' } };
+      const args = { query: tools.length ? '程岚带书' : '带书', personRefs: ['P2'] };
+      return { message: { role: 'assistant', tool_calls: [{ id: String(tools.length), type: 'function',
+        function: { name: session.tool.name, arguments: JSON.stringify(args) } }] } };
+    } });
+  assert.deepEqual(calls, [[], [sister.id]]);
+  assert.equal(merged.context, '记忆编号：m1\n程砚请姐姐带书。\n\n记忆编号：m2\n程砚向姐姐还书。\n\n记忆编号：m3\n铃音提醒带书。');
+  await assert.rejects(session.execute({ query: '带书', personRefs: ['P99'] }), { code: 'INVALID_MEMORY_QUERY' });
+
+  const changed = createMemorySearchSession({ memory });
+  t.after(() => changed.close());
+  await assert.rejects(collectConversationEvidence({ messages: [{ role: 'user', content: '带书' }],
+    searchSession: changed, complete: async history => {
+      if (history.at(-1).role === 'user') return { message: { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function',
+        function: { name: changed.tool.name, arguments: '{"query":"带书"}' } }] } };
+      repository.setMemoryDeleted({ agentId, memoryId: 'role' });
+      return { message: { role: 'assistant', content: '完成' } };
+    } }), { code: 'MEMORY_PERSON_VIEW_CHANGED' });
+});
+
+test('handing off evidence adds no SQL beyond the validated tool dialogue as people increase', async t => {
+  const db = openMemoryDatabase();
+  t.after(() => db.close());
+  let executions = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = sql => {
+    const statement = prepare(sql);
+    for (const method of ['get', 'all', 'iterate', 'run']) {
+      const execute = statement[method].bind(statement);
+      statement[method] = (...args) => { executions++; return execute(...args); };
+    }
+    return statement;
+  };
+  const repository = new MemoryRepository(db), agentId = 'test';
+  const names = ['程砚', '铃音', '顾言', '沈柚', '顾清', '许昭', '秦川', '程岚'];
+  const people = names.map((displayName, index) => repository.ensureActorEntity({
+    agentId, actorRole: index ? 'agent' : 'user', actorKey: 'actor-' + index, displayName,
+  }).entity);
+  for (const count of [2, 8]) {
+    const text = names.slice(0, count).join('、');
+    const document = { text, personSpans: people.slice(0, count).map(({ id }, index) => ({
+      start_utf16: index * 3, end_utf16: index * 3 + 2, entity_id: id,
+    })) };
+    const memory = { agentId, withRepository: read => read(repository), search: () => ({
+      status: 'ready', records: [{ memoryId: 'participants', document, sourceTextLength: text.length }],
+    }) };
+    async function run(dialogue) {
+      const searchSession = createMemorySearchSession({ memory });
+      t.after(() => searchSession.close());
+      executions = 0;
+      const result = await dialogue({ searchSession, language: 'zh', messages: [{ role: 'user', content: '谁参加？' }],
+        complete: async history => ({ message: history.at(-1).role === 'tool'
+          ? { role: 'assistant', content: '完成' }
+          : { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function',
+            function: { name: searchSession.tool.name, arguments: '{"query":"参加"}' } }] } }) });
+      return { executions, result };
+    }
+    const baseline = await run(answerWithMemoryTools);
+    const handoff = await run(collectConversationEvidence);
+    assert.equal(handoff.result.context, '记忆编号：m1\n' + text);
+    assert.ok(baseline.executions > 0);
+    assert.equal(handoff.executions, baseline.executions);
+  }
 });
 
 test('plain and structured records respect the same page budget', async t => {
@@ -105,7 +190,8 @@ test('plain and structured records respect the same page budget', async t => {
 test('distinguishes empty, invalid and transport failures', async t => {
   const empty = { search: () => ({ status: 'no-match', records: [], searchedMemories: 9 }) };
   assert.equal((await collect(t, empty)).status, 'no-match');
-  const invalid = await collect(t, empty, {}, { query: '北极星', personRefs: ['P99'] });
+  assert.equal((await collect(t, empty, {}, { query: '北极星', personRefs: ['P99'] })).status, 'no-match');
+  const invalid = await collect(t, empty, {}, { query: '北极星', personRefs: ['m1'] });
   assert.equal(invalid.status, 'failed');
   assert.equal(invalid.searches[0].code, 'INVALID_MEMORY_QUERY');
   await assert.rejects(collect(t, { search() { throw new Error('search unavailable'); } }), /search unavailable/u);

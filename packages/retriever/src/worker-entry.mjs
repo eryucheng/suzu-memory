@@ -32,7 +32,7 @@ parentPort.on('message', async message => {
       parentPort.postMessage({ type: 'embedding', id, callId, ...payload });
     });
     const embeddingProvider = embedding ? Object.assign(text => requestEmbedding({ text }),
-      { model: embeddingModel, dimensions: embeddingDimensions }) : null;
+      { model: embeddingModel, modelAliases: message.embeddingAliases, dimensions: embeddingDimensions }) : null;
     if (embeddingProvider && embeddingBatch) embeddingProvider.embedMany = texts => requestEmbedding({ texts });
     const value = await retrieveMemories({ ...input, embeddingProvider, signal: controller.signal });
     const { unfoldedRecords } = value;

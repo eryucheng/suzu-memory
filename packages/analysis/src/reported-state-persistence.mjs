@@ -28,8 +28,11 @@ export function proposeReportedStateFromReview({
       proposal: null,
     };
   }
-  if (reviewResult.automaticStateWriteAllowed !== false) {
-    throw new Error("Reported state review must explicitly forbid automatic state writes.");
+  // Legacy reviews explicitly forbade direct writes. Only persistence may apply a validated proposal.
+  const legacy = reviewResult.automaticStateWriteAllowed;
+  const proposalOnly = reviewResult.stage === 'proposal' || (reviewResult.stage === undefined && legacy === false);
+  if (!proposalOnly || (legacy !== undefined && legacy !== false)) {
+    throw new Error("Reported state persistence requires a proposal-only review.");
   }
   const snapshot = reviewResult.snapshot;
   const target = snapshot?.target;

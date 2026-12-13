@@ -87,6 +87,7 @@ function normalizeProvider(value, kind) {
     ),
     ...(kind === "embedding"
       ? {
+        ...(Array.isArray(input.modelAliases) && { modelAliases: input.modelAliases.filter(alias => typeof alias === 'string').map(clean).filter(Boolean) }),
         dimensions: finiteInteger(input.dimensions, 0, 0, 100_000, `providers.${kind}.dimensions`),
       }
       : {
@@ -285,6 +286,7 @@ export function createProvidersFromMemoryConfig(config, {
       endpoint: embeddingConfig.endpoint || "embeddings",
       apiKey: secret(embeddingConfig, environment, "Embedding"),
       model: embeddingConfig.model,
+      modelAliases: embeddingConfig.modelAliases,
       dimensions: embeddingConfig.dimensions,
       timeoutMs: embeddingConfig.timeoutMs,
       maximumTransportAttempts: embeddingConfig.maximumTransportAttempts,
@@ -299,6 +301,7 @@ export function createProvidersFromMemoryConfig(config, {
   if (embedding) {
     embedding.embedMany = async (texts, context) => embeddingProvider().embedMany(texts, context);
     embedding.model = embeddingConfig.model;
+    embedding.modelAliases = embeddingConfig.modelAliases;
     embedding.dimensions = embeddingConfig.dimensions;
   }
   return Object.freeze({

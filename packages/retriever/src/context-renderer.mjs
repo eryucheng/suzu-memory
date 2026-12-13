@@ -357,7 +357,9 @@ export function createRecallPersonProjection(repository, agentId, { sourceView, 
       const codecs = material.map(group => codec.forGroup(group.id));
       const { people, relationships } = mergePersonModelTables(codecs);
       const table = Object.keys(people).length ? '\n\n' + JSON.stringify({ people, relationships }) : '';
-      return { texts: pages.map(({ record, value }) => codec.forGroup(personWorldKey(record.world || {})).encodeText(value)),
+      const scoped = pages.map(({ record }) => codec.forGroup(personWorldKey(record.world || {})));
+      return { texts: pages.map(({ value }, i) => scoped[i].encodeText(value)),
+        renderEvidence: index => scoped[index].renderEvidence(pages[index].value),
         table, people, relationships, references: codec.references,
         personMemoryIds: [...new Set(codecs.flatMap(group => group.evidence.map(([id]) => id)))] };
     }
@@ -392,9 +394,83 @@ export function deliveredSources(record, end = record.document?.text.length) {
     .map(range => range.source))];
 }
 
-export function fitRecallRecords(sections, maximum, project = literalProjection, language, unfoldedSections) {
+// Each quote is delivered from the beginning, even when the enclosing record
+// changes. Runs end at quote-relative UTF-16 offsets and identify the pages' anchors.
+function quotationPointer(runs, from) {
+  const refs = new Set(runs.filter(run => run.end > from).map(run => run.reference));
+  return '↪ ' + [...refs].join(', ');
+}
+
+function extendQuotation(runs, end, reference) {
+  const previous = runs.at(-1);
+  if (previous?.reference === reference) return [...runs.slice(0, -1), { end, reference }];
+  return [...runs, { end, reference }];
+}
+
+// Plan one owner for new text on this page. Later occurrences cost a pointer,
+// but their actual progress depends on the owner's accepted cut.
+function planQuotations(record, offset, delivered, planned) {
+  const quotes = [];
+  for (const quote of record.document?.quotations || []) {
+    if (quote.end <= offset) continue;
+    const runs = planned.get(quote.key) ?? delivered?.get(quote.key) ?? [];
+    const through = runs.at(-1)?.end ?? 0;
+    const start = Math.max(offset, quote.start);
+    const covered = quote.start + through;
+    const pointer = covered > start ? quotationPointer(runs, start - quote.start) : '';
+    quotes.push({ ...quote, covered, pointer });
+    if (covered < quote.end) planned.set(quote.key, extendQuotation(runs, quote.end - quote.start, record.memoryId));
+  }
+  return quotes;
+}
+
+// Keep original continuation offsets while counting each pointer as one atomic step.
+function pageEndings(boundaries, start, quotes, maximum = Infinity) {
+  const offset = boundaries[start];
+  const replacements = quotes.filter(quote => quote.pointer);
+  if (!replacements.length && maximum === Infinity) return boundaries.slice(start + 1);
+  const endings = [];
+  let saved = 0, next = 0;
+  for (let index = start + 1; index < boundaries.length; index++) {
+    const end = boundaries[index], quote = replacements[next];
+    if (quote && end > quote.start) {
+      if (end < quote.covered) continue;
+      saved += quote.covered - Math.max(quote.start, offset) - quote.pointer.length;
+      next++;
+    }
+    if (endings.length && end - offset - saved > maximum) break;
+    endings.push(end);
+  }
+  return endings;
+}
+
+function pageValue({ record, accessor, offset, base, quotes }, end, delivered, additions) {
+  let cursor = offset;
+  const parts = [];
+  for (const quote of quotes) {
+    if (quote.start >= end) break;
+    const runs = additions.get(quote.key) ?? delivered?.get(quote.key) ?? [];
+    const covered = quote.start + (runs.at(-1)?.end ?? 0);
+    const start = Math.max(offset, quote.start);
+    // A competing record cannot skip a suffix the first record has not sent.
+    if (covered < quote.covered) end = Math.min(end, covered);
+    if (covered > start) {
+      parts.push(accessor.slice(cursor, start), quotationPointer(runs, start - quote.start));
+      cursor = covered;
+    }
+    const through = Math.min(end, quote.end);
+    if (through > covered) {
+      additions.set(quote.key, extendQuotation(runs, through - quote.start, record.memoryId));
+    }
+  }
+  const tail = accessor.slice(cursor - base, end - base);
+  return { record, value: parts.length ? joinPersonText([...parts, tail]) : tail, end };
+}
+
+export function fitRecallRecords(sections, maximum, project = literalProjection, language, unfoldedSections, quotations) {
   const available = Math.max(0, Math.trunc(Number(maximum) || 0));
   const layout = createMountedRecordLayout(wording(language).episodeChild);
+  const planned = new Map();
   const parts = sections.map(record => {
     const label = recallRecordLabel(record.memoryId, language);
     const raw = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
@@ -404,18 +480,27 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
     const offset = record.textOffset || 0;
     const start = accessor.boundaries.indexOf(offset - base);
     if (start < 0) throw new RangeError('Invalid recall record offset.');
-    const endings = accessor.boundaries.slice(start + 1);
-    return { record, label, accessor, offset, base, endings,
+    const quotes = planQuotations(record, offset, quotations, planned);
+    const endings = pageEndings(accessor.boundaries, start, quotes, record.maximumBodyChars);
+    const part = { record, label, accessor, offset, base, endings, quotes,
       sourceLength: record.sourceTextLength ?? base + document.text.length };
+    part.valueAt = (end, additions) => pageValue(part, end, quotations, additions);
+    return part;
   }).filter(part => part.endings.length);
 
-  function render(selected, counts) {
-    if (!selected.length) return { text: '', records: [] };
-    const pages = selected.map((part, index) => {
+  function render(candidates, counts) {
+    if (!candidates.length) return { text: '', records: [] };
+    // Trials and discarded folded layouts must not reserve quotation references.
+    const newQuotations = new Map(), pages = [], selected = [];
+    candidates.forEach((part, index) => {
       const end = part.endings[counts[index] - 1] + part.base;
-      return { record: part.record, value: part.accessor.slice(part.offset - part.base, end - part.base), end };
+      const page = part.valueAt(end, newQuotations);
+      // A continuation waiting for its owner to reach the quote has no evidence yet.
+      if (page.end === part.offset) return;
+      pages.push(page);
+      selected.push(part);
     });
-    const projection = project(pages);
+    const { renderEvidence, ...projection } = project(pages);
     const seenRoots = new Set();
     const mountedFlags = [];
     const records = pages.map(({ record, end }, index) => {
@@ -429,15 +514,21 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
       return { ...fields, ...(evidenceSources && { evidenceSources }),
         ...(record.document && { document: record.document }), sourceTextLength: part.sourceLength, nextOffset, text };
     });
-    return { ...projection, text: layout.joinRecords(records, selected, mountedFlags) + projection.table, records };
+    const body = layout.joinRecords(records, selected, mountedFlags);
+    return { ...projection, newQuotations, text: body + projection.table, records,
+      // Only the accepted cut needs a readable copy, using its own scoped person snapshot.
+      get evidenceBody() {
+        if (!renderEvidence) return body;
+        const readable = records.map(({ nextOffset }, i) => ({
+          text: layout.formatBody(selected[i].label, renderEvidence(i) + (nextOffset === null ? '' : '…'), mountedFlags[i]),
+        }));
+        return layout.joinRecords(readable, selected, mountedFlags);
+      },
+    };
   }
 
-  const capped = parts.map(part => {
-    const maximum = part.record.maximumBodyChars ?? Infinity;
-    const cap = part.endings.findIndex(end => end + part.base - part.offset > maximum);
-    return cap < 0 ? part.endings.length : Math.max(1, cap);
-  });
-  const required = layout.measureRequiredChars(parts, capped);
+  const capped = parts.map(part => part.endings.length);
+  const required = layout.measureRequiredChars(parts);
   if (required <= available) {
     const wanted = render(parts, capped);
     const truncated = wanted.records.some(record => record.nextOffset !== null);
@@ -448,7 +539,7 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
   if (unfoldedSections) {
     // Folding relies on the content actually reaching the reader. A cut record
     // can lose the original evidence or its lifted annotations.
-    return { ...fitRecallRecords(unfoldedSections, maximum, project, language), usedUnfolded: true };
+    return { ...fitRecallRecords(unfoldedSections, maximum, project, language, undefined, quotations), usedUnfolded: true };
   }
   const selected = [];
   let fitted = render([], []);
@@ -510,9 +601,11 @@ function formatUtteranceNeighbors(utteranceNeighbors, options, { precedingContex
     parts = parts.map((part, index) => boundedPersonText(part, limits[index]));
   }
   const beforeCount = beforeNodes.length;
+  const neighbors = parts.map((text, index) => ({ text, node: items[index].node,
+    source: { kind: 'neighbor', memoryId: items[index].node.id } }));
   return {
-    beforeParts: parts.slice(0, beforeCount),
-    afterParts: parts.slice(beforeCount),
+    beforeParts: neighbors.slice(0, beforeCount),
+    afterParts: neighbors.slice(beforeCount),
     neighborIds: items.map(({ node }) => node.id),
   };
 }
@@ -526,6 +619,18 @@ function sameUtteranceNeighbors(left, right) {
     ...(entry.after || []).map(item => item.id),
   ].join('\u001f');
   return key(left) === key(right);
+}
+
+// State and preference witnesses store the source speaker before the verbatim text.
+// Only index intact literal bodies; excerpts and clipped neighbors cannot stand in for a turn.
+function quotationRange(node, part, end) {
+  const witness = node.metadata?.stateEvidence ?? node.metadata?.preferenceEvidence;
+  const id = node.kind === 'utterance' ? node.id : witness?.memoryId;
+  if (!id) return;
+  const content = boundedText(node.content, Infinity);
+  const body = witness ? content.replace(/^[^\n：:]+(?:：|: )/u, '') : content;
+  if (!body || !part.text.endsWith(body) || part.personSpans.some(span => span.end_utf16 > part.text.length - body.length)) return;
+  return { start: end - body.length, end, key: id + ':' + createHash('sha256').update(body).digest('hex') };
 }
 
 function recallRecord(node, primary, explanations, options, headers = [], utteranceNeighbors = null) {
@@ -544,21 +649,24 @@ function recallRecord(node, primary, explanations, options, headers = [], uttera
   const later = report ? [joinPersonText([laterReport + colon,
     fullBody(report, { ...options, showRecallDate: true, scopedException: false })])] : [];
   const primarySource = { kind: 'primary', memoryId: node.id };
-  const neighbor = (text, index) => ({ text, source: { kind: 'neighbor', memoryId: neighborIds[index] } });
   const parts = [
     ...headers.map(text => ({ text, source: primarySource })),
-    ...beforeParts.map(neighbor),
-    { text: primaryPart, source: primarySource },
-    ...afterParts.map((text, index) => neighbor(text, beforeParts.length + index)),
+    ...beforeParts,
+    { text: primaryPart, source: primarySource, node },
+    ...afterParts,
     ...later.map(text => ({ text, source: { kind: 'later-report', memoryId: report.id } })),
     ...explanations,
   ];
   const document = joinPersonText(parts.map(part => part.text), '\n');
   const textVersion = createHash('sha256').update(JSON.stringify(document)).digest('hex');
   let cursor = 0;
-  document.sourceRanges = parts.map(({ text: value, source }) => {
+  document.sourceRanges = parts.map(({ text: value, source, node }) => {
     const start = cursor;
     cursor += value.text.length + 1;
+    if (options.deferRecordRendering && node) {
+      const quote = quotationRange(node, value, cursor - 1);
+      if (quote) (document.quotations ??= []).push(quote);
+    }
     return { start, end: cursor - 1, source };
   });
   const position = options.recordOffsets?.[node.id];

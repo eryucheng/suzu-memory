@@ -4,6 +4,8 @@
 
 ## 模型检索工具
 
+`date` 与 `offset` 二选一。两者同时填写时，工具返回 `INVALID_MEMORY_QUERY`，移除其中一个即可重试。
+
 `suzu_memory_search` 只需填写 `query`，保留完整问题和原有时间措辞。明确限定日期时，在顶层填 `date`，支持 `YYYY`、`YYYY-MM`、`YYYY-MM-DD` 和 `..` 连接的闭区间。例如 `"2023-05..2023-07"` 包含 5 月 1 日至 7 月 31 日。也可填 `offset` 选择相对日历周期，如 `"-1month"` 表示上个月，`"0week"` 表示本周。程序用查询时钟和检索时区换算。没有日期范围时，`order: "latest"` 表示「上次」，`order: "recent"` 表示「最近」。日期范围与排序同时有效时，优先应用日期范围。
 
 日期窗口内可用 `topic` 指定要查的人或事，空字符串表示只浏览指定日期，无需生成查询向量。「两个月前」等措辞可留在 `query`，由文本时间解析计算近似窗口。单独填写 `topic` 时沿用原查询。明确指定了不存在的日期或倒序区间时，工具会提示更正。旧工具调用仍支持 `time` 对象及其 `weekday`、`month`、`day`、`boundary` 和 `through`。例如「下周三到周五」仍可传 `time: { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 5 }, topic: '' }`。

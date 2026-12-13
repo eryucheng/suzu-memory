@@ -1,5 +1,5 @@
 import { resolveCalendarArguments, dateKeyInTimeZone, decodePersonText, personTextEntityIds, slicePersonText, createPersonTextAccessor,
-  executionEventSourceView, personModelTextInstruction } from '@suzu-memory/core';
+  executionEventSourceView, personModelTextInstruction, isPersonReference } from '@suzu-memory/core';
 import { DEFAULT_RETRIEVAL_OPTIONS, fitRecallRecords, recallRecordLabel, createRecallPersonProjection } from '@suzu-memory/retriever';
 
 const wording = language => (zh, en) => language === 'en' ? en : zh;
@@ -10,16 +10,16 @@ function memorySearchTool(language) {
   const say = wording(language);
   return Object.freeze({
     name: 'suzu_memory_search',
-    description: say('检索此前对话中的人物、事件或原话。用 ⟦P1⟧ 引用人物。关系按持有人、关系、对端排列。继续读同一条时沿用原参数。',
-      'Search past conversations for people, events, or quotes. Cite people as ⟦P1⟧. Relationships list holder, relation, and counterpart. Repeat the same arguments to continue reading a record.'),
+    description: say('检索此前对话中的人物、事件或原话。用 ⟦P1⟧ 引用人物。关系按持有人、关系、对端排列。有续文时沿用原参数。',
+      'Search past conversations for people, events, or quotes. Cite people as ⟦P1⟧. Relationships list holder, relation, and counterpart. Repeat for a continuation.'),
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
         query: { type: 'string', description: say('检索问题，保留原有时间措辞。', 'Search question, keeping its original time wording.') },
         date: { type: 'string', description: say('限定日历范围，如 2023、2023-05、2023-05-12 或 2023-05..2023-07。',
           'Filter by date or inclusive range, e.g. 2023, 2023-05, 2023-05-12, or 2023-05..2023-07.') },
-        offset: { type: 'string', description: say('相对日历周期，如 -1day、0week、-1month 或 1year。',
-          'Relative calendar period, e.g. -1day, 0week, -1month, or 1year.') },
+        offset: { type: 'string', description: say('与 date 二选一。相对周期，如 -1day、0week、-1month 或 1year。',
+          'Instead of date, use e.g. -1day, 0week, -1month, or 1year.') },
         order: { type: 'string', enum: ['latest', 'recent'], description: say('无日期范围时，用于查上次或最近。',
           'Last occurrence or recent activity without a date filter.') },
         topic: { type: 'string', description: say('指定日期范围内的检索主题。空字符串表示只查日期。',
@@ -27,7 +27,8 @@ function memorySearchTool(language) {
         limit: { type: 'integer', minimum: 1, maximum: 10,
           description: say('返回条数。', 'Number of records.') },
         personRefs: { type: 'array', items: { type: 'string' },
-          description: say('people 表中的编号，如 P1。', 'Returned people references, e.g. P1.') },
+          description: say('首次检索省略。后续仅填本次回答已返回的 people 表编号，如 P1。',
+            'Omit on the first search. Then use only IDs from people returned in this answer, e.g. P1.') },
         anchors: { type: 'array', maxItems: 3, items: { type: 'string' },
           description: say('沿返回的记忆编号查关联，如 m1。', 'Follow returned memory references, e.g. m1.') },
       }, required: ['query'],
@@ -53,7 +54,11 @@ function calendarPoint({ date, offset, weekday, month, day, boundary } = {}) {
 
 function searchToolTime({ time, date, offset, order, topic }, anchor, say) {
   const legacy = typeof time === 'string' ? { date: time } : time;
-  const point = calendarPoint({ ...legacy, ...(date != null && { date }), ...(offset != null && { offset }) });
+  const input = { ...legacy, ...(date != null && { date }), ...(offset != null && { offset }) };
+  const point = calendarPoint(input);
+  if (point?.date && calendarPoint({ offset: input.offset })) {
+    throw invalid(say('date 与 offset 只能填写一个，请移除其中一个。', 'Choose either date or offset; remove the other.'));
+  }
   const through = legacy?.through && calendarPoint(legacy.through);
   const range = point && resolveCalendarArguments(anchor, through ? { ...point, through } : point, { compact: true });
   if ((point && !range) || (legacy?.through != null && !through)) {
@@ -82,6 +87,7 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
   const say = wording(language);
   let references = new Map();
   const sent = [];
+  const quotations = new Map();
   let used = false;
   const read = callback => typeof memory?.withRepository === 'function' && memory.agentId
     ? memory.withRepository(repository => callback(repository, executionEventSourceView(repository, memory.agentId)),
@@ -97,10 +103,12 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
     }
   };
   const project = (records, maximum, at, speakerEntityId, unfolded) => read((repository, sourceView) => {
-    if (!repository) return fitRecallRecords(records, maximum, undefined, language, unfolded);
-    assertCurrent(repository, sourceView);
-    const fitted = fitRecallRecords(records, maximum,
-      createRecallPersonProjection(repository, memory.agentId, { sourceView, at, references, speakerEntityId, language }), language, unfolded);
+    if (repository) assertCurrent(repository, sourceView);
+    const render = repository ? createRecallPersonProjection(repository, memory.agentId,
+      { sourceView, at, references, speakerEntityId, language }) : undefined;
+    const fitted = fitRecallRecords(records, maximum, render, language, unfolded, quotations);
+    for (const [key, runs] of fitted.newQuotations || []) quotations.set(key, runs);
+    if (!repository) return fitted;
     if (fitted.references) references = fitted.references;
     if (fitted.records.length) used = true;
     const material = fitted.records.filter(record => record.document)
@@ -111,12 +119,13 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
     return fitted;
   });
   const resolvePerson = ref => [...references].find(([, reference]) => reference === ref)?.[0];
-  return { project, resolvePerson, instruction: personModelTextInstruction(language),
+  return { project, resolvePerson, get hasPersonRefs() { return references.size > 0; }, instruction: personModelTextInstruction(language),
     decode(text) {
       if (!used) return text;
       const value = decodePersonText(text, resolvePerson);
       return read((repository, sourceView) => {
         assertCurrent(repository, sourceView);
+        if (!value.personSpans.length) return value.text;
         const typed = createPersonTextAccessor(value);
         const views = new Map(sent.flatMap(({ at, speakerEntityId, material }) => material.flatMap(({ record, value }) =>
           personTextEntityIds(value).map(id => [id, { world: record.world, at, speakerEntityId }]))));
@@ -132,7 +141,7 @@ export function createMemoryAnswerProjection({ memory, sourceScope, signal, lang
         return parts.join('') + value.text.slice(offset);
       });
     },
-    close() { sent.length = 0; references.clear(); used = false; },
+    close() { sent.length = 0; references.clear(); quotations.clear(); used = false; },
   };
 }
 
@@ -148,7 +157,7 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
   const maximumCalls = maximumSearches === Infinity ? Infinity : positive(maximumSearches, 6, 'maximumSearches');
   const maximumRecords = positive(maximumContextMemories, DEFAULT_RETRIEVAL_OPTIONS.maximumContextMemories, 'maximumContextMemories');
   const maximumChars = positive(maximumContextChars, DEFAULT_RETRIEVAL_OPTIONS.maximumContextChars, 'maximumContextChars');
-  const requests = new Map(), seen = new Set(), positions = new Map();
+  const requests = new Map(), deliveredQueries = new Set(), seen = new Set(), positions = new Map();
   const memoryIdsByReference = new Map(), referencesByMemoryId = new Map();
   const say = wording(language);
   const tool = language === 'en' ? ENGLISH_MEMORY_SEARCH_TOOL : MEMORY_SEARCH_TOOL;
@@ -166,7 +175,7 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
     if (closedReason) return;
     closedReason = reason;
     for (const request of requests.values()) request.controller.abort(reason);
-    requests.clear();
+    requests.clear(); deliveredQueries.clear();
     projection.close(); seen.clear(); positions.clear(); memoryIdsByReference.clear(); referencesByMemoryId.clear();
     ownerSignal?.removeEventListener('abort', onOwnerAbort);
   };
@@ -188,6 +197,91 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
         new DOMException('No callers remain for this search.', 'AbortError'));
     }
   }
+  function parseArguments(args) {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      throw invalid(say('工具参数应为包含 query 的对象。', 'Provide an object with a query field.'));
+    }
+    const query = typeof args?.query === 'string' ? args.query.trim() : '';
+    if (!query || query.length > 2000) throw invalid(say('query 应为 1—2000 字符。', 'query must have 1 to 2,000 characters.'));
+    const anchors = [...new Set(referencesFrom(args.anchors))];
+    if (anchors.some(reference => !memoryIdsByReference.has(reference))) {
+      throw invalid(say('anchors 只能使用本次回答已返回的记忆编号，例如 m1。', 'Use references already returned in this answer, such as m1, in anchors.'));
+    }
+    const refs = args.personRefs === undefined ? [] : Array.isArray(args.personRefs) ? args.personRefs : [args.personRefs];
+    const premature = stats.calls === 0 && projection.hasPersonRefs === false
+      && refs.every(ref => typeof ref === 'string' && isPersonReference(ref.trim()));
+    const personEntityIds = premature ? [] : [...new Set(refs.map(ref => {
+      const id = typeof ref === 'string' && ref.trim() && projection.resolvePerson(ref.trim());
+      if (!id) throw invalid(say('personRefs 只能使用本次回答已返回的人物编号，例如 P1。',
+        'Use person references already returned in this answer, such as P1, in personRefs.'));
+      return id;
+    }))].sort();
+    const now = searchOptions.now ?? new Date();
+    const modelTime = args.date != null || args.offset != null || args.order != null || args.time != null;
+    const requestDay = modelTime || searchOptions.time != null ? dateKeyInTimeZone(now,
+      searchOptions.options?.timeZone ?? memory.defaults?.retrieval?.timeZone) : null;
+    const toolTime = modelTime ? searchToolTime(args, requestDay, say) : undefined;
+    const time = toolTime ?? searchOptions.time ?? undefined;
+    const requestedLimit = ['number', 'string'].includes(typeof args.limit) ? Number(args.limit) : NaN;
+    const limit = Math.min(Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 10) : maximumRecords,
+      maximumRecords);
+    const normalizedAnchors = anchors.slice(0, 3).map(reference => memoryIdsByReference.get(reference)).sort();
+    return { query, normalizedAnchors, personEntityIds, now, requestDay, time, toolTime, limit };
+  }
+
+  function fitPage(result, limit) {
+    function numberPage(records) {
+      const numbered = [], originals = new Map(), selectedIds = new Set();
+      let newReferences = 0, duplicates = 0;
+      for (const record of records) {
+        if (seen.has(record.memoryId) || selectedIds.has(record.memoryId)) { duplicates++; continue; }
+        if (numbered.length >= limit) break;
+        const existingReference = referencesByMemoryId.get(record.memoryId);
+        const reference = existingReference || `m${memoryIdsByReference.size + newReferences + 1}`;
+        const offset = record.textOffset || 0;
+        const position = positions.get(record.memoryId);
+        const consumed = record.textVersion && record.textVersion !== position?.textVersion ? 0 : position?.offset || 0;
+        const start = Math.max(offset, consumed);
+        const label = recallRecordLabel(record.memoryId, result.language);
+        const text = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
+        const end = record.nextOffset ?? record.sourceTextLength ?? offset + text.length;
+        if (start >= end) { duplicates++; continue; }
+        originals.set(reference, record);
+        selectedIds.add(record.memoryId);
+        if (!existingReference) newReferences++;
+        numbered.push({ ...record, document: record.document, memoryId: reference, textOffset: start,
+          text: recallRecordLabel(reference, language) + text.slice(start - offset, end - offset) });
+      }
+      return { numbered, originals, duplicates, records };
+    }
+    let page = numberPage(result.records || []);
+    let unfolded = result.unfoldedRecords && numberPage(result.unfoldedRecords);
+    if (unfolded && (page.numbered.length !== page.records.length || page.numbered.some(record => record.textOffset))) {
+      page = unfolded;
+      unfolded = undefined;
+    }
+    const prefix = !stats.emittedRecords && result.guidance ? result.guidance + '\n\n' : '';
+    const footer = Number.isFinite(maximumCalls)
+      ? say(`\n剩余检索次数：${maximumCalls - stats.calls}。`, `\nSearches remaining: ${maximumCalls - stats.calls}.`) : '';
+    const fitted = projection.project(page.numbered, maximumChars - prefix.length - footer.length,
+      result.personAt, result.speakerEntityId, unfolded?.numbered);
+    if (fitted.usedUnfolded) page = unfolded;
+    return { page, fitted, text: prefix + fitted.text + footer };
+  }
+
+  function commitDelivery(queryKey, memoryIds, records, text) {
+    deliveredQueries.add(queryKey);
+    for (const [index, id] of memoryIds.entries()) {
+      const delivered = records[index];
+      if (delivered.nextOffset == null) { seen.add(id); positions.delete(id); }
+      else positions.set(id, { offset: delivered.nextOffset, textVersion: delivered.textVersion });
+      memoryIdsByReference.set(delivered.memoryId, id);
+      referencesByMemoryId.set(id, delivered.memoryId);
+    }
+    stats.emittedRecords += records.length;
+    stats.emittedChars += text.length;
+  }
+
   return {
     tool,
     formatToolError: message => say('工具参数无效：', 'Invalid search arguments: ') + message,
@@ -199,44 +293,20 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
     async execute(args, { signal } = {}) {
       signal?.throwIfAborted();
       if (closedReason) throw closedReason;
-      if (!args || typeof args !== 'object' || Array.isArray(args)) {
-        throw invalid(say('工具参数应为包含 query 的对象。', 'Provide an object with a query field.'));
-      }
-      const query = typeof args?.query === 'string' ? args.query.trim() : '';
-      if (!query || query.length > 2000) throw invalid(say('query 应为 1—2000 字符。', 'query must have 1 to 2,000 characters.'));
-      const anchors = [...new Set(referencesFrom(args.anchors))];
-      if (anchors.some(reference => !memoryIdsByReference.has(reference))) {
-        throw invalid(say('anchors 只能使用本次回答已返回的记忆编号，例如 m1。', 'Use references already returned in this answer, such as m1, in anchors.'));
-      }
-      const refs = args.personRefs === undefined ? [] : Array.isArray(args.personRefs) ? args.personRefs : [args.personRefs];
-      const personEntityIds = [...new Set(refs.map(ref => {
-        const id = typeof ref === 'string' && ref.trim() && projection.resolvePerson(ref.trim());
-        if (!id) throw invalid(say('personRefs 只能使用本次回答已返回的人物编号，例如 P1。',
-          'Use person references already returned in this answer, such as P1, in personRefs.'));
-        return id;
-      }))].sort();
-      const now = searchOptions.now ?? new Date();
-      const modelTime = args.date != null || args.offset != null || args.order != null || args.time != null;
-      const requestDay = modelTime || searchOptions.time != null ? dateKeyInTimeZone(now,
-        searchOptions.options?.timeZone ?? memory.defaults?.retrieval?.timeZone) : null;
-      const toolTime = modelTime ? searchToolTime(args, requestDay, say) : undefined;
-      const time = toolTime ?? searchOptions.time ?? undefined;
+      const { query, normalizedAnchors, personEntityIds, now, requestDay, time, toolTime, limit } = parseArguments(args);
       if (stats.calls >= maximumCalls) {
         return notice('budget-exhausted', say('本次检索次数已用完。', 'Search limit reached.'));
       }
       stats.calls++;
-      const requestedLimit = ['number', 'string'].includes(typeof args.limit) ? Number(args.limit) : NaN;
-      const limit = Math.min(Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 10) : maximumRecords,
-        maximumRecords);
-      const normalizedAnchors = anchors.slice(0, 3).map(reference => memoryIdsByReference.get(reference)).sort();
       const excludedMemoryIds = [...new Set([
         ...(Array.isArray(searchOptions.options?.excludedMemoryIds) ? searchOptions.options.excludedMemoryIds : []), ...seen,
       ])].sort();
       const recordOffsets = Object.fromEntries(positions);
       const timeKey = JSON.stringify(time, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-      const key = JSON.stringify([query.normalize('NFKC').replace(/\s+/gu, ' '), limit,
-        normalizedAnchors, personEntityIds, excludedMemoryIds, recordOffsets, time ? requestDay : null, timeKey, Boolean(toolTime)]);
+      const queryKey = JSON.stringify([query.normalize('NFKC').replace(/\s+/gu, ' '), limit,
+        normalizedAnchors, personEntityIds, time ? requestDay : null, timeKey, Boolean(toolTime)]);
+      const key = JSON.stringify([queryKey, excludedMemoryIds, recordOffsets]);
       let pending = requests.get(key);
       if (pending?.controller.signal.aborted) { requests.delete(key); pending = null; }
       if (pending) stats.duplicateQueries++;
@@ -259,67 +329,23 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
       const result = await waitFor(pending, signal);
       signal?.throwIfAborted();
       if (closedReason) throw closedReason;
-      function numberPage(records) {
-        const numbered = [], originals = new Map(), selectedIds = new Set();
-        let newReferences = 0, duplicates = 0;
-        for (const record of records) {
-          if (seen.has(record.memoryId) || selectedIds.has(record.memoryId)) { duplicates++; continue; }
-          if (numbered.length >= limit) break;
-          const existingReference = referencesByMemoryId.get(record.memoryId);
-          const reference = existingReference || `m${memoryIdsByReference.size + newReferences + 1}`;
-          const offset = record.textOffset || 0;
-          const position = positions.get(record.memoryId);
-          const consumed = record.textVersion && record.textVersion !== position?.textVersion ? 0 : position?.offset || 0;
-          const start = Math.max(offset, consumed);
-          const label = recallRecordLabel(record.memoryId, result.language);
-          const text = record.text?.startsWith(label) ? record.text.slice(label.length) : record.text || '';
-          const end = record.nextOffset ?? record.sourceTextLength ?? offset + text.length;
-          if (start >= end) { duplicates++; continue; }
-          originals.set(reference, record);
-          selectedIds.add(record.memoryId);
-          if (!existingReference) newReferences++;
-          numbered.push({ ...record, document: record.document, memoryId: reference, textOffset: start,
-            text: recallRecordLabel(reference, language) + text.slice(start - offset, end - offset) });
-        }
-        return { numbered, originals, duplicates, records };
-      }
-      let page = numberPage(result.records || []);
-      let unfolded = result.unfoldedRecords && numberPage(result.unfoldedRecords);
-      if (unfolded && (page.numbered.length !== page.records.length || page.numbered.some(record => record.textOffset))) {
-        page = unfolded;
-        unfolded = undefined;
-      }
-      const guidance = !stats.emittedRecords && result.guidance ? result.guidance + '\n\n' : '';
-      const prefix = guidance;
-      const footer = Number.isFinite(maximumCalls)
-        ? say(`\n剩余检索次数：${maximumCalls - stats.calls}。`, `\nSearches remaining: ${maximumCalls - stats.calls}.`) : '';
-      const fitted = projection.project(page.numbered, maximumChars - prefix.length - footer.length,
-        result.personAt, result.speakerEntityId, unfolded?.numbered);
-      if (fitted.usedUnfolded) page = unfolded;
+      const { page, fitted, text } = fitPage(result, limit);
       stats.duplicateRecords += page.duplicates;
       const records = fitted.records.map(({ document, ...delivered }) => ({
         ...delivered, memoryId: page.originals.get(delivered.memoryId).memoryId,
       }));
       const memoryIds = records.map(record => record.memoryId);
-      const text = prefix + fitted.text + footer;
       if (!records.length) {
-        if (page.records.some(record => !seen.has(record.memoryId))) {
-          return notice(result.status, say('匹配记录超出本次返回长度。', 'The matching records exceed the response budget.'), result);
+        if (page.numbered.length) {
+          return notice('page-budget-insufficient', say('匹配记录超出本次返回长度。', 'The matching records exceed the response budget.'), result);
         }
-        return notice(result.status === 'ready' ? 'already-seen' : result.status,
-          result.status === 'ready' ? say('本次检索没有新增记录。', 'No new records from this search.')
+        const read = result.status === 'ready' || (result.status === 'no-match' && deliveredQueries.has(queryKey));
+        return notice(read ? 'already-seen' : result.status,
+          read ? say('本次检索没有新增记录。', 'No new records from this search.')
             : say('未找到匹配记录。', 'No matching records found.'), result);
       }
-      for (const [index, id] of memoryIds.entries()) {
-        const delivered = fitted.records[index];
-        if (delivered.nextOffset == null) { seen.add(id); positions.delete(id); }
-        else positions.set(id, { offset: delivered.nextOffset, textVersion: delivered.textVersion });
-        memoryIdsByReference.set(delivered.memoryId, id);
-        referencesByMemoryId.set(id, delivered.memoryId);
-      }
-      stats.emittedRecords += records.length;
-      stats.emittedChars += text.length;
-      return { status: result.status, text, evidenceText: fitted.text, personMemoryIds: fitted.personMemoryIds,
+      commitDelivery(queryKey, memoryIds, fitted.records, text);
+      return { status: result.status, text, evidenceText: fitted.text, evidenceBody: fitted.evidenceBody, personMemoryIds: fitted.personMemoryIds,
         memoryIds, records, result, remaining: remaining() };
     },
   };

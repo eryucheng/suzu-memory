@@ -128,6 +128,9 @@ test('model groups share stable short IDs with source and world restricted names
   assert.deepEqual(codec.forGroup('second').people, { P2: ['用户', '匿名用户'] });
   assert.deepEqual(codec.forGroup('story').people, { P3: ['人物'] });
   const scoped = codec.forGroup('first');
+  assert.equal(scoped.renderEvidence(typed('one')), '苏洛带来了胶卷');
+  assert.equal(codec.forGroup('second').renderEvidence(typed('two')), '匿名用户带来了胶卷');
+  assert.throws(() => scoped.renderEvidence(typed('character')), /model group/);
   assert.deepEqual(scoped.encodeFields({ actor: 'one', content: typed('one'), ordinary: 'P2' },
     { entityFields: ['actor'], textFields: ['content'] }), { actor: 'P1', content: '⟦P1⟧带来了胶卷', ordinary: 'P2' });
   assert.throws(() => scoped.decodeText('⟦P2⟧'), /model group/);
@@ -156,6 +159,9 @@ test('a grouped request exposes only names visible at every group cutoff and sou
   assert.deepEqual(codec.forGroup('current').people.P1, ['用户', '新名字']);
   assert.deepEqual(codec.forGroup('past').people.P1, ['用户', '读者']);
   assert.deepEqual(codec.forGroup('hidden').people.P1, ['用户', '读者']);
+  assert.equal(codec.forGroup('current').renderEvidence(typed('owner')), '新名字带来了胶卷');
+  assert.equal(codec.forGroup('past').renderEvidence(typed('owner')), '读者带来了胶卷');
+  assert.equal(codec.forGroup('hidden').renderEvidence(typed('owner')), '读者带来了胶卷');
   assert.deepEqual(codec.people.P1, ['用户']);
   const wider = { sourceIds: new Set([source.id]), allows: row => row.id === memory.id };
   const narrowed = createPersonModelCodec({ repository, agentId, sourceView: restricted, groups: [{ ...current, entityIds: ['owner'], sourceView: wider }] });

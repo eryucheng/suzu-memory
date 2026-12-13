@@ -254,7 +254,7 @@ test('a dated topic sends an embedding request only when a compatible stored vec
     const embeddingProvider = Object.assign(async () => {
       requests++;
       return { model: 'calendar-test-provider-label', vector: [1, 0, 0] };
-    }, { model: 'calendar-test', dimensions: 3 });
+    }, { model: 'calendar-test', modelAliases: ['calendar-test-provider-label'], dimensions: 3 });
     const search = date => recall('当天聊过灯塔博物馆吗？', { execution, strictCalendar: true },
       { time: { date, topic: '灯塔博物馆' }, embeddingProvider });
     const lexicalOnly = await search('2026-10-19');
@@ -325,12 +325,17 @@ test('embedding failures retain successful routes and record each actual receipt
       calls.push(text);
       const original = text.includes('2026');
       const receipt = { model: 'calendar-test', requestId: text, usage: { prompt_tokens: 3, total_tokens: 3 } };
-      if (original === (failed === 'original')) throw Object.assign(new Error('temporary provider failure'), receipt);
+      if (original === (failed === 'original')) throw Object.assign(new Error('temporary provider failure: Bearer private-token'), receipt);
       return { ...receipt, vector: original ? [1, 0, 0] : [0, 1, 0] };
     };
     const result = await recall(mealQuery, { execution: 'inline' }, { embeddingProvider, usageLedgerPath });
     assert.equal(result.status, 'ready');
     assert.equal(result.vector.status, 'ready');
+    const success = result.queryRoutes.find(route => route.name !== failed).vector;
+    assert.equal(result.vector.queryText, success.queryText);
+    assert.equal(result.vector.querySource, success.querySource);
+    assert.match(result.queryRoutes.find(route => route.name === failed).vector.warning, /temporary provider failure/u);
+    assert.doesNotMatch(JSON.stringify(result.queryRoutes), /private-token/u);
     assert.match(result.vector.warning, /temporary provider failure/u);
     assert.equal(result.candidates.some(candidate => candidate.memoryId === 'meal'), failed === 'original');
     assert.equal(result.candidates.some(candidate => candidate.memoryId === 'ordinary-outside'), failed === 'calendar-topic');
@@ -349,6 +354,7 @@ test('embedding failures retain successful routes and record each actual receipt
   const failed = await recall(mealQuery, { execution: 'worker' }, { embeddingProvider: failedBatch, usageLedgerPath });
   assert.equal(failed.status, 'no-match');
   assert.equal(failed.vector.status, 'error');
+  assert.ok(failed.queryRoutes.every(route => route.vector.warning.includes('batch unavailable')));
   assert.equal(batches, 1);
   assert.equal(fs.readFileSync(usageLedgerPath, 'utf8').trim().split('\n').length, 1);
 });
@@ -381,4 +387,22 @@ test('date routing avoids extra requests without a scoped topic and cancels an a
   await rejected;
   await closeRetrievalWorkers();
   assert.equal(cancelled, true);
+});
+
+test('ordinary and date-scoped retrieval use the same declared vector space', async t => {
+  const recall = fixture(t, [{ id: 'museum', eventDate: '2026-10-20', embedding: [1, 0] }]);
+  for (const execution of ['inline', 'worker']) for (const scoped of [false, true]) {
+    for (const [model, vector, compatible] of [['calendar-test', [1, 0], true], ['channel', [1, 0], true],
+      ['other', [1, 0], false], ['calendar-test', [1, 0, 0], false]]) {
+      const embeddingProvider = Object.assign(async () => ({ model, vector }),
+        { model: 'calendar-test', modelAliases: ['channel'], dimensions: 2 });
+      const result = await recall('灯塔博物馆', { execution, strictCalendar: scoped },
+        { embeddingProvider, ...(scoped && { time: { date: '2026-10-20', topic: '灯塔博物馆' } }) });
+      assert.ok(result.records.some(record => record.memoryId === 'museum'));
+      assert.equal(result.vector.model, 'calendar-test');
+      assert.equal(result.vector.receiptModel, model);
+      assert.equal(result.vector.status, compatible ? 'ready' : 'error');
+      if (!compatible) assert.match(result.vector.warning, /模型|维度/u);
+    }
+  }
 });

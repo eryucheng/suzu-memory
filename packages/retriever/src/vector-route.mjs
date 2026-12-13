@@ -1,5 +1,5 @@
 import { appendUsageEvent } from '@suzu-memory/usage-ledger';
-import { withEventSourceExecution } from '@suzu-memory/core';
+import { withEventSourceExecution, resolveEmbeddingModel } from '@suzu-memory/core';
 import { planVectorQuery } from './query.mjs';
 
 function clean(value) {
@@ -95,15 +95,24 @@ async function vectorScoresInExecution({
   return plans.map(plan => {
     if (!plan.text) return { status: 'not-run', scores: new Map(), usageRecorded: false };
     const { response, failure, vector, usageRecorded, warning } = received.get(plan.text);
-    const metadata = { queryText: plan.text, querySource: plan.source, usageRecorded };
-    if (failure) return { ...metadata, status: 'error', scores: new Map(),
-      warning: [`Embedding 不可用，已退回文本检索：${failure.message}`, warning].filter(Boolean).join('；') };
-    const model = available ? configuredModel : response.model;
-    const vectors = vectorsByDimensions(model).get(vector.length) ?? new Map();
+    const receiptModel = clean(response.model);
+    const metadata = { queryText: plan.text, querySource: plan.source, usageRecorded, receiptModel };
+    try {
+      if (failure) throw failure;
+      metadata.model = resolveEmbeddingModel(embeddingProvider, receiptModel, configuredModel);
+      if (!vector?.length || (dimensions && dimensions !== vector.length)) {
+        throw new Error(`Embedding 维度发生变化：预期 ${dimensions || '>0'}，实际 ${vector?.length || 0}。`);
+      }
+    } catch (error) {
+      const message = clean(error.message).replace(/(Bearer\s+|(?:api[_-]?key|token)=)[^\s&,;]+/giu, '$1***');
+      return { ...metadata, model: configuredModel || receiptModel, status: 'error', scores: new Map(),
+        warning: [`Embedding 不可用，已退回文本检索：${message}`, warning].filter(Boolean).join('；') };
+    }
+    const vectors = vectorsByDimensions(metadata.model).get(vector.length) ?? new Map();
     const scoped = plan.eligibleMemoryIds === eligibleMemoryIds ? vectors
       : new Map(plan.eligibleMemoryIds.ids().filter(id => vectors.has(id)).map(id => [id, vectors.get(id)]));
     return { ...metadata, status: scoped.size ? 'ready' : 'missing-index',
       scores: new Map([...scoped].map(([id, embedding]) => [id, dot(vector, embedding)])),
-      vectors: scoped, model: response.model, indexedMemories: scoped.size, dimensions: vector.length, warning };
+      vectors: scoped, indexedMemories: scoped.size, dimensions: vector.length, warning };
   });
 }

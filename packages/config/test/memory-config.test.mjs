@@ -140,6 +140,7 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
       embedding: {
         baseUrl: "https://example.test/v1",
         model: "test-embedding",
+        modelAliases: ["channel"],
         apiKeyEnv: "TEST_API_KEY",
         dimensions: 3,
       },
@@ -153,7 +154,7 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
       requests.push({ url, request });
       if (String(url).endsWith("/embeddings")) {
         return new Response(JSON.stringify({
-          model: "test-embedding",
+          model: "channel",
           data: [{ index: 0, embedding: [1, 0, 0] }],
           usage: {},
         }), { status: 200, headers: { "content-type": "application/json" } });
@@ -172,6 +173,9 @@ test("config reuses existing OpenAI-compatible generation and embedding provider
   const generated = await providers.generator({ input: "test", systemPrompt: "test", schema: {} });
   assert.deepEqual(generated.output, { ok: true });
   const embedded = await providers.embedding("test");
+  assert.equal(embedded.model, 'channel');
+  assert.equal(providers.embedding.model, 'test-embedding');
+  assert.deepEqual(providers.embedding.modelAliases, ['channel']);
   assert.deepEqual([...embedded.vector], [1, 0, 0]);
   assert.equal(requests.length, 2);
   assert.ok(requests.every((item) => item.request.headers.Authorization === "Bearer secret"));

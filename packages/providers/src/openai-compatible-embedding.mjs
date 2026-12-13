@@ -5,15 +5,15 @@ function clean(value) {
   return String(value ?? "").trim();
 }
 
-function normalizeVector(input) {
-  const vector = Float32Array.from(Array.isArray(input) ? input.map(Number) : []);
+export function normalizeEmbeddingVector(input, source = "API") {
+  const vector = Float32Array.from(Array.isArray(input) || input instanceof Float32Array ? input : []);
   if (!vector.length || vector.some((value) => !Number.isFinite(value))) {
-    throw new Error("Embedding API 返回了无效向量。");
+    throw new Error(`Embedding ${source} 返回了无效向量。`);
   }
   let norm = 0;
   for (const value of vector) norm += value * value;
   norm = Math.sqrt(norm);
-  if (!norm) throw new Error("Embedding API 返回了零向量。");
+  if (!norm) throw new Error(`Embedding ${source} 返回了零向量。`);
   for (let index = 0; index < vector.length; index += 1) vector[index] /= norm;
   return vector;
 }
@@ -26,6 +26,7 @@ export function createOpenAiCompatibleEmbeddingProvider({
   apiKeyEnv = "",
   model,
   dimensions = 0,
+  modelAliases = [],
   timeoutMs = 30_000,
   maximumTransportAttempts,
   transportRetryDelayMs,
@@ -79,7 +80,7 @@ export function createOpenAiCompatibleEmbeddingProvider({
       }
       data.sort((left, right) => left.index - right.index);
       const vectors = data.map(item => {
-        try { return normalizeVector(item.embedding); }
+        try { return normalizeEmbeddingVector(item.embedding); }
         catch (error) {
           if (!allowPartialVectors) throw error;
           return null;
@@ -105,6 +106,7 @@ export function createOpenAiCompatibleEmbeddingProvider({
   embed.embedMany = requestEmbeddings;
   embed.describeRequest = describeRequest;
   embed.model = clean(model);
+  embed.modelAliases = Array.isArray(modelAliases) ? modelAliases.map(clean) : [];
   embed.dimensions = Math.max(0, Math.trunc(Number(dimensions) || 0));
   return embed;
 }

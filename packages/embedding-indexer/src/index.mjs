@@ -1,8 +1,9 @@
 import { setTimeout as wait } from 'node:timers/promises';
 
+import { normalizeEmbeddingVector } from '@suzu-memory/providers';
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 import { executionEventSourceView, eventSourceMaterial, currentEventSourceExecution,
-  assertEventSourceExecutionCurrent, prepareMemoryEmbeddingDocument } from '@suzu-memory/core';
+  assertEventSourceExecutionCurrent, resolveEmbeddingModel, prepareMemoryEmbeddingDocument } from '@suzu-memory/core';
 
 export { buildMemoryEmbeddingDocument, memoryEmbeddingContentHash, prepareMemoryEmbeddingDocument } from '@suzu-memory/core';
 
@@ -17,24 +18,6 @@ function clean(value) {
 function rethrowExecutionFailure(error) {
   assertEventSourceExecutionCurrent();
   if (['AbortError', 'TimeoutError'].includes(error?.name) || String(error?.code || '').startsWith('EVENT_SOURCE_')) throw error;
-}
-
-function normalizeVector(input) {
-  const values = input instanceof Float32Array
-    ? input
-    : Float32Array.from(Array.isArray(input) ? input.map(Number) : []);
-  if (!values.length || values.some((value) => !Number.isFinite(value))) {
-    throw new Error("Embedding provider 返回了无效向量。");
-  }
-  let norm = 0;
-  for (const value of values) norm += value * value;
-  norm = Math.sqrt(norm);
-  if (!norm) throw new Error("Embedding provider 返回了零向量。");
-  const normalized = new Float32Array(values.length);
-  for (let index = 0; index < values.length; index += 1) {
-    normalized[index] = values[index] / norm;
-  }
-  return normalized;
 }
 
 function listSearchableMemories(repository, agentId, memoryIds) {
@@ -269,19 +252,23 @@ export async function syncMemoryEmbeddings({
   const maximumConcurrent = typeof embeddingProvider.embedMany === 'function'
     && continueOnError && Number.isSafeInteger(concurrency) && concurrency > 0
     ? concurrency : 1;
+  // Scope, model and target dimensions are fixed for this synchronization.
+  const groups = force ? pending.map(item => [item])
+    : [...Map.groupBy(pending, item => item.contentHash).values()]
+      .flatMap(bucket => [...Map.groupBy(bucket, item => item.text).values()]);
   const batches = [];
-  for (let offset = 0; offset < pending.length; offset += effectiveBatchSize) {
-    batches.push(pending.slice(offset, offset + effectiveBatchSize));
+  for (let offset = 0; offset < groups.length; offset += effectiveBatchSize) {
+    batches.push(groups.slice(offset, offset + effectiveBatchSize));
   }
   let expectedDimensions = report.dimensions;
   let completed = 0;
   const requestBatch = async batch => requestVectorsWithRetry(
     embeddingProvider,
-    batch.map(item => item.text),
+    batch.map(([item]) => item.text),
     Math.max(0, Math.trunc(Number(maxRetries) || 0)),
     Math.max(1, Math.trunc(Number(retryDelayMs) || 500)),
     { sourceMaterial: eventSourceMaterial(repository, normalizedAgentId,
-      batch.flatMap(item => [item.memory.id, ...(item.retrievalContext?.sourceMemoryIds || [])])),
+      batch.flat().flatMap(item => [item.memory.id, ...(item.retrievalContext?.sourceMemoryIds || [])])),
       signal: currentEventSourceExecution()?.signal, allowPartialVectors: continueOnError,
       model: normalizedModel, dimensions: expectedDimensions },
     async response => report.usageLoggingErrors.push(...await recordUsage({
@@ -290,25 +277,22 @@ export async function syncMemoryEmbeddings({
     })),
   );
   function storeResponse(batch, response) {
-    if (clean(response.model) && clean(response.model) !== normalizedModel) {
-      throw new Error(`Embedding 模型发生变化：预期 ${normalizedModel}，实际 ${response.model}。`);
-    }
+    resolveEmbeddingModel(embeddingProvider, response.model, normalizedModel);
     if (!Array.isArray(response.vectors) || response.vectors.length !== batch.length) {
       throw new Error(`Embedding provider 应返回 ${batch.length} 个向量。`);
     }
     const items = [], vectors = [], vectorFailures = [];
     for (const [position, value] of response.vectors.entries()) {
       try {
-        const vector = normalizeVector(value);
+        const vector = normalizeEmbeddingVector(value, 'provider');
         if (!expectedDimensions) expectedDimensions = vector.length;
         if (vector.length !== expectedDimensions) {
           throw new Error(`Embedding 维度发生变化：预期 ${expectedDimensions}，实际 ${vector.length}。`);
         }
-        items.push(batch[position]);
-        vectors.push(vector);
+        for (const item of batch[position]) { items.push(item); vectors.push(vector); }
       } catch (error) {
         if (!continueOnError) throw error;
-        vectorFailures.push({ memoryIds: [batch[position].memory.id], error: error.message });
+        for (const item of batch[position]) vectorFailures.push({ memoryIds: [item.memory.id], error: error.message });
       }
     }
     const written = storePreparedEmbeddings({ repository, agentId: normalizedAgentId,
@@ -324,16 +308,17 @@ export async function syncMemoryEmbeddings({
     assertEventSourceExecutionCurrent();
     for (const [index, batch] of window.entries()) {
       const outcome = outcomes[index];
+      const nodes = batch.flat();
       try {
         if (outcome.status === 'rejected') throw outcome.reason;
         storeResponse(batch, outcome.value);
       } catch (error) {
         rethrowExecutionFailure(error);
-        report.failed += batch.length;
-        report.failures.push({ memoryIds: batch.map(item => item.memory.id), error: error.message, errorCode: error.code });
+        report.failed += nodes.length;
+        report.failures.push({ memoryIds: nodes.map(item => item.memory.id), error: error.message, errorCode: error.code });
         if (!continueOnError) throw error;
       }
-      completed += batch.length;
+      completed += nodes.length;
       report.dimensions = expectedDimensions;
       if (typeof onProgress === 'function') onProgress({ completed, total: pending.length, added: report.added, failed: report.failed });
     }

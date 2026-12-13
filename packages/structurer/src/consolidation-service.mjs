@@ -239,6 +239,8 @@ export async function runMemoryConsolidation({
     const candidateMemoryIds = planned ? part.relationContext.candidateMemoryIds
       .filter(id => repository.getMemory(id)?.status === 'active') : part.relationContext.candidateMemoryIds;
     const memoryIds = [...anchorMemoryIds, ...candidateMemoryIds];
+    const { requiredTriggerMemoryIds, requiredHistoricalMemoryIds, requireRetrospectiveParticipation,
+      ...candidatePolicy } = options.candidatePolicy ?? {};
     const localStructure = unified && type === 'structure' && part.nearbyContainerIds !== undefined;
     return { ...options, ...(type === 'relations' && part.requiresFullRelationEvidence && { useSourceExcerpts: false }),
       ...(planned ? { historicalPrefix: true, sharedNewFirst: false,
@@ -253,9 +255,10 @@ export async function runMemoryConsolidation({
           includeEventContinuityEvidence: planned } : {}) },
       ...(unified && type === 'structure' ? { structurePlans: progress.structurePlans, checkpoint,
         nearbyContainerIds: part.nearbyContainerIds ?? run.metadata.nearbyContainerIds ?? [] } : {}),
-      candidatePolicy: { ...options.candidatePolicy, requiredTriggerMemoryIds: anchorMemoryIds,
-        requiredHistoricalMemoryIds: candidateMemoryIds, requireRetrospectiveParticipation: type === 'structure',
-        ...(unified && type === 'structure' ? { includeTriggerPairs: part.relationContext.includeAnchorPairs } : {}) },
+      candidatePolicy: type === 'relations' ? candidatePolicy : { ...candidatePolicy,
+        requiredTriggerMemoryIds: anchorMemoryIds, requiredHistoricalMemoryIds: candidateMemoryIds,
+        requireRetrospectiveParticipation: true,
+        ...(unified && { includeTriggerPairs: part.relationContext.includeAnchorPairs }) },
     };
   };
   const aggregate = key => {

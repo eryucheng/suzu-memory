@@ -1118,3 +1118,69 @@ test("persists decoded retrieval contexts when person placeholders expand past 6
   assert.ok(longContext.metadata.personSpans.context.every((span) => span.entity_id === assistant.id));
   assert.ok(longContext.metadata.personSpans.queryTerms[0].every((span) => span.entity_id === assistant.id));
 });
+
+test('cold sync groups selected documents, rechecks each node and bills each response once', async t => {
+  const { root, repository, database } = fixture();
+  t.after(() => database.close());
+  const agentId = 'agent-test', model = 'stable';
+  const memoryIds = ['a', 'b', 'c', 'd', 'e'];
+  for (const id of memoryIds) repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic',
+    content: id < 'd' ? '参观青港博物馆。' : '参加北极星会议。' });
+  const calls = [], progress = [];
+  const vector = Float32Array.of(3, 4);
+  const embeddingProvider = Object.assign(async () => assert.fail(), {
+    model, modelAliases: ['channel'], dimensions: 2,
+    async embedMany(texts) {
+      calls.push(texts);
+      if (calls.length === 1) repository.editMemoryManually({ agentId, memoryId: 'a',
+        patch: { content: '取消青港行程。' }, reason: '更正' });
+      return { model: 'channel', usage: { prompt_tokens: texts.length }, requestId: 'batch-' + calls.length,
+        vectors: texts.map((_, i) => calls.length === 1 && i === 1 ? [0, 0] : vector) };
+    },
+  });
+  const ledgerPath = path.join(root, 'cold.jsonl');
+  const options = { repository, agentId, embeddingProvider, memoryIds, ledgerPath, onProgress: row => progress.push(row) };
+  const first = await syncMemoryEmbeddings({ ...options, limit: 4 });
+  assert.deepEqual([first.pending, first.deferred, first.added, first.failed], [4, 1, 2, 2]);
+  assert.equal(progress.at(-1).completed, 4);
+  assert.deepEqual(repository.listEmbeddings(agentId, model).map(row => row.memory_id).sort(), ['b', 'c']);
+  const retry = await syncMemoryEmbeddings(options);
+  assert.deepEqual([retry.added, retry.reused, retry.failed], [3, 2, 0]);
+  assert.equal(repository.listEmbeddings(agentId, model).length, 5);
+  assert.deepEqual(vector, Float32Array.of(3, 4));
+  await syncMemoryEmbeddings({ ...options, force: true });
+  assert.deepEqual(calls.map(batch => batch.length), [2, 2, 5]);
+  const receipts = fs.readFileSync(ledgerPath, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(receipts.map(row => row.usage.prompt_tokens), [2, 2, 5]);
+  assert.ok(receipts.every(row => row.model === 'channel'));
+});
+
+test('unknown model and invalid numeric responses never populate a declared index', async t => {
+  const { repository, database } = fixture();
+  t.after(() => database.close());
+  for (const [model, vector] of [['other', [1, 0]], ['stable', []], ['stable', null], ['stable', [Infinity, 1]], ['stable', [0, 0]]]) {
+    const embeddingProvider = Object.assign(async () => ({ model, vector }), { model: 'stable', dimensions: 2 });
+    const result = await syncMemoryEmbeddings({ repository, agentId: 'agent-test', embeddingProvider, memoryIds: ['museum-event'] });
+    assert.equal(result.failed, 1);
+    assert.equal(repository.listEmbeddings('agent-test', 'stable').length, 0);
+  }
+});
+
+test('one failed scalar request leaves every duplicate retryable', async t => {
+  const { repository, database } = fixture();
+  t.after(() => database.close());
+  const memoryIds = ['copy-1', 'copy-2', 'copy-3'];
+  const agentId = 'agent-test';
+  for (const id of memoryIds) repository.upsertMemory({ agentId, id, kind: 'event', layer: 'episodic', content: '参观青港博物馆。' });
+  let requests = 0;
+  const embeddingProvider = Object.assign(async () => {
+    if (++requests === 1) throw new Error('unavailable');
+    return { vector: [1, 0] };
+  }, { model: 'stable', dimensions: 2 });
+  const options = { repository, agentId, memoryIds, embeddingProvider };
+  const failed = await syncMemoryEmbeddings(options);
+  assert.equal(failed.failed, 3);
+  assert.deepEqual(failed.failures.flatMap(row => row.memoryIds).sort(), memoryIds);
+  assert.equal((await syncMemoryEmbeddings(options)).added, 3);
+  assert.equal(requests, 2);
+});

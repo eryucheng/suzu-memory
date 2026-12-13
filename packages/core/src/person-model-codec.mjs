@@ -73,7 +73,7 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
       }
       return view;
     };
-    const describe = ({ people: viewsById, facts }) => {
+    const describe = ({ people: viewsById, facts }, displayLabels) => {
       const people = {}, relationships = [], evidence = [], relationshipEvidence = [];
       const primary = new Map();
       const roles = visiblePersonRoleLabels({ people: viewsById, facts }, speakerEntityId, language);
@@ -89,6 +89,7 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
         const duplicateName = collisions.some(other => viewsById.get(other).representative !== person.representative);
         const label = person.name || roles.get(person.representative) || person.observedName;
         const role = personModelRoleLabel(person.role, language);
+        displayLabels?.set(reference, label || role);
         people[reference] = [role, ...(label ? [label] : []), ...person.aliases.filter(alias => alias !== label),
           ...(duplicateName ? [english ? 'Shared name' : '同名人物'] : []),
           ...(person.ambiguous ? [english ? 'Ambiguous identity' : '身份待区分'] : [])];
@@ -116,7 +117,8 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
       }
       return { people, relationships, evidence, relationshipEvidence };
     };
-    const table = describe(lookup());
+    const displayLabels = new Map();
+    const table = describe(lookup(), displayLabels);
     const signature = JSON.stringify(table);
     const encodeEntity = id => {
       if (!ids.has(id)) throw new RangeError('Person entity is outside the model group: ' + id);
@@ -130,6 +132,7 @@ export function createPersonModelCodec({ repository, agentId, entityIds = [], te
     const encodeText = value => encodePersonText(value, encodeEntity);
     const decodeText = value => decodePersonText(value, decodeEntity, id => table.people[byId.get(id)][0]);
     codecs.set(group.id, { ...table, encodeEntity, decodeEntity, encodeText, decodeText,
+      renderEvidence: value => renderPersonText(value, id => displayLabels.get(encodeEntity(id))),
       wireView: value => personTextWireView(value, encodeEntity),
       renderText(value) {
         const { people } = lookup();

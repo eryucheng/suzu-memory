@@ -161,7 +161,7 @@ function canEndCurrent(family, current, action) {
     && (current.status !== 'superseded' || isRepeatedReportedStateClosure(current, action));
 }
 
-function reportable(family, row, target, current, relationship) {
+function reportable(family, row, current, relationship) {
   const stanceSupported = comparableStance.has(row.stance) || STATE_FAMILY_POLICY[family].otherStances?.includes(row.stance);
   const ending = endingAction(family, row);
   const openCurrent = current && current.status !== 'superseded';
@@ -321,9 +321,32 @@ function resolveIdentityValues(repository, request, row, match) {
   return { values: [...all.values()], written, changed: !isDeepStrictEqual([...all.values()], previous) };
 }
 
+function resolveSimultaneousReports(peers, links, snapshot, actions) {
+  const ids = new Set(peers.map(row => row.memoryId));
+  const replaced = new Set(links.filter(link => link.relation === 'replaces' && link.overlap === 'exact'
+    && ids.has(link.from)).map(link => link.to.memoryId));
+  const remaining = peers.filter(row => !replaced.has(row.memoryId));
+  if (remaining.length < 2) return remaining[0];
+
+  // A shared import time may still cover distinct, explicitly dated utterances.
+  const dates = new Map(snapshot.sourceRecords.map(source => [source.id, Date.parse(source.occurredAt)]));
+  const times = remaining.map(row => row.sourceIds.length === 1 ? dates.get(row.sourceIds[0]) : NaN);
+  const latest = Math.max(...times);
+  const tied = Number.isFinite(latest) ? remaining.filter((_, index) => times[index] === latest) : remaining;
+  if (tied.length === 1) return tied[0];
+
+  // Only equivalent claims may use snapshot order to choose a representative.
+  const claim = ({ memoryId, sourceIds, confidence, reason, ...fields }) => fields;
+  const first = claim(tied[0]);
+  if (tied.some(row => actions.get(row.memoryId) !== actions.get(tied[0].memoryId)
+    || !isDeepStrictEqual(first, claim(row)))) return null;
+  const byId = new Map(tied.map(row => [row.memoryId, row]));
+  return byId.get(snapshot.memories.find(memory => byId.has(memory.id)).id);
+}
+
 export function formReportedState(repository, request, snapshot, judgment, match, record, semantic) {
   const family = request.state_family;
-  const result = reason => ({ status: 'skipped', reason, representationLayer: 'reported', automaticStateWriteAllowed: false });
+  const result = reason => ({ status: 'skipped', reason, representationLayer: 'reported' });
   if (match.resolution === 'ambiguous') return result(match.reason || 'state-target-ambiguous');
   const scopeKey = match.scopeKey || match.candidate?.scopeKey || ROOT_STATE_SCOPE_KEY;
   if (stateJudgmentLayer(request) === 'inferred') {
@@ -346,16 +369,25 @@ export function formReportedState(repository, request, snapshot, judgment, match
   }
   const byMemory = new Map(record.observations.map(item => [item.memory_id, item]));
   const candidates = judgment.observations.filter(row => byMemory.get(row.memoryId)?.qualification === 'qualified'
-    && reportable(family, row, snapshot.target, current, match.relationship))
-    .sort((a,b) => byMemory.get(a.memoryId).observed_at.localeCompare(byMemory.get(b.memoryId).observed_at)).reverse();
+    && reportable(family, row, current, match.relationship))
+    .sort((a, b) => byMemory.get(b.memoryId).observed_at.localeCompare(byMemory.get(a.memoryId).observed_at));
   if (!candidates.length) return result(judgment.match.reasonCode === 'model-returned-no-observations'
     ? judgment.match.reasonCode : 'no-qualified-direct-state-evidence');
-  let action;
-  const row = candidates.find(item => {
-    action = reportedAction(family, item, match, current ? linkToCurrent(item, judgment, match) : null, scopeKey, snapshot.target);
-    return eventFollowUp ? ['complete', 'cancel'].includes(action) : Boolean(action);
-  });
-  if (!row) return result('state-transition-evidence-incomplete');
+  const actions = new Map();
+  let latest;
+  for (const item of candidates) {
+    const time = byMemory.get(item.memoryId).observed_at;
+    if (actions.size && time !== latest) break;
+    const action = reportedAction(family, item, match, current ? linkToCurrent(item, judgment, match) : null, scopeKey, snapshot.target);
+    if (!action || (eventFollowUp && !['complete', 'cancel'].includes(action))) continue;
+    latest = time;
+    actions.set(item.memoryId, action);
+  }
+  if (!actions.size) return result('state-transition-evidence-incomplete');
+  const peers = candidates.filter(item => actions.has(item.memoryId));
+  const row = peers.length === 1 ? peers[0] : resolveSimultaneousReports(peers, judgment.links, snapshot, actions);
+  if (!row) return result('conflicting-state-evidence');
+  let action = actions.get(row.memoryId);
   const selected = byMemory.get(row.memoryId);
   if (action === 'dispute' && repository.hasReportedDisputeForSources(request.agent_id, current.id, selected.sourceIds)) {
     return result('reported-dispute-already-recorded');
@@ -415,7 +447,7 @@ export function formReportedState(repository, request, snapshot, judgment, match
   const proposedState = (draftActions.has(action) || advancesGoal) ? draftStateJudgment({
     family, row: draft, target, observation: selected, evidence: supporting, current: advancesGoal ? current : null,
   }) : null;
-  return { status: 'ready', action, automaticStateWriteAllowed: false, representationLayer: 'reported',
+  return { status: 'ready', action, stage: 'proposal', representationLayer: 'reported',
     currentStateId: current?.id || '', selectedObservationId: selected.id,
     consideredObservationIds: supporting.map(item => item.id), proposedState,
     snapshot: { agentId: request.agent_id, target, currentState: current, observations: supporting },
