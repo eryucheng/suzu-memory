@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createMemoryService, inspectDatabaseBackup } from '../src/index.mjs';
-import { applyReportedStateProposal, listPersonFacts, openMemoryDatabase, searchPersonLexical } from '@suzu-memory/core';
+import { applyReportedStateProposal, createEventSourceView, listPersonFacts, openMemoryDatabase, searchPersonLexical } from '@suzu-memory/core';
 import { linkPersonObservation, recordPersonObservation } from '../../core/test/person-evidence-fixture.mjs';
 
 const owner = 'partitioned-product';
@@ -51,6 +51,94 @@ test('experience recall returns only evidence within the fixed experience range'
   const result = await recall(2000);
   assert.equal(result.status, 'ready');
   assert.deepEqual(result.records.flatMap(row => row.eventSources.map(source => source.eventId)), ['group-old']);
+});
+
+test('scoped observations require complete direct evidence and every referenced analysis', async () => {
+  const memory = fixture(), agentId = 'agent-a', sourceScope = scope(2, 20);
+  const events = [event('first', 1, 1), event('second', 2, 2, { eventId: 'seen', commitSequence: 20 }), event('later', 3, 30)];
+  memory.appendEventSources({ scope: scope(3, 30), events });
+  await memory.processPendingEvents({ generator: async () => ({ output: { memories: [] } }), runMaintenance: false });
+  memory.withRepository(repository => {
+    const db = repository.database;
+    const [first, second, later] = events.map(({ content }) => db.prepare(`SELECT s.id AS sourceId, l.memory_id AS memoryId
+      FROM source_records s JOIN memory_sources l ON l.source_id=s.id WHERE s.content=?`).get(content.text));
+    const target = { agentId, stateFamily: 'preference', subjectRole: 'user', subjectKey: 'user-a', canonicalKey: 'preference:scope' };
+    const material = { version: 1, sourceScope, memoryIds: [], sourceIds: [], eventSources: [] };
+    const run = (id, analyzerRole, changes = {}) => repository.recordStateAnalysisRun({
+      ...target, id, analyzerRole, promptVersion: '1', schemaVersion: '1', inputHash: id, status: 'completed',
+      memoryIds: [first.memoryId, second.memoryId], sourceIds: [first.sourceId, second.sourceId], sourceMaterial: material, ...changes,
+    });
+    const observe = (id, analysisRunIds, evidence = first) => repository.recordStateEvidenceObservation({
+      ...target, id, analysisRunIds, memoryId: evidence.memoryId, sourceIds: [evidence.sourceId], evidenceGroupId: id,
+      origin: analysisRunIds.length ? 'llm' : 'manual', signal: 'preference', claimedDirection: 'support',
+      effectiveDirection: 'support', qualification: 'qualified', payloadSchemaVersion: '1',
+    });
+    const expected = new Set(['manual', 'empty', 'shared', 'observed', 'earlier', 'combined', 'independent']);
+    observe('manual', []);
+    for (const role of ['object-grounding', 'explicit-expression', 'behavior-conditions', 'sharing-affect', 'time-scope']) {
+      run(role, role);
+      observe(role, [role]);
+      expected.add(role);
+      for (const [kind, changes] of Object.entries({
+        mixedMemory: { memoryIds: [first.memoryId, later.memoryId], sourceIds: [first.sourceId] },
+        mixedSource: {},
+        missingMemory: {}, missingSource: {}, boolean: { sourceMaterial: { ...material, version: true } },
+      })) {
+        const id = role + kind;
+        run(id, role, changes);
+        observe(id, [id]);
+        if (kind === 'mixedSource') db.prepare('UPDATE memory_state_analysis_run_sources SET source_id=? WHERE analysis_run_id=? AND source_id=?')
+          .run(later.sourceId, id, second.sourceId);
+        if (kind === 'missingMemory') db.prepare('DELETE FROM memory_state_analysis_run_memories WHERE analysis_run_id=?').run(id);
+        if (kind === 'missingSource') db.prepare('DELETE FROM memory_state_analysis_run_sources WHERE analysis_run_id=?').run(id);
+      }
+    }
+    for (const [id, changes] of Object.entries({
+      empty: {}, observed: { eventSources: [events[1].source] }, earlier: { eventSources: [events[0].source] },
+      future: { eventSources: [events[0].source, events[2].source] },
+      generation: { eventSources: [{ ...events[0].source, agentGeneration: 2 }] },
+      agent: { sourceScope: { agentId: 'agent-b' } }, version: { version: '1' }, boolean: { version: true },
+      memories: { memoryIds: [first.memoryId, later.memoryId] }, sources: { sourceIds: [later.sourceId] },
+      wrongMemory: { memoryIds: {} }, wrongSource: { sourceIds: null }, wrongEvent: { eventSources: '[]' },
+      malformed: {}, scalar: {},
+    })) {
+      run(id, 'evidence-review', { sourceMaterial: { ...material, ...changes } });
+      observe(id, [id]);
+    }
+    db.prepare('UPDATE memory_state_analysis_runs SET metadata_json=? WHERE id=?').run('{', 'malformed');
+    db.prepare('UPDATE memory_state_analysis_runs SET metadata_json=? WHERE id=?').run('{"eventSourceMaterial":1}', 'scalar');
+    observe('shared', ['empty', 'object-grounding']);
+    observe('mixed', ['object-grounding', 'generation']);
+    observe('combined', ['empty', 'earlier'], second);
+    observe('independent', ['empty'], second);
+    observe('direct', ['empty']);
+    db.prepare('UPDATE memory_state_observation_sources SET source_id=? WHERE observation_id=?').run(later.sourceId, 'direct');
+    const visible = value => createEventSourceView(repository, value, agentId).observationIds;
+    assert.deepEqual(visible(sourceScope), expected);
+    repository.transaction(() => {
+      assert.deepEqual(visible(scope(2, 19)), new Set(['manual', 'empty', 'earlier']));
+      assert.deepEqual(visible(scope(2, 20, 1)), new Set(['independent']));
+    });
+
+    // Stored JSON follows JSON.parse: the last occurrence wins, including a wrong type.
+    const update = db.prepare('UPDATE memory_state_analysis_runs SET metadata_json=? WHERE id=?');
+    const envelope = JSON.stringify({ eventSourceMaterial: material });
+    for (const id of ['empty', 'object-grounding']) {
+      for (const [key, good, bad] of [
+        ['eventSourceMaterial', material, null], ['version', 1, true],
+        ['sourceScope', sourceScope, { agentId: 'agent-b' }], ['agentId', agentId, 'agent-b'],
+      ]) {
+        const member = value => `"${key}":${JSON.stringify(value)}`;
+        const duplicate = (first, last) => envelope.replace(member(good), `${member(first)},${member(last)}`);
+        update.run(duplicate(good, bad), id);
+        const excluded = visible(sourceScope);
+        assert.ok(!excluded.has(id) && !excluded.has('shared'), `${id}: invalid final ${key}`);
+        assert.ok(excluded.has('manual'));
+        update.run(duplicate(bad, good), id);
+        assert.deepEqual(visible(sourceScope), expected, `${id}: valid final ${key}`);
+      }
+    }
+  });
 });
 
 test('experience clear persists the fence, preserves later input, and scrubs managed backups by the owning experience cutoff',async () => {

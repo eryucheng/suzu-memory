@@ -1,3 +1,4 @@
+import { sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { lexicalCoverage } from './query.mjs';
 
 const clean = value => String(value ?? '').trim();
@@ -7,9 +8,21 @@ function candidateRelevanceScore(candidate) {
   return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
 }
 
-function candidateRecordedTimestamp(candidate) {
-  const value = Date.parse(candidate?.node?.recorded_at || "");
+export function candidateTieBreakTimestamp(node) {
+  if (!sourceCalendarTimeKnown(node)) return Number.NEGATIVE_INFINITY;
+  const value = Date.parse(node?.recorded_at || "");
   return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+}
+
+export function compareCandidateRank(left, right) {
+  const scoreDiff = candidateRelevanceScore(right) - candidateRelevanceScore(left);
+  if (scoreDiff) return scoreDiff;
+  const importanceDiff = Number(right?.node?.importance || 0) - Number(left?.node?.importance || 0);
+  if (importanceDiff) return importanceDiff;
+  const rightTime = candidateTieBreakTimestamp(right?.node);
+  const leftTime = candidateTieBreakTimestamp(left?.node);
+  if (rightTime !== leftTime) return rightTime - leftTime;
+  return clean(left?.node?.id).localeCompare(clean(right?.node?.id));
 }
 
 export function hasDirectSelfHit(candidate) {
@@ -71,12 +84,7 @@ export function fuseCandidateLanes(structuredCandidates, episodicCandidates, max
   // construction; the separate presentation formatter still decides how much
   // conclusion/evidence text reaches the model in an ordinary conversation.
   return [...byMemoryId.values()]
-    .sort((left, right) => (
-      candidateRelevanceScore(right) - candidateRelevanceScore(left)
-      || Number(right.node.importance || 0) - Number(left.node.importance || 0)
-      || candidateRecordedTimestamp(right) - candidateRecordedTimestamp(left)
-      || clean(left.node.id).localeCompare(clean(right.node.id))
-    ))
+    .sort(compareCandidateRank)
     .slice(0, limit);
 }
 
@@ -228,13 +236,5 @@ export function applyRawEvidencePolicy(candidates, options = {}) {
       ...(neighborBoostedUtterance && { neighborBoostedUtterance: true }),
       routeContributions,
     };
-  }).sort((left, right) => {
-    const rightTime = candidateRecordedTimestamp(right);
-    const leftTime = candidateRecordedTimestamp(left);
-    return (
-      candidateRelevanceScore(right) - candidateRelevanceScore(left)
-      || Number(right?.node?.importance || 0) - Number(left?.node?.importance || 0)
-      || (rightTime === leftTime ? 0 : rightTime - leftTime)
-    );
-  });
+  }).sort(compareCandidateRank);
 }

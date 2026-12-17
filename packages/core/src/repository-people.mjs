@@ -1,4 +1,5 @@
 import { normalizedEntityName, entityNameKey, entityNameKeys } from './entity-identity.mjs';
+import { loadMemoryTemporaryActorChecker } from './event-source-contract.mjs';
 import { randomUUID } from "node:crypto";
 import { memoryConceptLabels, withSearchTransaction } from './search-index.mjs';
 import { withParticipantIndexUpdate } from './embedding-invalidation.mjs';
@@ -404,20 +405,22 @@ export const personMethods = {
     const scope = eligible === null ? '' : 'AND memory.id IN (SELECT value FROM json_each(?))';
     const parameters = [clean(agentId), ...(states ? [JSON.stringify(states)] : []), ...(eligible === null ? [] : [JSON.stringify(eligible)])];
     const includeSpans = this.personStorageEnabled();
-    return this.database.prepare(`WITH requested AS (SELECT value AS id FROM json_each(?)), refs AS (
-      SELECT link.entity_id AS entityId, link.memory_id AS memoryId, 'direct' AS source
+    const rows = this.database.prepare(`WITH requested AS (SELECT value AS id FROM json_each(?)), refs AS (
+      SELECT link.entity_id AS entityId, link.memory_id AS memoryId, 'direct' AS source, '' AS actorRole, '' AS actorKey
       FROM requested CROSS JOIN memory_entities link ON link.entity_id=requested.id
       CROSS JOIN entities entity ON entity.id=link.entity_id AND entity.agent_id=?
       ${includeSpans ? `UNION
-      SELECT span.entity_id AS entityId, span.memory_id AS memoryId, 'direct' AS source
+      SELECT span.entity_id AS entityId, span.memory_id AS memoryId, 'direct' AS source, '' AS actorRole, '' AS actorKey
       FROM requested CROSS JOIN memory_person_spans span ON span.entity_id=requested.id AND span.agent_id=?` : ''}
       UNION
-      SELECT binding.entity_id AS entityId, role.memory_id AS memoryId, 'actor' AS source
+      SELECT binding.entity_id AS entityId, role.memory_id AS memoryId, 'actor' AS source,
+        role.actor_role AS actorRole, role.actor_key AS actorKey
       FROM requested CROSS JOIN actor_entity_bindings binding ON binding.entity_id=requested.id AND binding.agent_id=?
       CROSS JOIN memory_actor_roles role ON role.agent_id=binding.agent_id
         AND role.actor_role=binding.actor_role AND role.actor_key=binding.actor_key
       UNION
-      SELECT entity.id AS entityId, role.memory_id AS memoryId, 'actor' AS source
+      SELECT entity.id AS entityId, role.memory_id AS memoryId, 'actor' AS source,
+        role.actor_role AS actorRole, role.actor_key AS actorKey
       FROM requested CROSS JOIN entities entity ON entity.id=requested.id AND entity.agent_id=?
       CROSS JOIN memory_actor_roles role ON role.agent_id=entity.agent_id
         AND role.actor_role=json_extract(entity.metadata_json,'$.actorRole')
@@ -430,5 +433,16 @@ export const personMethods = {
       WHERE memory.agent_id=? ${stateClause} ${scope}
       ORDER BY entityId, memoryId, source`).all(JSON.stringify(ids),
       ...Array(includeSpans ? 4 : 3).fill(clean(agentId)), ...parameters);
+    const actorRows = rows.filter(row => row.source === 'actor');
+    const isTemporary = actorRows.length
+      ? loadMemoryTemporaryActorChecker(this.database, clean(agentId), actorRows.map(row => row.memoryId))
+      : null;
+    const deduplicated = new Map();
+    for (const row of rows) {
+      if (row.source === 'actor' && isTemporary?.(row.memoryId, row.actorRole, row.actorKey)) continue;
+      const key = `${row.entityId}\u001f${row.memoryId}\u001f${row.source}`;
+      if (!deduplicated.has(key)) deduplicated.set(key, { entityId: row.entityId, memoryId: row.memoryId, source: row.source });
+    }
+    return [...deduplicated.values()];
   },
 };

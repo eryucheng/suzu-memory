@@ -1,4 +1,9 @@
-import { normalizeEventSource, WORLD_FRAMES } from '@suzu-memory/core';
+import {
+  normalizeCalendarTimeValue,
+  normalizeEventSource,
+  UNKNOWN_CALENDAR_TIME,
+  WORLD_FRAMES,
+} from '@suzu-memory/core';
 export const COMPANION_EVENT_PROTOCOL_VERSION = 1;
 export const DEFAULT_MAXIMUM_INPUT_EVENT_CHARACTERS = 12_000;
 export const COMPANION_EVENT_TYPES = Object.freeze([
@@ -113,6 +118,14 @@ function isoTimestamp(value, label, fallback = "") {
   return parsed.toISOString();
 }
 
+function normalizeEventCalendarField(value, label, fallback = "") {
+  const selected = clean(value) || clean(fallback);
+  if (!selected) throw new Error(`${label} must be a valid timestamp.`);
+  const parsed = normalizeCalendarTimeValue(selected, { allowDate: true, allowNone: false, requireZone: false });
+  if (!parsed) throw new Error(`${label} must be a valid timestamp.`);
+  return parsed.value;
+}
+
 function normalizeParticipant(value, index, identity, productSource = null) {
   const participant = plainObject(value, `participants[${index}]`, { required: true });
   const role = clean(participant.role);
@@ -158,7 +171,9 @@ export function normalizeCompanionEvent(value, options = {}) {
   const spaceId = clean(input.spaceId) || identity.spaceId;
   const eventType = clean(input.eventType);
   if (!eventId) throw new Error("eventId is required.");
-  const productSource = protocolVersion === 2 ? normalizeEventSource(input.metadata?.eventSource, identity.companionId) : null;
+  const productSource = protocolVersion === 2
+    ? normalizeEventSource(input.metadata?.eventSource, identity.companionId, { primaryUserId: identity.primaryUserId })
+    : null;
   if (productSource ? spaceId !== productSource.spaceId : spaceId !== identity.spaceId) throw new Error("Event belongs to another memory space.");
   if (!eventType || (!productSource && !COMPANION_EVENT_TYPES.includes(eventType))) {
     throw new Error(`Unsupported companion eventType: ${eventType}.`);
@@ -213,8 +228,30 @@ export function normalizeCompanionEvent(value, options = {}) {
   const content = plainObject(input.content, "content", { required: true });
   const text = clean(content.text);
   if (!text) throw new Error("content.text is required.");
-  const occurredAt = isoTimestamp(input.occurredAt, "occurredAt");
-  const knownAt = isoTimestamp(input.knownAt, "knownAt", occurredAt);
+  const metadata = plainObject(input.metadata, "metadata");
+  const rawOccurredAt = clean(input.occurredAt);
+  const rawKnownAt = clean(input.knownAt);
+  const timeless = rawOccurredAt === UNKNOWN_CALENDAR_TIME
+    || (!rawOccurredAt && (
+      input.sourceTimeKnown === false
+      || input.sourceTimePrecision === 'none'
+      || metadata.sourceTimeKnown === false
+      || metadata.sourceTimePrecision === 'none'
+    ));
+  let occurredAt;
+  let knownAt;
+  if (timeless) {
+    if (rawKnownAt && rawKnownAt !== UNKNOWN_CALENDAR_TIME) {
+      throw new Error("knownAt cannot be supplied without occurredAt.");
+    }
+    occurredAt = UNKNOWN_CALENDAR_TIME;
+    knownAt = UNKNOWN_CALENDAR_TIME;
+    if (metadata.sourceTimeKnown === undefined) metadata.sourceTimeKnown = false;
+    if (metadata.sourceTimePrecision === undefined) metadata.sourceTimePrecision = 'none';
+  } else {
+    occurredAt = normalizeEventCalendarField(input.occurredAt, "occurredAt");
+    knownAt = normalizeEventCalendarField(input.knownAt, "knownAt", occurredAt);
+  }
   const recordedAt = isoTimestamp(input.recordedAt, "recordedAt", new Date().toISOString());
   return Object.freeze({
     protocolVersion,
@@ -229,7 +266,7 @@ export function normalizeCompanionEvent(value, options = {}) {
     world: Object.freeze({ id: worldId, frame: worldFrame }),
     content: Object.freeze({ ...content, text }),
     source: Object.freeze(plainObject(input.source, "source")),
-    metadata: Object.freeze(plainObject(input.metadata, "metadata")),
+    metadata: Object.freeze(metadata),
   });
 }
 

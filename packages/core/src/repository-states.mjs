@@ -44,6 +44,7 @@ import {
   isValidStateScopeKey,
   reportedStateScopeKeyFromDraft,
 } from "./state-scope.mjs";
+import { isValidCalendarDate } from "./calendar-time.mjs";
 import { normalizeStateAnalysisTargetSpec } from "./state-analysis-target.mjs";
 import {
   clean,
@@ -1030,6 +1031,7 @@ export const stateMethods = {
     const memory = this.getMemory(normalizedMemoryId);
     const normalizedObservedAt = clean(observedAt)
       || memory?.known_at || memory?.event_start || memory?.recorded_at || "";
+    const storedObservedAt = normalizeStateCalendarValue(normalizedObservedAt);
     if (
       !observationId || !normalizedAgentId || !MEMORY_STATE_FAMILIES.includes(normalizedFamily)
       || !["user", "agent", "shared", "other"].includes(normalizedSubjectRole)
@@ -1040,7 +1042,7 @@ export const stateMethods = {
       || !["qualified", "excluded", "unresolved"].includes(normalizedQualification)
       || !["llm", "deterministic", "manual", "imported"].includes(normalizedOrigin)
       || !normalizedPayloadSchemaVersion || !normalizedSourceIds.length
-      || !validTimestamp(normalizedObservedAt) || !validTimestamp(timestamp)
+      || !storedObservedAt || !validTimestamp(timestamp)
     ) {
       throw new Error("State evidence observation record is incomplete.");
     }
@@ -1135,7 +1137,7 @@ export const stateMethods = {
       payload: observationPayload,
       excludedReason: normalizedExcludedReason,
       sourceIds: normalizedSourceIds,
-      observedAt: new Date(normalizedObservedAt).toISOString(),
+      observedAt: storedObservedAt,
     }, {})).digest("hex");
     const owner = this.database.prepare(`
       SELECT agent_id FROM memory_state_evidence_observations WHERE id = ?
@@ -1231,7 +1233,7 @@ export const stateMethods = {
         normalizedExcludedReason,
         hash,
         previous?.id || null,
-        new Date(normalizedObservedAt).toISOString(),
+        storedObservedAt,
         normalizedTimestamp,
         normalizedTimestamp,
       );
@@ -1471,7 +1473,7 @@ export const stateMethods = {
       if (!TEMPORAL_STATES.includes(temporalState)) {
         throw new Error("Reported state draft has an invalid temporal state.");
       }
-      if (!validTimestamp(draft.validFrom)) {
+      if (draft.validFrom !== null && !normalizeStateCalendarValue(draft.validFrom)) {
         throw new Error("Reported state draft requires a valid validity start.");
       }
       if (normalizedAction === "pause" && statePhase !== "paused") {
@@ -2032,8 +2034,8 @@ export const stateMethods = {
         normalizedContent,
         normalizedReviewMode,
         unitInterval(confidence, "preference proposal confidence"),
-        new Date(normalizedKnownAt).toISOString(),
-        new Date(normalizedValidFrom).toISOString(),
+        normalizeStateCalendarValue(normalizedKnownAt),
+        normalizeStateCalendarValue(normalizedValidFrom),
         normalizedPolicyVersion,
         normalizedPreviewStatus,
         json(metrics, {}),
@@ -2286,8 +2288,8 @@ export const stateMethods = {
       clean(title),
       normalizedContent,
       unitInterval(confidence, "state promotion confidence"),
-      new Date(normalizedKnownAt).toISOString(),
-      new Date(normalizedValidFrom).toISOString(),
+      normalizeStateCalendarValue(normalizedKnownAt),
+      normalizeStateCalendarValue(normalizedValidFrom),
       normalizedPolicyVersion,
       normalizedSourceSnapshotHash,
       normalizedProposalHash,
@@ -2497,7 +2499,8 @@ export const canonicalStateMethods = {
                 AND proposal.id = json_extract(memory_nodes.metadata_json, '$.reportedStateTransitionId'))
           ))` : ""} ${includeHistorical ? "OR (status = 'superseded' AND layer <> 'provisional')" : ""})
       ORDER BY CASE WHEN status = 'active' ${disputed} OR layer = 'provisional' THEN 0 ELSE 1 END,
-        COALESCE(valid_from, known_at, event_start, recorded_at) DESC,
+        COALESCE(valid_from, known_at, event_start,
+          CASE WHEN COALESCE(json_extract(metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE recorded_at END) DESC,
         updated_at DESC
       LIMIT 1
     `).get(
@@ -2560,8 +2563,14 @@ export const canonicalStateMethods = {
         ${stateFamilyFilter}
         AND state_scope_key = ?
         ${statusFilter}
-      ORDER BY COALESCE(valid_from, known_at, event_start, recorded_at) DESC,
-        updated_at DESC
+      ORDER BY COALESCE(
+          valid_from,
+          known_at,
+          event_start,
+          CASE WHEN COALESCE(json_extract(metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE recorded_at END
+        ) DESC,
+        CASE WHEN COALESCE(json_extract(metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE updated_at END DESC,
+        id ASC
     `).all(
       agentId,
       subjectRole,
@@ -2598,8 +2607,13 @@ export const canonicalStateMethods = {
         AND exception.canonical_key = ?
         AND exception.representation_layer = ?
         AND exception.state_family = ?
-      ORDER BY COALESCE(exception.valid_from, exception.known_at, exception.recorded_at) DESC,
-        exception.updated_at DESC, exception.id ASC
+      ORDER BY COALESCE(
+          exception.valid_from,
+          exception.known_at,
+          CASE WHEN COALESCE(json_extract(exception.metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE exception.recorded_at END
+        ) DESC,
+        CASE WHEN COALESCE(json_extract(exception.metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE exception.updated_at END DESC,
+        exception.id ASC
     `).all(
       normalizedAgentId,
       root.id,
@@ -2611,6 +2625,23 @@ export const canonicalStateMethods = {
     ).map(normalizeNode).filter(memory => memoryWorldsCompatible(root, memory, { allowRealSpaces: true }));
   },
 };
+
+function normalizeStateCalendarValue(value) {
+  const text = clean(value);
+  if (!text) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/u.test(text)) return isValidCalendarDate(text) ? text : null;
+  const date = new Date(text);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function calendarOrderBefore(earlier, later) {
+  if (!earlier || !later) return false;
+  const earlierDate = isValidCalendarDate(earlier);
+  const laterDate = isValidCalendarDate(later);
+  if (earlierDate && laterDate) return earlier < later;
+  if (!earlierDate && !laterDate) return Date.parse(earlier) < Date.parse(later);
+  return earlier.slice(0, 10) < later.slice(0, 10);
+}
 
 export const stateTransitionMethods = {
   closeCurrentMemoryState({ agentId, memoryId, validTo, allowPending = false }) {
@@ -2626,19 +2657,22 @@ export const stateTransitionMethods = {
     if (memory.status !== "active" && !isCurrentDisputeAnchor(memory) && !pending) {
       throw new Error("Only an active current memory state can be closed.");
     }
-    if (!validTimestamp(normalizedValidTo)) {
-      throw new Error("Closing a memory state requires a valid validTo timestamp.");
-    }
-    const timestamp = new Date(normalizedValidTo).toISOString();
-    if (memory.valid_from && timestamp < memory.valid_from) {
-      throw new Error("A memory state cannot close before its validity begins.");
+    let storedValidTo = null;
+    if (validTo !== null && validTo !== undefined) {
+      storedValidTo = normalizeStateCalendarValue(normalizedValidTo);
+      if (!storedValidTo) {
+        throw new Error("Closing a memory state requires a valid validTo timestamp.");
+      }
+      if (memory.valid_from && calendarOrderBefore(storedValidTo, memory.valid_from)) {
+        throw new Error("A memory state cannot close before its validity begins.");
+      }
     }
     return withEmbeddingInputMutation(this, [normalizedMemoryId], () => {
       const result = this.database.prepare(`
         UPDATE memory_nodes
         SET status = 'superseded', temporal_state = 'historical', valid_to = ?, updated_at = ?
         WHERE agent_id = ? AND id = ? AND status = ?
-      `).run(timestamp, nowIso(), normalizedAgentId, normalizedMemoryId, memory.status);
+      `).run(storedValidTo, nowIso(), normalizedAgentId, normalizedMemoryId, memory.status);
       if (Number(result.changes || 0) !== 1) {
         throw new Error("Current memory state changed while it was being closed.");
       }
@@ -2688,12 +2722,15 @@ export const stateTransitionMethods = {
     if (!["superseded", "disputed"].includes(normalizedStatus)) {
       throw new Error("Closing a reported state requires a historical or disputed status.");
     }
-    if (!validTimestamp(normalizedValidTo)) {
-      throw new Error("Closing a reported state requires a valid validity end.");
-    }
-    const timestamp = new Date(normalizedValidTo).toISOString();
-    if (memory.valid_from && timestamp < memory.valid_from) {
-      throw new Error("A reported state cannot close before its validity begins.");
+    let storedValidTo = null;
+    if (validTo !== null && validTo !== undefined) {
+      storedValidTo = normalizeStateCalendarValue(normalizedValidTo);
+      if (!storedValidTo) {
+        throw new Error("Closing a reported state requires a valid validity end.");
+      }
+      if (memory.valid_from && calendarOrderBefore(storedValidTo, memory.valid_from)) {
+        throw new Error("A reported state cannot close before its validity begins.");
+      }
     }
     return withEmbeddingInputMutation(this, [normalizedMemoryId], () => {
       const result = this.database.prepare(`
@@ -2705,7 +2742,7 @@ export const stateTransitionMethods = {
         normalizedStatus,
         normalizedTemporalState,
         normalizedPhase,
-        timestamp,
+        storedValidTo,
         nowIso(),
         normalizedAgentId,
         normalizedMemoryId,

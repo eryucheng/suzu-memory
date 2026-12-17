@@ -20,7 +20,7 @@ import {
   stateEvidenceMayRestore,
 } from './state-evidence-memory.mjs';
 import { createHash, randomUUID } from "node:crypto";
-import { isValidCalendarDate } from './calendar-time.mjs';
+import { isValidCalendarDate, sourceCalendarTimeKnown } from './calendar-time.mjs';
 import {
   expandEpisodeToMemories,
   listContainerMemberIds,
@@ -234,7 +234,7 @@ export const memoryMethods = {
         eventDate || null,
         eventStart || null,
         eventEnd || null,
-        knownAt || recordedAt,
+        sourceCalendarTimeKnown({ metadata: nextMetadata }) ? (knownAt || recordedAt) : (knownAt || null),
         recordedAt,
         status,
         bounded(confidence, 1),

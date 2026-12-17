@@ -3,6 +3,7 @@ import { normalizeExtractionLanguage } from '@suzu-memory/extraction';
 
 // Keep the archive-window default in the program's source view, outside the serialized evidence.
 export const SOURCE_RECORD_OUTPUT_LANGUAGE = Symbol('source record output language');
+export const SOURCE_RECORD_ORDER = Symbol('source record order');
 export const STATE_ANALYSIS_TIME_ZONE = Symbol('state analysis time zone');
 
 export function analysisEvidenceOutputLanguage(source) {

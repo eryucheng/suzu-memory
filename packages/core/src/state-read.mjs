@@ -146,8 +146,13 @@ function stateScopeCompletion(database, primary, eligibleMemoryIds) {
         AND exception.representation_layer = ?
         AND exception.state_family = ?
         AND memory_worlds_compatible(exception.reality, exception.world_id, exception.world_frame, ?, ?, ?)
-      ORDER BY COALESCE(exception.valid_from, exception.known_at, exception.recorded_at) DESC,
-        exception.updated_at DESC, exception.id ASC
+      ORDER BY COALESCE(
+          exception.valid_from,
+          exception.known_at,
+          CASE WHEN COALESCE(json_extract(exception.metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE exception.recorded_at END
+        ) DESC,
+        CASE WHEN COALESCE(json_extract(exception.metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE exception.updated_at END DESC,
+        exception.id ASC
     `).all(
       primary.agent_id,
       primary.id,

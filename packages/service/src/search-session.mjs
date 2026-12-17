@@ -1,6 +1,6 @@
-import { resolveCalendarArguments, dateKeyInTimeZone, decodePersonText, personTextEntityIds, slicePersonText, createPersonTextAccessor,
+import { resolveCalendarArguments, calendarDateKey, decodePersonText, personTextEntityIds, slicePersonText, createPersonTextAccessor,
   executionEventSourceView, personModelTextInstruction, isPersonReference } from '@suzu-memory/core';
-import { DEFAULT_RETRIEVAL_OPTIONS, fitRecallRecords, recallRecordLabel, createRecallPersonProjection } from '@suzu-memory/retriever';
+import { DEFAULT_RETRIEVAL_OPTIONS, fitRecallRecords, recallRecordLabel, createRecallPersonProjection, remapRecallRecordLinks } from '@suzu-memory/retriever';
 
 const wording = language => (zh, en) => language === 'en' ? en : zh;
 const invalid = message => Object.assign(new RangeError(message), { code: 'INVALID_MEMORY_QUERY' });
@@ -70,7 +70,13 @@ function searchToolTime({ time, date, offset, order, topic }, anchor, say) {
   if (range) return { topic: searchTopic, date: range.startDate,
     ...(range.endDate !== range.startDate && { through: { date: range.endDate } }) };
   const ordering = order ?? legacy?.order;
-  if (ordering === 'latest' || ordering === 'recent') return { topic: searchTopic, order: ordering };
+  if (ordering === 'latest' || ordering === 'recent') {
+    if (!anchor) {
+      throw invalid(say('当前检索无日历基准，无法按相对时间范围或顺序筛选。',
+        'Relative calendar ordering is unavailable without a calendar reference date.'));
+    }
+    return { topic: searchTopic, order: ordering };
+  }
   return undefined;
 }
 
@@ -216,10 +222,11 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
         'Use person references already returned in this answer, such as P1, in personRefs.'));
       return id;
     }))].sort();
-    const now = searchOptions.now ?? new Date();
+    const now = searchOptions.now === undefined ? new Date() : searchOptions.now;
     const modelTime = args.date != null || args.offset != null || args.order != null || args.time != null;
-    const requestDay = modelTime || searchOptions.time != null ? dateKeyInTimeZone(now,
-      searchOptions.options?.timeZone ?? memory.defaults?.retrieval?.timeZone) : null;
+    const requestDay = (modelTime || searchOptions.time != null) && now !== null
+      ? calendarDateKey(now, searchOptions.options?.timeZone ?? memory.defaults?.retrieval?.timeZone)
+      : null;
     const toolTime = modelTime ? searchToolTime(args, requestDay, say) : undefined;
     const time = toolTime ?? searchOptions.time ?? undefined;
     const requestedLimit = ['number', 'string'].includes(typeof args.limit) ? Number(args.limit) : NaN;
@@ -231,11 +238,12 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
 
   function fitPage(result, limit) {
     function numberPage(records) {
-      const numbered = [], originals = new Map(), selectedIds = new Set();
+      const staged = [], originals = new Map(), selectedIds = new Set();
+      const pageRefById = new Map(referencesByMemoryId);
       let newReferences = 0, duplicates = 0;
       for (const record of records) {
         if (seen.has(record.memoryId) || selectedIds.has(record.memoryId)) { duplicates++; continue; }
-        if (numbered.length >= limit) break;
+        if (staged.length >= limit) break;
         const existingReference = referencesByMemoryId.get(record.memoryId);
         const reference = existingReference || `m${memoryIdsByReference.size + newReferences + 1}`;
         const offset = record.textOffset || 0;
@@ -248,10 +256,24 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
         if (start >= end) { duplicates++; continue; }
         originals.set(reference, record);
         selectedIds.add(record.memoryId);
+        pageRefById.set(record.memoryId, reference);
         if (!existingReference) newReferences++;
-        numbered.push({ ...record, document: record.document, memoryId: reference, textOffset: start,
-          text: recallRecordLabel(reference, language) + text.slice(start - offset, end - offset) });
+        staged.push({ record, reference, offset, start, text, end });
       }
+      const mapRef = id => pageRefById.get(id) ?? id;
+      const numbered = staged.map(({ record, reference, offset, start, text, end }) => {
+        const remapped = remapRecallRecordLinks(record, mapRef, language);
+        const safeStart = remapped.document?.linkRangeStart != null && start > remapped.document.linkRangeStart
+          ? Math.min(start, remapped.document.text.length)
+          : start;
+        return {
+          ...remapped,
+          document: remapped.document,
+          memoryId: reference,
+          textOffset: safeStart,
+          text: recallRecordLabel(reference, language) + text.slice(safeStart - offset, end - offset),
+        };
+      });
       return { numbered, originals, duplicates, records };
     }
     let page = numberPage(result.records || []);

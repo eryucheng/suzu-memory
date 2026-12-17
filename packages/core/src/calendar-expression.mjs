@@ -1,4 +1,4 @@
-import { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone } from './calendar-time.mjs';
+import { DEFAULT_MEMORY_TIME_ZONE, calendarDateKey } from './calendar-time.mjs';
 
 export const CALENDAR_DATE_EXCLUSION = /(?:不是|并非|除了|除去|排除|不在|而非|\b(?:not|except(?:\s+for)?|excluding|other than|rather than|instead of|with the exception of)\b(?:\s+(?:on|in|during))?(?:\s+the)?)\s*/iu;
 const CALENDAR_DATE_EXCLUSION_PREFIX = new RegExp(`(?:${CALENDAR_DATE_EXCLUSION.source})$`, CALENDAR_DATE_EXCLUSION.flags);
@@ -66,6 +66,7 @@ function yearRange(year) { return { startDate: validDate(year, 1, 1), endDate: v
 function window(startDate, endDate) { return { startDate, endDate: arguments.length === 1 ? startDate : endDate }; }
 
 function nearbyYearlyWindows(anchor, start, end = start) {
+  if (!anchor) return [];
   const [startMonth, startDay] = start.map(Number);
   const [endMonth, endDay] = end.map(Number);
   const yearOffset = Number(endMonth < startMonth || (endMonth === startMonth && endDay < startDay));
@@ -245,6 +246,7 @@ export function resolveCalendarArguments(anchor, value, { compact = false } = {}
 }
 
 export function recentCalendarWindows(today) {
+  if (!today) return { coreWindow: null, toleranceWindow: null };
   return { coreWindow: window(addCalendarDays(today, -14), today),
     toleranceWindow: window(addCalendarDays(today, -30), today) };
 }
@@ -376,6 +378,7 @@ function boundedDayRange(text, now, timeZone, options, today) {
   const right = resolveCalendarExpression(match[4], now, timeZone, options);
   if (![left, right].every(part => part.matched && part.precision === 'exact' && part.kind === 'day')) return unmatched(text);
   if (left.yearUnspecified && right.yearUnspecified) {
+    if (!today) return unmatched(text);
     const nearby = nearbyYearlyWindows(today, left.startDate.slice(5).split('-'), right.endDate.slice(5).split('-'));
     return yearlessEvidence(text, match, nearby);
   }
@@ -470,13 +473,14 @@ function contextYear(text, match, today) {
   const cn = prefix.match(/(前年|去年|今年|明年|下一年)\s*$/u);
   const en = prefix.match(/\b(last|previous|this|current|next)\s+year\s+(?:(?:on|in|during)\s+)?$/iu);
   const label = cn?.[1] || en?.[1]?.toLowerCase() || suffixYear?.toLowerCase().split(/\s/u)[0];
-  if (!label) return null;
+  if (!label || !today) return null;
   const offset = CHINESE_YEAR_OFFSETS[label] ?? (['last', 'previous'].includes(label) ? -1 : label === 'next' ? 1 : 0);
   return Number(today.slice(0, 4)) + offset;
 }
 
 function recallDate(today, month, day, year = null) {
   if (year !== null) return validDate(year, month, day);
+  if (!today) return null;
   for (let offset = 0; offset <= MAX_LEAP_YEAR_GAP; offset += 1) {
     const date = validDate(Number(today.slice(0, 4)) - offset, month, day);
     if (date && date <= today) return date;
@@ -504,6 +508,7 @@ function positionedCalendarDay(text, today, format) {
     weekday = WEEKDAYS[unit] ?? null;
     year = match[5] ? Number(match[5]) : contextYear(text, match, today);
     if (year === null && match[3]) {
+      if (!today) return unmatched(text);
       year = Number(today.slice(0, 4));
       const range = monthRange(year, month), label = match[3].toLowerCase();
       if (['last', 'previous'].includes(label) && range.endDate >= today) year--;
@@ -514,20 +519,24 @@ function positionedCalendarDay(text, today, format) {
     unit = match[8] ? 'day' : match[7] ? 'weekday' : 'week';
     weekday = match[7] ? { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 }[match[7]] : null;
     if (match[3]) {
-      if (match[1]) return unmatched(text);
+      if (match[1] || !today) return unmatched(text);
       const shifted = shiftMonths(today, match[3].startsWith('上上') ? -2 : match[3].startsWith('上') ? -1 : match[3].startsWith('下') ? 1 : 0);
       year = Number(shifted.slice(0, 4));
       month = Number(shifted.slice(5, 7));
     } else {
       month = integer(match[2]);
-      if (match[1]) year = /^\d/u.test(match[1]) ? Number(match[1].slice(0, -1))
-        : Number(today.slice(0, 4)) + CHINESE_YEAR_OFFSETS[match[1]];
+      if (match[1]) {
+        if (!/^\d/u.test(match[1]) && !today) return unmatched(text);
+        year = /^\d/u.test(match[1]) ? Number(match[1].slice(0, -1))
+          : Number(today.slice(0, 4)) + CHINESE_YEAR_OFFSETS[match[1]];
+      }
     }
   }
   // A week within a month has ambiguous boundaries. Do not reinterpret it as
   // "last week" relative to today or silently broaden it to the entire month.
   if (unit === 'week') return unmatched(text);
-  const currentYear = Number(today.slice(0, 4));
+  if (year === null && !today) return unmatched(text);
+  const currentYear = today ? Number(today.slice(0, 4)) : 0;
   for (let offset = 0; offset <= (year === null ? 8 : 0); offset++) {
     const selectedYear = year ?? currentYear - offset;
     const range = monthRange(selectedYear, month);
@@ -586,8 +595,8 @@ function relativeAmount(text, match, today, value, unit) {
 
 export function resolveCalendarExpression(text, now = new Date(), timeZone = DEFAULT_MEMORY_TIME_ZONE, options = {}) {
   text = String(text || '');
-  const today = dateKeyInTimeZone(now, timeZone);
-  if (!today) throw new Error('now 不是有效时间。');
+  const today = now === null ? null : calendarDateKey(now, timeZone);
+  if (now !== null && !today) throw new Error('now 不是有效时间。');
   const { forEvidence = false } = options;
   const format = (input, match, range, settings) => result(input, match, range, { ...settings, forEvidence });
   const namedDay = (match, month, day, year) => {
@@ -617,9 +626,13 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
     const season = match[2].toLowerCase();
     const startMonth = seasonMonths[season === 'fall' ? 'autumn' : season];
     let year = match[3] ? Number(match[3]) : contextYear(text, match, today);
-    const currentYear = Number(today.slice(0, 4));
-    if (match[4]) year = currentYear + (['last', 'previous'].includes(match[4].toLowerCase()) ? -1
-      : match[4].toLowerCase() === 'next' ? 1 : 0);
+    if (match[4]) {
+      if (!today) return unmatched(text);
+      const currentYear = Number(today.slice(0, 4));
+      year = currentYear + (['last', 'previous'].includes(match[4].toLowerCase()) ? -1
+        : match[4].toLowerCase() === 'next' ? 1 : 0);
+    }
+    if (year === null && !today) return unmatched(text);
     const dates = year === null ? relativeSeasonRange(today, startMonth, label === 'previous' ? 'last' : label)
       : seasonRange(year, startMonth);
     return result(text, includeYearQualifier(text, match), dates);
@@ -630,6 +643,7 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
     const half = ['first', 'second'].includes(match[1]?.toLowerCase());
     const label = match[half ? 2 : 1]?.toLowerCase();
     const explicitYear = match[half ? 3 : 2];
+    if (!explicitYear && !today) return unmatched(text);
     const year = explicitYear ? Number(explicitYear) : Number(today.slice(0, 4))
       + (['last', 'previous'].includes(label) ? -1 : label === 'next' ? 1 : 0);
     const startMonth = half ? match[1].toLowerCase() === 'first' ? 1 : 7 : 11;
@@ -651,8 +665,10 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
   if (match) {
     const first = MONTHS[match[1].toLowerCase()], last = MONTHS[match[3].toLowerCase()];
     const qualifiedYear = contextYear(text, match, today);
+    const fallbackFirst = !match[2] && !match[4] && qualifiedYear === null ? recallDate(today, first, 1) : null;
+    if (!match[2] && !match[4] && qualifiedYear === null && !fallbackFirst) return unmatched(text);
     const firstYear = match[2] ? Number(match[2]) : match[4] ? Number(match[4]) - (last < first ? 1 : 0)
-      : qualifiedYear ?? Number(recallDate(today, first, 1).slice(0, 4));
+      : qualifiedYear ?? Number(fallbackFirst.slice(0, 4));
     const lastYear = match[4] ? Number(match[4]) : firstYear + (last < first ? 1 : 0);
     const firstRange = monthRange(firstYear, first), lastRange = monthRange(lastYear, last);
     if (!firstRange || !lastRange || lastRange.endDate < firstRange.startDate) return unmatched(text);
@@ -665,6 +681,7 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
   }
   match = text.match(new RegExp(`\\b(last|previous|this|current|next)\\s+(${months})\\.?\\b`, 'iu'));
   if (match) {
+    if (!today) return unmatched(text);
     const label = match[1].toLowerCase(), month = MONTHS[match[2].toLowerCase()];
     let year = Number(today.slice(0, 4));
     const current = monthRange(year, month);
@@ -675,16 +692,18 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
   match = text.match(new RegExp(`\\b(?:in|during)\\s+(${months})\\.?\\b`, 'iu'));
   if (match) {
     const date = recallDate(today, MONTHS[match[1].toLowerCase()], 1, contextYear(text, match, today));
-    return result(text, includeYearQualifier(text, match), monthRange(date.slice(0, 4), date.slice(5, 7)));
+    return date ? result(text, includeYearQualifier(text, match), monthRange(date.slice(0, 4), date.slice(5, 7))) : unmatched(text);
   }
   match = text.match(/(上上|上个|上|这个|这|本|下个|下)周末/u);
   if (match) {
+    if (!today) return unmatched(text);
     const offset = match[1].startsWith('上上') ? -2 : match[1].startsWith('上') ? -1 : match[1].startsWith('下') ? 1 : 0;
     const start = addCalendarDays(monday(today), offset * 7 + 5);
     return result(text, match, window(start, addCalendarDays(start, 1)));
   }
   match = text.match(/(上上|上个|上|这个|这|本|下个|下)(?:周|星期|礼拜)([一二三四五六日天])/u);
   if (match) {
+    if (!today) return unmatched(text);
     const offset = match[1].startsWith('上上') ? -2 : match[1].startsWith('上') ? -1 : match[1].startsWith('下') ? 1 : 0;
     const day = { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 }[match[2]];
     return format(text, match, window(addCalendarDays(monday(today), offset * 7 + day)));
@@ -694,6 +713,7 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
     const endOfYear = ['年底', '年末'].includes(match[2]);
     const startMonth = endOfYear ? 11 : match[2] === '上半年' ? 1 : 7;
     const explicitYear = match[1];
+    if ((!explicitYear || !/^\d/u.test(explicitYear)) && !today) return unmatched(text);
     const year = explicitYear ? /^\d/u.test(explicitYear) ? Number(explicitYear.slice(0, -1))
       : Number(today.slice(0, 4)) + CHINESE_YEAR_OFFSETS[explicitYear]
       : Number(recallDate(today, startMonth, 1).slice(0, 4));
@@ -704,6 +724,7 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
   // A named calendar period has exact boundaries; an elapsed amount is approximate.
   match = text.match(CHINESE_YEAR_PERIOD);
   if (match) {
+    if (!/^\d/u.test(match[1]) && !today) return unmatched(text);
     const year = /^\d/u.test(match[1]) ? Number(match[1].slice(0, -1))
       : Number(today.slice(0, 4)) + CHINESE_YEAR_OFFSETS[match[1]];
     if (match[2]) {
@@ -715,6 +736,10 @@ export function resolveCalendarExpression(text, now = new Date(), timeZone = DEF
       return result(text, match, seasonRange(year, startMonth));
     }
     return result(text, match, yearRange(year));
+  }
+  if (!today) {
+    match = text.match(/\b(?:in|during)\s+(\d{4})\b/iu);
+    return match ? result(text, match, yearRange(Number(match[1]))) : unmatched(text);
   }
   match = text.match(/(上上|上个|上|这个|这|本|下个|下)(周|星期|礼拜|个月|月)/u);
   if (match) {

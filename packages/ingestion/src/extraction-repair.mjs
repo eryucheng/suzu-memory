@@ -8,7 +8,8 @@ import { LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
   parseExtractionRepairResultEnvelope, parseExtractionEntities, extractionOutputLanguage,
   extractionContextLanguage, createExtractionPersonModel, collectExtractionActors, mapExtractionDraft,
   formatExtractionEvidence } from '@suzu-memory/extraction';
-import { assertEventSourceExecutionCurrent, DEFAULT_MEMORY_TIME_ZONE, sourceCalendarTimeKnown,
+import { assertEventSourceExecutionCurrent, DEFAULT_MEMORY_TIME_ZONE, sourceCalendarTimeKnown, sourceCalendarTimePrecision,
+  calendarWeekdayLabel, formatCalendarTimestamp, isValidCalendarDate, UNKNOWN_CALENDAR_TIME,
   countModelTokens, modelRequestTokenBudget, runModelRequestBatches, modelRequestFailureKind, resolveModelOutput, truncatedModelReceipt, personModelTable, personModelTextInstruction } from '@suzu-memory/core';
 
 const MAXIMUM_REPAIR_ATTEMPTS = 3;
@@ -165,10 +166,10 @@ export async function repairExtractionCandidates({ state, generator, repository,
     const outputLanguage = windowLanguages.get(clean(message.archiveWindowId));
     return message.outputLanguage === outputLanguage ? message : { ...message, outputLanguage };
   });
-  const participants = (state.participants || []).map(({ actorRole, actorKey, name, aliases }) =>
-    ({ actorRole, actorKey, name, aliases: aliases || [] }));
-  const owner = participants.find(person => person.actorRole === 'agent');
-  const user = participants.find(person => person.actorRole === 'user');
+  const participants = (state.participants || []).map(({ actorRole, actorKey, name, aliases, temporary }) =>
+    ({ actorRole, actorKey, name, aliases: aliases || [], ...(temporary ? { temporary: true } : {}) }));
+  const owner = participants.find(person => person.actorRole === 'agent' && !person.temporary);
+  const user = participants.find(person => person.actorRole === 'user' && !person.temporary);
   const agentId = state.agentId || owner?.actorKey || 'agent';
   const preparePeople = (messages, contextWindows, language = extractionContextLanguage(messages)) => {
     const all = [...messages, ...contextWindows.flatMap(window =>
@@ -179,16 +180,31 @@ export async function repairExtractionCandidates({ state, generator, repository,
     const readEntityHints = repository && createExtractionEntityHintReader(repository, agentId);
     return { actors, personModel: createExtractionPersonModel(repository, agentId, all, actors, readEntityHints, language) };
   };
-  const sourceMessage = (message, personModel, actors, { includeRef = true, includeWindow = false } = {}) => ({
-    ...(includeRef ? { ref: message.memoryRef } : {}),
-    ...(includeWindow && message.archiveWindowLabel ? { window: message.archiveWindowLabel } : {}),
-    speaker: personModel.reference(resolveExtractionSpeaker(message, actors), message) || message.speaker,
-    timestamp: message.timestamp,
-    ...(message.knownAt && message.knownAt !== message.occurredAt
-      && sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata }) ? { knownAt: message.knownAt } : {}),
-    ...(message.worldFrame || message.worldId ? { world: { frame: message.worldFrame || 'unknown', id: message.worldId || 'primary' } } : {}),
-    text: message.text,
-  });
+  const formatRepairTimestamp = message => {
+    const known = sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata });
+    const precision = sourceCalendarTimePrecision({ ...message, metadata: message.sourceMetadata || message.metadata });
+    if (!known || precision === 'none' || message.timestamp === UNKNOWN_CALENDAR_TIME) return UNKNOWN_CALENDAR_TIME;
+    if (precision === 'date' || isValidCalendarDate(message.timestamp)) {
+      const date = String(message.timestamp || message.occurredAt || '').trim();
+      const weekday = calendarWeekdayLabel(date);
+      return weekday ? `${date} (${weekday})` : date;
+    }
+    return message.timestamp;
+  };
+  const sourceMessage = (message, personModel, actors, { includeRef = true, includeWindow = false } = {}) => {
+    const known = sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata });
+    const formattedKnownAt = known && message.knownAt && message.knownAt !== UNKNOWN_CALENDAR_TIME && message.knownAt !== message.occurredAt
+      ? message.knownAt : '';
+    return {
+      ...(includeRef ? { ref: message.memoryRef } : {}),
+      ...(includeWindow && message.archiveWindowLabel ? { window: message.archiveWindowLabel } : {}),
+      speaker: personModel.reference(resolveExtractionSpeaker(message, actors), message) || message.speaker,
+      timestamp: formatRepairTimestamp(message),
+      ...(formattedKnownAt ? { knownAt: formattedKnownAt } : {}),
+      ...(message.worldFrame || message.worldId ? { world: { frame: message.worldFrame || 'unknown', id: message.worldId || 'primary' } } : {}),
+      text: message.text,
+    };
+  };
   const declarations = new Map(parseExtractionEntities(state.entities).map(entity => [entity.ref, entity]));
   const entityScope = state.entityScope || extractionEntityScope(sources);
   const alreadyValid = initialMemories.map(acceptedMemory);
@@ -235,7 +251,8 @@ export async function repairExtractionCandidates({ state, generator, repository,
   // Older saved drafts can still contain legacy time or evidence fields.
   const decodeSavedDraft = (draft, messages) => decodeLongTermExtractionOutput(draft, { messages, timeZone, discardLegacyTimeEvidence: true });
   const recordDeclarations = (target, memories) => {
-    for (const { ref, kind, name, aliases, evidence } of memories.flatMap(memory => memory.entityMentions || [])) {
+    for (const { ref, kind, name, aliases, evidence, temporary } of memories.flatMap(memory => memory.entityMentions || [])) {
+      if (temporary) continue;
       target.set(ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote } }) });
     }
   };
@@ -296,6 +313,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
     const language = extractionContextLanguage(messages);
     const instruction = (zh, en) => language === 'en' ? en : zh;
     const { actors, personModel } = preparePeople(messages, contextWindows, language);
+    const hasTemporary = actors.some(person => person.temporary);
     const visibleRefs = new Set(messages.map(message => message.memoryRef));
     const multipleWindows = new Set(messages.map(message => clean(message.archiveWindowId))).size > 1;
     const evidenceOnly = current.every(repairsEvidenceOnly);
@@ -374,17 +392,38 @@ export async function repairExtractionCandidates({ state, generator, repository,
             'When draft.rebuildFromEvidence is true, extract supported outcomes, concrete progress and facts about people directly from the candidate’s sourceMessages.'),
           current.some(item => item.responseFeedback) && instruction('responseFeedback 补充说明回包问题或待解决点。',
             'Use responseFeedback for remaining response issues.'),
-          personModelTextInstruction(language),
+          hasTemporary
+            ? instruction(
+              '正文中的已知持久（非临时）人物用 people 中的编号写成 ⟦P1⟧，人物字段填写 P1。relationships 的顺序为持有人、关系、对端。字面围栏和反斜线前加反斜线。引述原话时保留证据中的字面文字。',
+              'Refer to persistent (non-temporary) people from the people table as ⟦P1⟧ in prose and P1 in structured person fields. Relationships list the holder, relation, and counterpart. Escape literal brackets and backslashes with a backslash. Preserve the wording of direct quotations.',
+            )
+            : personModelTextInstruction(language),
+          hasTemporary && instruction(
+            '人物表中标为「临时参与者」的角色仅在当前情境一次性出场。事件叙述（title、content）中需要提及该角色时直接写其字面名称，不使用 ⟦P*⟧；仅为持久人物、事件主体或世界对象建立记忆，不将临时参与者用作 subject（即使其主动发言或自报姓名）、actors、target 或 entities 中的实体声明。',
+            'People labeled "Temporary participant" in the people table appear only once in this setting. Mention them by literal name in title or content when relevant without using ⟦P*⟧. Keep memory subjects (even when a temporary participant speaks or states their own name), structured actors, targets, and entities declarations for persistent people or non-temporary targets.',
+          ),
           sameNameCandidates.length && instruction('按 sameNameCandidates 对应的原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。',
             'Use the evidence and relationships for sameNameCandidates to choose a P reference. If uncertain, keep the literal name in prose and use name in the person field.'),
-          instruction('P 编号取自主证据所在窗口及其提供的上下文，按人物所属世界使用。现实对话里的梦境、假设和故事按叙事世界记录，其中的现实来源人物用该窗口的 P 编号，新角色按原话声明。',
-            'Use P references from the primary evidence window and its supplied context, in the world each person belongs to. Keep the world of a dream, hypothetical, or story told in real dialogue. Use that window’s P references for the real people in the source and declare new characters from the quoted evidence.'),
-          instruction('同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 逐字抄写。重名或重复出现时，用 M0042.2 这样的片段编号及包含姓名或称谓的唯一短引文。正文用姓名或称谓，结构化人物字段用 E 编号。',
-            'Reuse E references from entities in the same window. Cite the source of a new person’s name or form of address and quote it verbatim. For repeated names or forms of address, use a fragment such as M0042.2 with a unique short quotation containing the name. Use the name in prose and the E reference in structured person fields.'),
+          instruction(
+            hasTemporary
+              ? 'P 编号取自主证据所在窗口及其提供的上下文，按人物所属世界使用。现实对话里的梦境、假设和故事按叙事世界记录，其中的现实来源持久人物用该窗口的 P 编号，新角色按原话声明。'
+              : 'P 编号取自主证据所在窗口及其提供的上下文，按人物所属世界使用。现实对话里的梦境、假设和故事按叙事世界记录，其中的现实来源人物用该窗口的 P 编号，新角色按原话声明。',
+            hasTemporary
+              ? 'Use P references from the primary evidence window and its supplied context, in the world each person belongs to. Keep the world of a dream, hypothetical, or story told in real dialogue. Use that window’s P references for the persistent real people in the source and declare new characters from the quoted evidence.'
+              : 'Use P references from the primary evidence window and its supplied context, in the world each person belongs to. Keep the world of a dream, hypothetical, or story told in real dialogue. Use that window’s P references for the real people in the source and declare new characters from the quoted evidence.',
+          ),
+          instruction(
+            hasTemporary
+              ? '同一窗口内沿用 entities 中的 E 编号。新持久人物的 evidence 引用姓名或称谓所在消息，quote 逐字抄写。重名或重复出现时，用 M0042.2 这样的片段编号及包含姓名或称谓的唯一短引文。正文用姓名或称谓，结构化人物字段用 E 编号。'
+              : '同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 逐字抄写。重名或重复出现时，用 M0042.2 这样的片段编号及包含姓名或称谓的唯一短引文。正文用姓名或称谓，结构化人物字段用 E 编号。',
+            hasTemporary
+              ? 'Reuse E references from entities in the same window. Cite the source of a new persistent person’s name or form of address and quote it verbatim. For repeated names or forms of address, use a fragment such as M0042.2 with a unique short quotation containing the name. Use the name in prose and the E reference in structured person fields.'
+              : 'Reuse E references from entities in the same window. Cite the source of a new person’s name or form of address and quote it verbatim. For repeated names or forms of address, use a fragment such as M0042.2 with a unique short quotation containing the name. Use the name in prose and the E reference in structured person fields.',
+          ),
           contextWindows.length && instruction('使用只读的 contextWindows 理解指代。', 'Use contextWindows to resolve references.'),
         ]).filter(Boolean).join('\n'),
         schema: LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
-        modelSchema: extractionRepairModelSchema(evidenceOnly ? 'evidence' : hasEvidenceRepair ? 'mixed' : 'drafts', language),
+        modelSchema: extractionRepairModelSchema(evidenceOnly ? 'evidence' : hasEvidenceRepair ? 'mixed' : 'drafts', language, { hasTemporary }),
         schemaName: 'long-term-memory-extraction-repair-v5',
         timeZone,
         decodeOutput: output => decodeExtractionRepairOutput(output, { messages, timeZone, personModel }),

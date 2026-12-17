@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
-import { runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMaterials,
+import { aggregateComparableSourceOrder, compareSourceOrders, runModelRequestBatches, modelRequestTokenBudget, mergeEventSourceMaterials,
   memoryWorldScope, memoryWorldsCompatible, timestampInTimeZone, personModelTextInstruction,
   createPersonModelCodec, mergePersonModelTables, personModelTable, boundActorEntity, memoryPersonText, personEntity,
   storedPersonText, truncatedModelReceipt } from '@suzu-memory/core';
@@ -10,7 +10,7 @@ import { appendUsageEvent } from '@suzu-memory/usage-ledger';
 import { GENERAL_STATE_JUDGMENT_LANE, STATE_JUDGMENT_SCHEMA_NAME, isGeneralStateJudgmentFamily,
   STATE_JUDGMENT_CONTAINER_FAILURE, stateJudgmentSchema, inspectStateJudgmentResults } from './state-judgment-contract.mjs';
 import { previousIdentityValues } from './state-judgment-storage.mjs';
-import { analysisEvidenceOutputLanguage, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
+import { analysisEvidenceOutputLanguage, SOURCE_RECORD_ORDER, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 import { stateTargetsCompatible } from './state-memory-candidates.mjs';
 import { stateJudgmentLayer } from './state-family-policy.mjs';
 import { stateAnalysisBudgetError } from './request-budget.mjs';
@@ -25,7 +25,29 @@ const generalGuidance = resource('state-judgment-general-guidance.md');
 const englishGeneralGuidance = resource('state-judgment-general-guidance.en.md');
 const times = ['occurredAt', 'knownAt', 'recordedAt', 'eventStart', 'eventEnd', 'validFrom', 'validTo'];
 const currencyFields = ['requestId', 'model', 'metadata', 'usage', 'durationMs', 'costAmount', 'costCurrency'];
-const known = job => job.snapshot.memories.map(memory => memory.knownAt).filter(Boolean).sort().at(-1) || job.request.created_at;
+const calendarKnown = job => job.snapshot.memories.map(memory => memory.knownAt).filter(Boolean).sort().at(-1) || '';
+const known = job => calendarKnown(job) || job.request.created_at;
+
+function jobSourceOrder(job) {
+  const rawSources = (job.snapshot?.sourceRecords || [])
+    .map(source => source?.[SOURCE_RECORD_ORDER] || (job.repository?.getSource ? job.repository.getSource(source.id) : null))
+    .filter(Boolean);
+  return aggregateComparableSourceOrder(rawSources);
+}
+
+function compareStateJudgmentJobs(left, right) {
+  const leftKnown = calendarKnown(left);
+  const rightKnown = calendarKnown(right);
+  if (leftKnown && rightKnown) {
+    return leftKnown.localeCompare(rightKnown);
+  }
+  if (!leftKnown && !rightKnown) {
+    const order = compareSourceOrders(jobSourceOrder(left), jobSourceOrder(right));
+    if (order === -1 || order === 1) return order;
+    return 0;
+  }
+  return known(left).localeCompare(known(right));
+}
 
 export function stateJudgmentLanguage(snapshot, family) {
   const language = family === 'preference' ? detectExtractionLanguage(snapshot.sourceRecords.map(source => source.content).join('\n'))
@@ -71,13 +93,22 @@ function stateJudgmentIsolationKey({ request, snapshot }) {
 export function isStateJudgmentPredecessor(job, previous) {
   const current = job.request;
   const prior = previous.request;
-  return !current.metadata?.stateJudgmentRecovery
-    && !current.metadata?.eventGoalEvidence
-    && stateJudgmentBatchKey(job) === stateJudgmentBatchKey(previous)
-    && stateJudgmentIsolationKey(job) === stateJudgmentIsolationKey(previous)
-    && stateJudgmentLayer(current) === stateJudgmentLayer(prior)
-    && known(previous) <= known(job)
-    && stateTargetsCompatible(current, prior.targetSpec);
+  if (current.metadata?.stateJudgmentRecovery
+    || current.metadata?.eventGoalEvidence
+    || stateJudgmentBatchKey(job) !== stateJudgmentBatchKey(previous)
+    || stateJudgmentIsolationKey(job) !== stateJudgmentIsolationKey(previous)
+    || stateJudgmentLayer(current) !== stateJudgmentLayer(prior)
+    || !stateTargetsCompatible(current, prior.targetSpec)) {
+    return false;
+  }
+  const currentKnown = calendarKnown(job);
+  const priorKnown = calendarKnown(previous);
+  if (currentKnown && priorKnown) return priorKnown <= currentKnown;
+  if (!currentKnown && !priorKnown) {
+    const order = compareSourceOrders(jobSourceOrder(previous), jobSourceOrder(job));
+    return order === -1 || order === 0;
+  }
+  return known(previous) <= known(job);
 }
 
 function statePersonMaterial(job, id) {
@@ -505,7 +536,7 @@ export function createStateJudgmentBatch({ generator, requestIds, agentId, usage
   }
 
   async function runReadyJobs(jobs) {
-    jobs.sort((a, b) => known(a).localeCompare(known(b)));
+    jobs.sort(compareStateJudgmentJobs);
     for (const [index, job] of jobs.entries()) {
       job.order = index;
       job.isolationLane = stateJudgmentIsolationKey(job);

@@ -5,7 +5,7 @@ import { actorEntityId, createPersonModelCodec, createPersonFactView, isObserved
   renderPersonText, isPersonReference,
 } from '@suzu-memory/core';
 import { stripPossessivePrefix } from './extraction-helpers.mjs';
-import { collectExtractionActors, resolveExtractionSpeaker } from './participant-identity.mjs';
+import { collectExtractionActors, extractionActorMapKey, isTemporaryActorEntityId, resolveExtractionSpeaker, temporaryActorEntityId } from './participant-identity.mjs';
 import { extractionRelationshipComparison, readExtractionRelationships } from './relationship-judgment.mjs';
 import { hasAdjacentNamesakeCue, locateExtractionEvidence, locateEntityEvidence } from './evidence-references.mjs';
 
@@ -91,13 +91,12 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
   };
   const groupedMessages = Map.groupBy(messages, personWorldKey);
   if (!groupedMessages.size) groupedMessages.set(realWorldKey, []);
-  const owner = participants.find(person => person.actorRole === 'agent');
-  const user = participants.find(person => person.actorRole === 'user');
-  const actorKey = person => person.actorRole + '\u001f' + person.actorKey;
-  const byActor = new Map(participants.map(person => [actorKey(person), person]));
+  const owner = participants.find(person => person.actorRole === 'agent' && !person.temporary);
+  const user = participants.find(person => person.actorRole === 'user' && !person.temporary);
+  const byActor = new Map(participants.map(person => [extractionActorMapKey(person), person]));
   const collectActors = records => collectExtractionActors(records, {
     agentId, companionId: owner?.actorKey, companionName: owner?.name, primaryUserId: user?.actorKey, primaryUserName: user?.name,
-  }).map(person => byActor.get(actorKey(person))).filter(Boolean);
+  }).map(person => byActor.get(extractionActorMapKey(person))).filter(Boolean);
   for (const [key, records] of groupedMessages) {
     const world = records.length ? memoryWorldScope(records[0]) : real;
     const members = groupedMessages.size === 1 ? participants : collectActors(records);
@@ -105,8 +104,10 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
     worldActors.set(key, local);
     for (const person of members) {
       const { actorRole, actorKey } = person;
-      const bound = repository && boundActorEntity(repository, agentId, actorRole, actorKey, world);
-      const id = bound?.id || actorEntityId(agentId, actorRole, actorKey, world);
+      const bound = !person.temporary && repository && boundActorEntity(repository, agentId, actorRole, actorKey, world);
+      const id = person.temporary
+        ? temporaryActorEntityId(agentId, actorRole, actorKey, world)
+        : (bound?.id || actorEntityId(agentId, actorRole, actorKey, world));
       local.set(person, id);
       actors.set(id, person);
       if (!bound) unboundPeople.set(id, { name: person.name, role: roles[actorRole], metadata: { world } });
@@ -120,13 +121,42 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
   for (const message of messages) if (repository) {
     const speaker = resolveExtractionSpeaker(message, participants);
     const world = memoryWorldScope(message);
+    const messageTempBoundIds = new Set();
+    const messageActors = collectActors([message]);
+    const persistentInMessage = new Set(
+      messageActors.filter(person => !person.temporary).map(person => `${person.actorRole}\u001f${person.actorKey}`),
+    );
+    const tempBoundSeeds = [];
+    for (const person of messageActors) {
+      if (!person.temporary) continue;
+      if (persistentInMessage.has(`${person.actorRole}\u001f${person.actorKey}`)) continue;
+      const bound = boundActorEntity(repository, agentId, person.actorRole, person.actorKey, world);
+      if (bound?.id) {
+        messageTempBoundIds.add(bound.id);
+        tempBoundSeeds.push(bound.id);
+      }
+    }
+    if (tempBoundSeeds.length && repository.personStorageEnabled?.()) {
+      const factView = createPersonFactView(repository, agentId, tempBoundSeeds, { world });
+      for (const [entityId] of factView.people) messageTempBoundIds.add(entityId);
+    }
     const holder = worldActors.get(personWorldKey(world))?.get(speaker);
-    const { matches, names, nameEvidence } = messagePeople(repository, agentId, message, holder);
+    const { matches: rawMatches, names, nameEvidence } = messagePeople(repository, agentId, message, holder);
+    const matches = messageTempBoundIds.size
+      ? rawMatches.filter(match => !messageTempBoundIds.has(match.entityId))
+      : rawMatches;
+    if (messageTempBoundIds.size) {
+      for (const [nameKey, ids] of names) {
+        for (const id of messageTempBoundIds) ids.delete(id);
+        if (!ids.size) names.delete(nameKey);
+      }
+    }
     for (const match of matches) include(world, match.entityId);
     for (const id of nameEvidence) hintMemoryIds.add(id);
     const hints = readEntityHints?.([message], participants, names) || [];
     hintsByMessage.set(message, hints);
     for (const { name, people } of hints) for (const { entityId, world: described, memoryIds } of people || []) {
+      if (messageTempBoundIds.has(entityId)) continue;
       if (personWorldKey(world) !== personWorldKey(described) && world.worldId !== described.worldId) continue;
       include(described, entityId);
       const messageText = String(message.text || '');
@@ -184,7 +214,8 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
     const readableLabel = id => sourcePeople.get(id)?.name || displayLabels.get(id) || table.people[model.references.get(id)][0];
     return { decodeEntity, sourcePeople, readableLabel,
       decodeText: (value, declarationFor) => decodePersonText(value, decodeEntity, id =>
-        sourcePeople.get(id)?.name || table.people[model.references.get(id)][0], declarationFor),
+        actors.get(id)?.temporary ? readableLabel(id)
+          : (sourcePeople.get(id)?.name || table.people[model.references.get(id)][0]), declarationFor),
       decodeReadableText: (value, declarationFor) => decodePersonText(value, decodeEntity, readableLabel, declarationFor),
       renderText: value => renderPersonText(value, readableLabel) };
   };
@@ -217,10 +248,12 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
           windowsByPerson.get(entityId).add(id);
         }
       }
-      const counterparts = [...worlds.get(world).entityIds].map(id => {
-        const actor = actors.get(id);
-        return actor ? [actor.actorRole, actor.actorKey] : ['other', 'entity:' + id];
-      });
+      const counterparts = [...worlds.get(world).entityIds]
+        .filter(id => !actors.get(id)?.temporary)
+        .map(id => {
+          const actor = actors.get(id);
+          return actor ? [actor.actorRole, actor.actorKey] : ['other', 'entity:' + id];
+        });
       const relationships = readExtractionRelationships(repository, agentId, world, model.forGroup(world).evidence, counterparts);
       for (const relationship of relationships) {
         const from = actors.has(relationship.holder) ? windows : windowsByPerson.get(relationship.holder);
@@ -241,15 +274,17 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
   const table = mergePersonModelTables([...worlds.keys()].map(id => model.forGroup(id)));
   const samePerson = new Map(table.relationships.filter(([, relation]) => relation === 'same_person')
     .map(([ref, , primary]) => [ref, primary]));
-  const metaTags = new Set(['同名人物', '身份待区分', 'Shared name', 'Ambiguous identity']);
+  const metaTags = new Set(['同名人物', '身份待区分', 'Shared name', 'Ambiguous identity', '临时参与者', 'Temporary participant']);
+  const temporaryLabel = language === 'en' ? 'Temporary participant' : '临时参与者';
   const displayLabels = new Map();
   for (const { world, entityIds } of worlds.values()) for (const id of entityIds) {
     const labels = table.people[model.references.get(id)];
     const names = observedNames.get(id);
     if (labels && names) for (const name of names) if (!labels.includes(name)) labels.push(name);
-    const primary = labels?.slice(1).find(item => item && !metaTags.has(item));
     const host = actors.get(id);
-    const entity = repository && personEntity(repository, agentId, id);
+    if (labels && host?.temporary && !labels.includes(temporaryLabel)) labels.push(temporaryLabel);
+    const primary = labels?.slice(1).find(item => item && !metaTags.has(item));
+    const entity = repository && !host?.temporary && personEntity(repository, agentId, id);
     const fallback = (host?.name && host.name !== '未命名人物' ? host.name : '')
       || entity?.canonical_name || labels?.[0] || (language === 'en' ? 'Person' : '人物');
     displayLabels.set(id, primary || fallback);
@@ -258,8 +293,15 @@ export function createExtractionPersonModel(repository, agentId, messages, parti
   const actor = ref => {
     const id = byRef.get(ref);
     const host = actors.get(id);
-    const entity = id && repository && personEntity(repository, agentId, id);
-    if (host) return { role: host.actorRole, key: host.actorKey, name: host.name, status: 'bound', entityId: id };
+    const entity = id && !host?.temporary && repository && personEntity(repository, agentId, id);
+    if (host) return {
+      role: host.actorRole,
+      key: host.actorKey,
+      name: host.name,
+      status: 'bound',
+      entityId: id,
+      ...(host.temporary ? { temporary: true } : {}),
+    };
     if (entity) return { role: 'other', key: 'entity:' + id, name: entity.canonical_name, status: 'bound', entityId: id };
     throw new RangeError(language === 'en' ? 'Unknown person reference. Use this request’s people table.' : '未知人物引用。');
   };
@@ -481,7 +523,7 @@ export function anchorExtractionPerson(declaration, { candidate, sources, findMe
 }
 
 export function extractionPersonText(value, codec, declarations, { matchMentions = true } = {}) {
-  const candidates = declarations.filter(entity => entity.entityId && entity.evidence);
+  const candidates = declarations.filter(entity => !entity.temporary && entity.entityId && entity.evidence);
   const declarationFor = ref => declarations.find(item => item.ref === ref && (
     (item.entityId && item.evidence) || (!item.entityId && typeof item.name === 'string' && item.name.trim())
   ));
@@ -509,6 +551,6 @@ export function extractionPersonText(value, codec, declarations, { matchMentions
     }
   }
   // Only narrative characters have spans in a narrative record. Source participants retain their literals and bindings.
-  return normalizePersonText({ text, personSpans: personSpans.filter(span => !codec?.sourcePeople?.has(span.entity_id))
+  return normalizePersonText({ text, personSpans: personSpans.filter(span => !codec?.sourcePeople?.has(span.entity_id) && !isTemporaryActorEntityId(span.entity_id))
     .sort((left, right) => left.start_utf16 - right.start_utf16) });
 }

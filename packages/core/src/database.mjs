@@ -5,13 +5,18 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import { MemoryRepository } from "./repository.mjs";
-import { MIGRATIONS, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION } from "./schema.mjs";
+import { BASELINE_NAME, BASELINE_VERSION, HISTORICAL_NAMES, migrationsFor, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION } from "./schema.mjs";
 import { ensureMemorySearchTables, searchTablesReady } from './search-database.mjs';
 import { CREATE_REPORTED_COUNTERPART_INDEX, PERSON_FACT_AFFIRMATION_KEY, REPORTED_COUNTERPART_INDEX } from './person-storage.mjs';
+import {
+  CREATE_INPUT_EVENTS_SOURCE_ORDER_V1_INDEX,
+  CREATE_INPUT_EVENTS_SOURCE_ORDER_V2_INDEX,
+  INPUT_EVENTS_SOURCE_ORDER_V1_INDEX,
+  INPUT_EVENTS_SOURCE_ORDER_V2_INDEX,
+} from './event-source-contract.mjs';
 import { attachRollbackError, rollbackSqliteBoundary } from './sqlite-transaction.mjs';
 
 const baseline = new URL('./schema-baseline-v51.sql', import.meta.url);
-const baselineName = 'schema-baseline-v51';
 const retryWait = new Int32Array(new SharedArrayBuffer(4));
 
 function waitForDatabase(deadline) {
@@ -46,10 +51,37 @@ function unrecognized(found = null) {
     'Unrecognized or incomplete Memory schema. Keep the database directory and restore a verified backup.', found);
 }
 
+function historicalEntitiesMatch(database, version) {
+  const { sql } = database.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='entities'").get();
+  // SQLite quotes the table name after RENAME. Preserve token boundaries and defaults.
+  const definition = sql.toLowerCase().replace('"entities"', 'entities')
+    .replace(/\s+/gu, ' ').replace(/ *([(),]) */gu, '$1').trim();
+  // Both parent keys use the default BINARY collation. The single id key is
+  // referenced independently of the unique (id, agent_id) index.
+  const parentKeys = 'create table entities(id text primary key,agent_id text not null,';
+  if (version === 48) {
+    // DROP TABLE would also discard constraints not exposed by index_list.
+    const original = parentKeys + 'kind text not null,canonical_name text not null,'
+      + "aliases_json text not null default '[]',metadata_json text not null default '{}',"
+      + 'created_at text not null,updated_at text not null,unique(agent_id,kind,canonical_name))strict';
+    return definition === original && !database.prepare(`SELECT 1 FROM sqlite_schema WHERE tbl_name='entities' COLLATE NOCASE
+      AND (type='trigger' OR (type='index' AND sql IS NOT NULL AND name<>'entities_id_agent'))`).get();
+  }
+  const columns = database.prepare("SELECT name FROM pragma_table_xinfo('entities') ORDER BY cid").all();
+  const names = ['id', 'agent_id', 'kind', 'canonical_name', 'aliases_json', 'metadata_json', 'created_at', 'updated_at'];
+  return definition.startsWith(parentKeys) && columns.length === names.length
+    && columns.every(({ name }, i) => name === names[i])
+    && !database.prepare("SELECT 1 FROM pragma_index_list('entities') WHERE origin='u'").get();
+}
+
 function schemaVersion(database) {
+  return inspectSchema(database).version;
+}
+
+function inspectSchema(database, minimumVersion = 0) {
   const objects = new Map(database.prepare("SELECT name, type FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
     .all().map(row => [row.name, row.type]));
-  if (!objects.size) return 0;
+  if (!objects.size && !minimumVersion) return { version: 0, rows: [] };
   const has = (type, ...names) => names.every(name => objects.get(name) === type);
   const columnsMatch = (expected, table, ...names) => {
     const existing = new Set(database.prepare('SELECT name FROM pragma_table_xinfo(?)').all(table).map(row => row.name));
@@ -61,22 +93,17 @@ function schemaVersion(database) {
       .all().map(row => [row.name, row.type, row.pk, row.notnull, row.hidden].join(':')).join(',')
       !== 'version:INTEGER:1:0:0,name:TEXT:0:1:0,applied_at:TEXT:0:1:0') throw unrecognized();
   const rows = database.prepare('SELECT CAST(version AS TEXT) AS version, name, applied_at FROM schema_migrations ORDER BY schema_migrations.version').all();
-  if (!rows.length && objects.size === 1) return 0;
+  if (!rows.length && objects.size === 1 && !minimumVersion) return { version: 0, rows };
   const first = Number(rows[0]?.version);
   const found = rows.length ? Number(rows.at(-1).version) : null;
-  if ((first !== 1 && first !== MIN_SUPPORTED_SCHEMA_VERSION)
+  if ((first !== 1 && (minimumVersion || first !== BASELINE_VERSION)) || found < minimumVersion
     || rows.some((row, index) => Number(row.version) !== first + index || !row.name.trim() || !row.applied_at.trim())
     || !has('table', 'memory_meta', 'memory_nodes', 'source_records')) throw unrecognized(found);
   if (found > SCHEMA_VERSION) throw schemaError('MEMORY_SCHEMA_TOO_NEW',
     `Memory schema v${found} is newer than v${SCHEMA_VERSION}. Open it with a compatible newer Memory engine.`, found);
-  const conceptRevision = has('trigger', 'retrieval_revision_concept_names');
-  if (found < MIN_SUPPORTED_SCHEMA_VERSION) {
-    if (conceptRevision) throw unrecognized(found);
-    throw schemaError('MEMORY_SCHEMA_TOO_OLD',
-      `Memory schema v${found} is below v${MIN_SUPPORTED_SCHEMA_VERSION}. Close programs using the database and back up the entire directory (including any -wal/-shm files). Use an official historical Memory engine that supports v${found} to upgrade a copy to v${MIN_SUPPORTED_SCHEMA_VERSION}, then open that copy with the current version.`, found);
-  }
-
   const landmarks = [
+    [49, 'table', 'entity_names'],
+    [51, 'trigger', 'retrieval_revision_concept_names'],
     [52, 'index', 'memory_state_analysis_request_leases'],
     [66, 'table', 'association_graph_changes'],
     [67, 'table', 'memory_person_spans', 'person_fact_index'],
@@ -84,17 +111,60 @@ function schemaVersion(database) {
     [73, 'index', 'memory_nodes_utterance_time', 'memory_nodes_episode_end',
       'memory_nodes_calendar_range_end', 'memory_nodes_legacy_goal_date'],
   ];
-  if ((first === MIN_SUPPORTED_SCHEMA_VERSION && rows[0].name !== baselineName)
-    || MIGRATIONS.some(migration => migration.version <= found && rows[migration.version - first].name !== migration.name)
-    || !conceptRevision
-    || !has('table', 'entities', 'entity_names', 'memory_fts_rows', 'memory_embeddings', 'memory_edges', 'memory_sources',
+  if (landmarks.some(([version, type, ...names]) =>
+    names.some(name => objects.get(name) !== (found >= version ? type : undefined)))) throw unrecognized(found);
+  if (found < MIN_SUPPORTED_SCHEMA_VERSION) {
+    throw schemaError('MEMORY_SCHEMA_TOO_OLD',
+      `Memory schema v${found} is below v${MIN_SUPPORTED_SCHEMA_VERSION}. Close programs using the database and back up the entire directory (including any -wal/-shm files). Use an official historical Memory engine that supports v${found} to upgrade a copy to v${MIN_SUPPORTED_SCHEMA_VERSION}, then open that copy with the current version.`, found);
+  }
+
+  if ((first === BASELINE_VERSION && rows[0].name !== BASELINE_NAME)
+    || migrationsFor(minimumVersion || found).some(({ version, name }) => version <= found && rows[version - first].name !== name)
+    || !has('table', 'entities', 'memory_fts_rows', 'memory_embeddings', 'memory_edges', 'memory_sources',
       'memory_maintenance_tasks', 'memory_state_analysis_requests', 'memory_relation_proposals', 'memory_reported_state_proposals')
-    || landmarks.some(([version, type, ...names]) => names.some(name => objects.get(name) !== (found >= version ? type : undefined)))
     || ['import_runs', 'memory_subject_attribution_proposals', 'memory_subject_attribution_proposal_evidence']
       .some(name => has('table', name) !== (found < 62))
     || !columnsMatch(found >= 52, 'memory_state_analysis_requests', 'lease_owner', 'lease_expires_at')
     || !columnsMatch(found >= 66, 'memory_embeddings', 'cache_revision')) throw unrecognized(found);
-  return found;
+  // A competing upgrader may already have crossed the baseline. Only a
+  // historical caller needs proof of the intervening steps in that case.
+  if (found >= BASELINE_VERSION && !minimumVersion) return { version: found, rows };
+
+  if (HISTORICAL_NAMES.some((name, index) => rows[index].name !== name)
+    || !has('table', 'memory_entities')
+    || (found < 49 && objects.has('entity_names_lookup'))
+    || (found < 50 && objects.has('memory_embeddings_content_reuse'))
+    || ['insert', 'update', 'delete'].some(op =>
+      objects.get(`retrieval_revision_memory_entities_${op}`) !== (found >= 51 ? 'trigger' : undefined))) {
+    throw unrecognized(found);
+  }
+  if (found >= 49) {
+    // Entity merges rely on SQLite to remove the deleted entity's aliases.
+    const primaryKey = database.prepare("SELECT name FROM pragma_table_info('entity_names') WHERE pk > 0 ORDER BY pk").all();
+    const links = database.prepare(`SELECT id, [table], [from], [to], on_delete
+      FROM pragma_foreign_key_list('entity_names') ORDER BY id, seq`).all();
+    if (primaryKey.length !== 2 || primaryKey[0].name !== 'entity_id' || primaryKey[1].name !== 'name_key'
+      || links.length !== 2 || links[0].id !== links[1].id
+      || links[0].table !== 'entities' || links[0].on_delete !== 'CASCADE'
+      || links[0].from !== 'entity_id' || links[0].to !== 'id'
+      || links[1].from !== 'agent_id' || links[1].to !== 'agent_id') throw unrecognized(found);
+  }
+  const indexMatches = (table, name, keys, unique = 0) => {
+    const index = database.prepare('SELECT [unique] AS is_unique FROM pragma_index_list(?) WHERE name=? AND partial=0')
+      .get(table, name);
+    if (index?.is_unique !== unique) return false;
+    const columns = database.prepare('SELECT name, coll FROM pragma_index_xinfo(?) WHERE [key]=1 ORDER BY seqno').all(name);
+    return columns.length === keys.length && columns.every((column, i) =>
+      column.name === keys[i] && (!unique || column.coll.toUpperCase() === 'BINARY'));
+  };
+  if (!historicalEntitiesMatch(database, found)
+    || !indexMatches('entities', 'entities_id_agent', ['id', 'agent_id'], 1)
+    || (found >= 49 && !indexMatches('entity_names', 'entity_names_lookup', ['agent_id', 'name_key', 'kind', 'entity_id']))
+    || (found >= 50 && !indexMatches('memory_embeddings', 'memory_embeddings_content_reuse', ['model', 'content_hash', 'memory_id']))
+    || !columnsMatch(true, 'memory_entities', 'memory_id', 'entity_id', 'role')
+    || !columnsMatch(true, 'memory_fts_rows', 'fts_rowid', 'memory_id', 'lexical_text')
+    || !columnsMatch(true, 'memory_embeddings', 'model', 'content_hash', 'memory_id')) throw unrecognized(found);
+  return { version: found, rows };
 }
 
 function migrationTransaction(database, apply, foreignKeysOff = false) {
@@ -119,8 +189,10 @@ function migrationTransaction(database, apply, foreignKeysOff = false) {
 }
 
 function registerMigration(database, version, name) {
+  const appliedAt = new Date().toISOString();
   database.prepare('INSERT INTO schema_migrations (version,name,applied_at) VALUES (?,?,?)')
-    .run(version, name, new Date().toISOString());
+    .run(version, name, appliedAt);
+  return appliedAt;
 }
 
 function applyMigrations(database, previousVersion) {
@@ -128,19 +200,30 @@ function applyMigrations(database, previousVersion) {
     const concurrentVersion = schemaVersion(database);
     if (concurrentVersion) return concurrentVersion;
     database.exec(fs.readFileSync(baseline, 'utf8'));
-    registerMigration(database, MIN_SUPPORTED_SCHEMA_VERSION, baselineName);
-    return MIN_SUPPORTED_SCHEMA_VERSION;
+    registerMigration(database, BASELINE_VERSION, BASELINE_NAME);
+    return BASELINE_VERSION;
   });
-  for (const migration of MIGRATIONS) {
+  for (const migration of migrationsFor(version)) {
     if (migration.version <= version) continue;
     migrationTransaction(database, () => {
-      if (database.prepare('SELECT 1 FROM schema_migrations WHERE version=?').get(migration.version)) return;
+      // Each historical step must extend the locked ledger by exactly one row.
+      // Use the same historical catalog checks on both sides of the transition.
+      const predecessor = migration.version - 1;
+      const before = migration.version <= BASELINE_VERSION ? inspectSchema(database, predecessor) : null;
+      if (before ? before.version >= migration.version
+        : database.prepare('SELECT 1 FROM schema_migrations WHERE version=?').get(migration.version)) return;
       if (migration.apply) migration.apply(database, { preserveExistingEmbeddings: previousVersion > 0 && previousVersion < 59 });
       else database.exec(migration.sql);
       if (migration.foreignKeysOff && database.prepare('PRAGMA foreign_key_check').all().length) {
         throw new Error(`Memory migration ${migration.version} would break foreign keys.`);
       }
-      registerMigration(database, migration.version, migration.name);
+      const appliedAt = registerMigration(database, migration.version, migration.name);
+      if (before) {
+        const after = inspectSchema(database, predecessor);
+        // Inspection already checks every version and name against the chain.
+        if (after.version !== migration.version || after.rows.at(-1).applied_at !== appliedAt
+          || before.rows.some((row, i) => row.applied_at !== after.rows[i].applied_at)) throw unrecognized(after.version);
+      }
     }, migration.foreignKeysOff);
   }
 }
@@ -149,12 +232,16 @@ function ensureProjections(database) {
   const counterpartIndex = database.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?");
   const initialized = database.prepare('SELECT 1 FROM memory_meta WHERE key=?');
   if (searchTablesReady(database) && counterpartIndex.get(REPORTED_COUNTERPART_INDEX)
+    && counterpartIndex.get(INPUT_EVENTS_SOURCE_ORDER_V2_INDEX)
+    && counterpartIndex.get(INPUT_EVENTS_SOURCE_ORDER_V1_INDEX)
     && initialized.get(PERSON_FACT_AFFIRMATION_KEY)) return;
   const repository = new MemoryRepository(database);
   repository.transaction(() => {
     if (!searchTablesReady(database)) ensureMemorySearchTables(repository);
     const indexed = counterpartIndex.get(REPORTED_COUNTERPART_INDEX);
     if (!indexed) database.exec(CREATE_REPORTED_COUNTERPART_INDEX);
+    if (!counterpartIndex.get(INPUT_EVENTS_SOURCE_ORDER_V2_INDEX)) database.exec(CREATE_INPUT_EVENTS_SOURCE_ORDER_V2_INDEX);
+    if (!counterpartIndex.get(INPUT_EVENTS_SOURCE_ORDER_V1_INDEX)) database.exec(CREATE_INPUT_EVENTS_SOURCE_ORDER_V1_INDEX);
     if (indexed && initialized.get(PERSON_FACT_AFFIRMATION_KEY)) return;
     // Revalidate earlier v67 naming and equivalence rows against their observations.
     for (const { source_memory_id } of database.prepare(`SELECT DISTINCT source_memory_id FROM person_fact_index

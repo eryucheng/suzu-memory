@@ -75,7 +75,7 @@ async function vectorScoresInExecution({
     if (usageLedgerPath && response.usage && Object.keys(response.usage).length) {
       try {
         await appendUsageEvent(usageLedgerPath, {
-          timestamp: now.toISOString(), agentId,
+          timestamp: (now instanceof Date ? now : new Date()).toISOString(), agentId,
           provider: response.metadata?.provider || '', model: response.model,
           source: 'memory-retriever', feature: 'memory-retrieval-embedding',
           requestId: response.requestId || '', usage: response.usage,

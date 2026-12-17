@@ -8,11 +8,12 @@ export function adoptExperienceSourceEvidence(memory, { scope: value, resolveSou
   if (scope.version !== 2 || typeof resolveSource !== 'function' || !Number.isSafeInteger(consumedThroughExperienceSequence)
     || consumedThroughExperienceSequence < 0 || consumedThroughExperienceSequence > scope.experienceUpperBound) throw new TypeError('A fixed experience scope and consumption position are required.');
   return memory.withRepository(repository => repository.transaction(() => {
+    const { primaryUserId } = memory.companionIdentity();
     let updated = 0;
     for (const row of repository.database.prepare('SELECT * FROM memory_input_events WHERE agent_id=?').all(memory.agentId)) {
       const metadata = JSON.parse(row.metadata_json), old = metadata.eventSource;
       if (!old || old.owner !== scope.owner || old.version === 2 || metadata.eventSourceErased || row.lifecycle !== 'active') continue;
-      const source = normalizeEventSource(resolveSource(normalizeEventSource(old, memory.agentId)), memory.agentId);
+      const source = normalizeEventSource(resolveSource(normalizeEventSource(old, memory.agentId, { primaryUserId })), memory.agentId, { primaryUserId });
       const identity = source => ({ owner: source.owner, recipientAgentId: source.recipientAgentId, eventId: source.eventId, spaceId: source.spaceId,
         eventType: source.eventType, commitSequence: source.commitSequence, sender: source.sender, topology: source.topology, observation: source.observation || null });
       if (source.version !== 2 || source.agentGeneration !== scope.agentGeneration || sourceHash(identity(source)) !== sourceHash(identity(old))) {

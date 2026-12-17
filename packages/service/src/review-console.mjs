@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveExtractedCandidateIdentity, resolveExtractionParticipant } from '@suzu-memory/extraction';
 import { appliedReportedStateMemory, withdrawableReportedStateMemory,
-  appliedPreferenceStateMemory, appliedStatePromotionMemory, relationProposalOwnsEdge, extractedMemoryWorld } from '@suzu-memory/core';
+  appliedPreferenceStateMemory, appliedStatePromotionMemory, relationProposalOwnsEdge, extractedMemoryWorld,
+  eventSourceOf, isActorTemporaryForEventSources } from '@suzu-memory/core';
 
 import { inspectDatabaseBackup } from "./database-backup.mjs";
 
@@ -137,10 +138,14 @@ export function resolveIngestionReviewInput(repository, agentId, decision, ident
     batchId: decision?.batch_id, limit: 500,
   }).find(item => Number(item.candidate_index) === Number(decision?.candidate_index)) || null;
   const identity = candidate.metadata?.actorIdentity || request?.metadata?.actorIdentity || provisional?.metadata?.actorIdentity || {};
+  const sourceEvents = sources.map(eventSourceOf).filter(Boolean);
+  const persistentReviewParticipants = (identity.participants || []).filter(person => (
+    !person?.temporary && !isActorTemporaryForEventSources(sourceEvents, person.actorRole, person.actorKey)
+  ));
   const identityChoices = new Map();
   function selectedPerson(name, role, key, status) {
     if (key || status === 'entity' || !['user', 'agent', 'other'].includes(role)) return { name, role, key, status };
-    const resolved = resolveExtractionParticipant(name, identity.participants);
+    const resolved = resolveExtractionParticipant(name, persistentReviewParticipants);
     if (resolved.status !== 'ambiguous') return { name, role, key, status };
     const choiceKey = JSON.stringify([role, name]);
     const options = resolved.matches.map(person => ({ value: JSON.stringify([person.actorRole, person.actorKey]),
@@ -177,7 +182,10 @@ export function resolveIngestionReviewInput(repository, agentId, decision, ident
   for (const key of Object.keys(identityBindings || {})) {
     if (!identityChoices.has(key)) throw new Error('Unknown identity binding for this review.');
   }
-  const resolved = resolveExtractedCandidateIdentity(candidate, agentId, identity);
+  const resolved = resolveExtractedCandidateIdentity(candidate, agentId, {
+    ...identity,
+    participants: persistentReviewParticipants,
+  });
   const subjectRole = clean(candidate.subjectRole || request?.subject_role || provisional?.subject_role);
   const subjectKey = clean(resolved.subjectKey);
   const actorRoles = resolved.actorRoles;

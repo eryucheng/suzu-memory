@@ -25,15 +25,17 @@ function extractionRepairSchema({ entities, memories }, mode = 'mixed', evidence
 }
 
 export const LONG_TERM_EXTRACTION_REPAIR_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_SCHEMA.properties);
-const modelSchemas = Object.fromEntries(['zh', 'en'].map(language => {
-  const properties = extractionRepairDraftProperties(language);
+const buildRepairModelSchemas = hasTemporary => Object.fromEntries(['zh', 'en'].map(language => {
+  const properties = extractionRepairDraftProperties(language, { hasTemporary });
   return [language, Object.fromEntries(['drafts', 'mixed', 'evidence'].map(mode =>
     [mode, extractionRepairSchema(properties, mode, properties.sourceRefs, true)]))];
 }));
+const modelSchemas = buildRepairModelSchemas(false);
+const temporaryModelSchemas = buildRepairModelSchemas(true);
 export const LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA = modelSchemas.zh.drafts;
 
-export function extractionRepairModelSchema(mode, language) {
-  return modelSchemas[language === 'en' ? 'en' : 'zh'][mode];
+export function extractionRepairModelSchema(mode, language, { hasTemporary = false } = {}) {
+  return (hasTemporary ? temporaryModelSchemas : modelSchemas)[language === 'en' ? 'en' : 'zh'][mode];
 }
 
 function mergeEntityDeclarations(existing, additions) {

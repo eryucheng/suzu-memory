@@ -30,12 +30,19 @@ export { locateCausalExcerpt, readCausalExcerpt } from './causal-evidence.mjs';
 export { buildMemorySearchDocument, conceptSearchText, hasLeadingDialogueReference, memoryIdentitySearchLabels } from './search-index.mjs';
 export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, memoryMaintenanceTaskPayload, enqueueMemoryMaintenanceTasks } from './maintenance-tasks.mjs';
 export { createStateReadView, isProvisionalMemory, isStructuredStateMemory, STATE_REPRESENTATION_LAYERS } from './state-read.mjs';
-export { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, calendarDateKey, isValidCalendarDate, timestampInTimeZone, instantForLocalClock, sourceCalendarTimeKnown,
+export { DEFAULT_MEMORY_TIME_ZONE, UNKNOWN_CALENDAR_TIME, SOURCE_TIME_PRECISIONS, dateKeyInTimeZone, calendarDateKey, isValidCalendarDate,
+  isValidZonedTimestamp, normalizeCalendarTimeValue, calendarValuePrecision, calendarWeekdayLabel, timestampInTimeZone, formatCalendarTimestamp,
+  calendarAgeDays, resolveSearchReferenceTime, resolveEventSourceCalendarTime, instantForLocalClock, sourceCalendarTimeKnown,
+  sourceCalendarTimePrecision, hasExplicitEventTime, eventCalendarTimeTrusted,
   eventSourceCalendarDate, eventCalendarRange, expectedCalendarDate, expectedCalendarRange, deriveEpisodeBoundary, modelCalendarFields, modelTimestampLabel, legacyGoalCalendarDate } from './calendar-time.mjs';
 export { resolveCalendarExpression, CALENDAR_DATE_EXCLUSION, addCalendarDays, resolveRelativeCalendarDate,
   normalizeCalendarRange, calendarArgumentFields, resolveCalendarArguments, recentCalendarWindows } from './calendar-expression.mjs';
 export { EVENT_SOURCE_VERSION, EVENT_SOURCE_PROTOCOL_VERSION, eventSourceError, sourceSnapshot, sourceHash,
-  normalizeEventSource, normalizeEventSourceScope, eventSourceEligible, eventSourceOf } from './event-source-contract.mjs';
+  normalizeEventSource, normalizeEventSourceWithDiagnostics, normalizeEventSourceScope, eventSourceEligible, eventSourceOf,
+  eventSourceTemporaryParticipants, isEventSourceSenderTemporary, isEventSourceActorTemporary, isEventSourceActorPersistent,
+  isActorTemporaryForEventSources, loadMemoryTemporaryActorChecker,
+  INPUT_EVENTS_SOURCE_ORDER_V1_INDEX, INPUT_EVENTS_SOURCE_ORDER_V2_INDEX,
+  eventSourceCoordinate, compareEventSourceCoordinates, aggregateComparableSourceOrder, compareSourceOrders } from './event-source-contract.mjs';
 export { assertEventSourceScope, observeEventSourceScope, eventSourceState, recordEventSourceConsumption,
   beginEventSourceCleanup, getEventSourceCleanup, advanceEventSourceCleanup } from './event-source-state.mjs';
 export { eventContinuityFingerprint, eventGoalEvidenceIsCurrent, recordEventContinuityReview,
@@ -150,7 +157,7 @@ export {
 } from "./relation-policy.mjs";
 export { materializePendingMemoryRelationProposals } from './relation-recovery.mjs';
 export { expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
-  unavailableStructureSummaryIds, structureSummaryMembersMatch, isFixedScopeMaterial, MAX_SUMMARY_SCOPE_MEMBERS,
+  resolveStructureExpansion, readStructureAvailability, unavailableStructureSummaryIds, structureSummaryMembersMatch, isFixedScopeMaterial, MAX_SUMMARY_SCOPE_MEMBERS,
   selectBoundedSummaryMemberIds } from './structure-provenance.mjs';
 export { isCurrentDisputeAnchor, readVisibleMemoryDisputes, MEMORY_DISPUTE_PROVENANCE } from './memory-disputes.mjs';
 export { preferenceEvidenceContext, isPreferenceBehaviorObservation, currentPreferenceBehavior, preferenceObservationProof,

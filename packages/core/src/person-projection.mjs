@@ -1,3 +1,4 @@
+import { loadMemoryTemporaryActorChecker } from './event-source-contract.mjs';
 import { expandPersonFacts, syncPersonFactIndex } from './person-facts.mjs';
 import { syncPersonSearchEntries } from './person-search.mjs';
 import { isNamedParticipantRole, worldActorIdentity } from './person-storage.mjs';
@@ -9,13 +10,16 @@ export function listNonHostPersonEntityIdsForMemories(repository, agentId, memor
   if (!ids.length) return [];
   const rows = repository.database.prepare(`
     WITH targets AS (SELECT value AS id FROM json_each(?))
-    SELECT DISTINCT entity.id
+    SELECT entity.id, ref.memory_id, ref.actor_role, ref.actor_key
     FROM (
-      SELECT span.entity_id FROM targets CROSS JOIN memory_person_spans span ON span.memory_id = targets.id AND span.agent_id = ?
+      SELECT span.memory_id, span.entity_id, '' AS actor_role, '' AS actor_key
+      FROM targets CROSS JOIN memory_person_spans span ON span.memory_id = targets.id AND span.agent_id = ?
       UNION
-      SELECT link.entity_id FROM targets CROSS JOIN memory_entities link ON link.memory_id = targets.id
+      SELECT link.memory_id, link.entity_id, '' AS actor_role, '' AS actor_key
+      FROM targets CROSS JOIN memory_entities link ON link.memory_id = targets.id
       UNION
-      SELECT binding.entity_id FROM targets CROSS JOIN memory_actor_roles role ON role.memory_id = targets.id AND role.agent_id = ?
+      SELECT role.memory_id, binding.entity_id, role.actor_role, role.actor_key
+      FROM targets CROSS JOIN memory_actor_roles role ON role.memory_id = targets.id AND role.agent_id = ?
         CROSS JOIN actor_entity_bindings binding ON binding.agent_id = role.agent_id
           AND binding.actor_role = role.actor_role AND binding.actor_key = role.actor_key
     ) ref
@@ -26,8 +30,17 @@ export function listNonHostPersonEntityIdsForMemories(repository, agentId, memor
         WHERE host.agent_id = entity.agent_id AND host.entity_id = entity.id AND host.actor_role IN ('user', 'agent')
       )
   `).all(JSON.stringify(ids), agentId, agentId, agentId);
+  const actorRows = rows.filter(row => row.actor_key);
+  const isTemporary = actorRows.length
+    ? loadMemoryTemporaryActorChecker(repository.database, agentId, actorRows.map(row => row.memory_id))
+    : null;
+  const candidateIds = new Set();
+  for (const row of rows) {
+    if (row.actor_key && isTemporary?.(row.memory_id, row.actor_role, row.actor_key)) continue;
+    candidateIds.add(row.id);
+  }
   const result = [];
-  for (const { id } of rows) {
+  for (const id of candidateIds) {
     const entity = repository.getEntity(agentId, id);
     const worldActor = entity && worldActorIdentity(entity);
     if (worldActor && isNamedParticipantRole(worldActor.role)) continue;

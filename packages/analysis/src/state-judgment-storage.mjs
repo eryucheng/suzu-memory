@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { executionEventSourceView, readReportedStateDraft, PREFERENCE_SCOPE_KINDS } from '@suzu-memory/core';
+import { executionEventSourceView, readReportedStateDraft, PREFERENCE_SCOPE_KINDS, sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { STATE_FAMILY_POLICY } from './state-family-policy.mjs';
 import { preferenceEvidenceContext } from './preference-snapshot.mjs';
 
@@ -66,9 +66,14 @@ export function recordStateJudgment(repository, request, judgment, match, snapsh
     const completionAt = request.metadata.eventGoalEvidence
       ? row.sourceIds.map(id => source.get(id)?.knownAt).filter(Boolean).sort().at(-1) : null;
     const stored = repository.getMemory(row.memoryId);
-    const observedAt = completionAt || stored.known_at || evidence.eventStart || request.created_at;
+    const evidenceSources = row.sourceIds.map(id => repository.getSource(id));
+    const sourceTimeKnown = sourceCalendarTimeKnown(stored)
+      && evidenceSources.every(item => !item || sourceCalendarTimeKnown(item));
+    const observedAt = sourceTimeKnown
+      ? (completionAt || stored.known_at || evidence.eventStart || evidence.eventDate || request.created_at)
+      : request.created_at;
     const identity = stateFamily === 'preference' && layer === 'inferred' && evidence.contextBasis !== 'reviewed-episode'
-      ? preferenceEvidenceContext(repository, stored, row.sourceIds.map(id => repository.getSource(id)), [], { sourceView }) : evidence;
+      ? preferenceEvidenceContext(repository, stored, evidenceSources, [], { sourceView }) : evidence;
     return repository.recordStateEvidenceObservation({
       agentId, batchId, stateFamily, subjectRole, subjectKey, canonicalKey, memoryId: row.memoryId,
       evidenceGroupId: identity.evidenceGroupId, contextId: identity.contextId, signal,
@@ -76,6 +81,7 @@ export function recordStateJudgment(repository, request, judgment, match, snapsh
       qualification, confidence: row.confidence, sourceIds: row.sourceIds, analysisRunIds: [run.id],
       payloadSchemaVersion: STATE_JUDGMENT_VERSION,
       payload: { stateJudgment: row, analysisRequest: { id: requestId },
+        ...(!sourceTimeKnown && { sourceTimeKnown: false }),
         ...(stateFamily === 'preference' && { preferenceTarget: { label: request.target_label,
           subjectLabel: snapshot.target.subjectLabel } }) },
       scope: { currentRepresentationLayer: layer, ...stateTextFields(row, { label: 'scope' }) },
@@ -228,7 +234,7 @@ export function draftStateJudgment({ family, row, target, observation, evidence,
     subjectKey: target.subjectKey, canonicalKey: target.canonicalKey, evidenceMode: 'explicit',
     temporalState: family === 'goal' ? goalTime[phase] || 'current' : row.time === 'timeless' ? 'timeless' : 'current',
     statePhase: family === 'goal' ? goalPhase[phase] || 'active' : 'active',
-    validFrom: observation.observed_at, [claim]: previousGoal ? { ...updatedClaim,
+    validFrom: observation.payload?.sourceTimeKnown === false ? null : observation.observed_at, [claim]: previousGoal ? { ...updatedClaim,
       intentionLevel: previousGoal.intentionLevel, responsibility: previousGoal.responsibility,
       sharedConfirmation: previousGoal.sharedConfirmation, executionStatus: previousGoal.executionStatus,
       completionStatus: previousGoal.completionStatus } : updatedClaim,

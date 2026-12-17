@@ -1,10 +1,11 @@
+import { trackStructureProposalReads } from '../../../test/support/structure-reads.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AsyncResource } from 'node:async_hooks';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { executionEventSourceView, withEventSourceExecution, eventSourceMaterial, readOrganizationInput, proposeMemoryStructure,
   resolveMemoryStructureProposal, runImmediateMemoryMaintenance } from '@suzu-memory/core';
 import { createMemoryService } from '../src/index.mjs';
@@ -675,4 +676,135 @@ test('source views reflect committed changes and restore the outer scope after a
     assert.equal(visible(firstId), true);
     assert.equal(visible(laterId), false);
   }, { sourceScope: scope() });
+});
+
+test('summary folding and pending refresh reuse the same owner reads, including rejected versions', async t => {
+  const { memory, dataRoot, nodes } = await fixture();
+  t.after(async () => { await memory.close(); fs.rmSync(dataRoot, { recursive: true, force: true }); });
+  const { child, parent, independent, stale, unrelated } = memory.withRepository(repository => {
+    const memberIds = [nodes[1].node.id, nodes[2].node.id];
+    const create = (title, content, kind = 'topic', members = memberIds) =>
+      proposeMemoryStructure(repository, { agentId, kind, title, content, memberIds: members,
+        ...(kind === 'episode' && { eventDate: '2026-09-06' }) });
+    const child = create('记录一', '纸鹤灯塔。', 'episode');
+    const parent = create('记录二', '纸鹤灯塔。 再次校准。', 'topic', [child.result_memory_id, nodes[1].node.id]);
+    const independent = create('记录三', '纸鹤灯塔未查明。');
+    const stale = create('记录四', '纸鹤灯塔待刷新。');
+    const unrelated = create('记录五', '无关条目。');
+    repository.linkSource(independent.result_memory_id, nodes[1].source.id);
+    const db = repository.database;
+    db.prepare("UPDATE memory_nodes SET metadata_json=json_remove(metadata_json,'$.structureSummaryMaterial') WHERE kind IN ('topic','episode')").run();
+    db.prepare("UPDATE memory_structure_proposals SET content='旧版本' WHERE id=?").run(independent.id);
+    return { child, parent, independent, stale, unrelated };
+  });
+  const reader = createMemoryService({ dataRoot, agentId, readOnly: true });
+  t.after(() => reader.close());
+  const reads = trackStructureProposalReads(t, DatabaseSync.prototype);
+  for (const refresh of [false, true]) {
+    if (refresh) memory.withRepository(repository => {
+      repository.enqueueMaintenanceTask({ agentId, lane: 'semantic', taskType: 'structure-summary',
+        payload: { batchId: 'refresh', memoryIds: [stale.result_memory_id],
+          expectedSummary: { title: stale.title, content: stale.content, revision: 0 } } });
+    });
+    for (const sourceScope of [undefined, scope(2)]) {
+      reads.length = 0;
+      const result = await reader.search('纸鹤灯塔', { sourceScope, persistTrace: false, options: { execution: 'inline' } });
+      assert.ok(result.records.some(row => row.evidenceSources.some(link => link.kind === 'folded')));
+      assert.ok(result.records.some(row => row.memoryId === independent.result_memory_id));
+      assert.equal(result.candidates.some(row => row.memoryId === stale.result_memory_id), !refresh);
+      const expected = [child, parent, stale];
+      if (sourceScope || refresh) expected.push(unrelated);
+      assert.equal(reads.length, 1);
+      const returned = reads.flat();
+      assert.equal(new Set(returned).size, returned.length);
+      assert.deepEqual(returned.filter(id => id !== independent.id).sort(), expected.map(item => item.id).sort());
+    }
+  }
+});
+
+test('plain recall batches member visibility and skips child owners after an unavailable member', async t => {
+  const { memory, dataRoot, nodes } = await fixture();
+  t.after(async () => { await memory.close(); fs.rmSync(dataRoot, { recursive: true, force: true }); });
+  const leafIds = Array.from({ length: 257 }, (_, i) => 'leaf-' + i);
+  const { child, parent } = memory.withRepository(repository => repository.transaction(() => {
+    for (const id of leafIds) {
+      repository.upsertMemory({ id, agentId, kind: 'event', layer: 'long_term', title: id, content: '维护记录',
+        recordedAt: at, eventStart: at, subjectRole: 'user', subjectKey: 'user-a', reality: 'real' });
+      repository.linkSource(id, nodes[1].source.id);
+    }
+    const memberIds = [nodes[1].node.id, nodes[2].node.id];
+    const child = proposeMemoryStructure(repository, { agentId, kind: 'episode', eventDate: '2026-09-06',
+      memberIds, title: '附录', content: '设备归档。' });
+    const parent = proposeMemoryStructure(repository, { agentId, kind: 'topic', title: '记录二',
+      content: '纸鹤灯塔。 再次校准。', memberIds: [...leafIds, child.result_memory_id] });
+    proposeMemoryStructure(repository, { agentId, kind: 'topic', title: '记录一', content: '纸鹤灯塔。', memberIds });
+    repository.database.prepare("UPDATE memory_nodes SET metadata_json=json_remove(metadata_json,'$.structureSummaryMaterial') WHERE id IN (?,?)")
+      .run(child.result_memory_id, parent.result_memory_id);
+    return { child, parent };
+  }));
+  const reader = createMemoryService({ dataRoot, agentId, readOnly: true });
+  t.after(() => reader.close());
+  const owners = trackStructureProposalReads(t, DatabaseSync.prototype);
+  const pointReads = [];
+  const get = StatementSync.prototype.get;
+  t.mock.method(StatementSync.prototype, 'get', function (...args) {
+    if (args.some(id => leafIds.includes(id)) && /\bmemory_nodes\b/.test(this.sourceSQL)) pointReads.push(this.sourceSQL);
+    return get.apply(this, args);
+  });
+  for (const state of ['linked', 'historical', 'blocked']) {
+    if (state === 'historical') memory.withRepository(repository => {
+      repository.database.prepare('DELETE FROM memory_edges WHERE to_memory_id=?').run(parent.result_memory_id);
+    });
+    if (state === 'blocked') memory.withRepository(repository => {
+      repository.database.prepare("UPDATE memory_nodes SET status='deleted' WHERE id=?").run(leafIds[0]);
+    });
+    pointReads.length = owners.length = 0;
+    const result = await reader.search('纸鹤灯塔', { persistTrace: false, options: { execution: 'inline', sqlPrefilterThreshold: 1 } });
+    assert.ok(result.records.some(row => row.memoryId === parent.result_memory_id));
+    assert.equal(result.records.some(row => row.evidenceSources.some(link => link.kind === 'folded')), state !== 'blocked');
+    assert.equal(owners.length, 1, state);
+    assert.deepEqual(owners[0].sort(), state === 'blocked' ? [parent.id] : [parent.id, child.id].sort());
+    assert.deepEqual(pointReads, [], state);
+  }
+});
+
+test('plain folding batches visibility, materials and owners across deep and wide historical summaries', async t => {
+  const { memory, dataRoot, nodes } = await fixture();
+  t.after(async () => { await memory.close(); fs.rmSync(dataRoot, { recursive: true, force: true }); });
+  const expected = memory.withRepository(repository => repository.transaction(() => {
+    const members = [nodes[1].node.id, nodes[2].node.id];
+    proposeMemoryStructure(repository, { agentId, kind: 'topic', title: '记录一', content: '纸鹤灯塔。', memberIds: members });
+    const owners = [];
+    const legacy = (id, memberIds, content = '设备归档。') => {
+      const owner = 'owner-' + id;
+      const text = { title: id, content };
+      repository.recordStructureProposal({ agentId, kind: 'topic', id: owner, proposalHash: owner, ...text, memberIds });
+      owners.push(owner);
+      return repository.upsertTopic({ agentId, id, ...text, metadata: { structureProposalId: owner } }).id;
+    };
+    const children = Array.from({ length: 236 }, (_, i) => legacy('child-' + i, members));
+    let middle = legacy('middle', children);
+    for (let i = 0; i < 19; i++) middle = legacy('nested-' + i, [middle]);
+    legacy('parent', [middle, children[0]], '纸鹤灯塔。 再次校准。');
+    return owners;
+  }));
+  const reader = createMemoryService({ dataRoot, agentId, readOnly: true });
+  t.after(() => reader.close());
+  const reads = trackStructureProposalReads(t, DatabaseSync.prototype);
+  const nestedReads = [];
+  for (const method of ['all', 'get', 'iterate']) {
+    const execute = StatementSync.prototype[method];
+    t.mock.method(StatementSync.prototype, method, function (...args) {
+      if (/\bmemory_nodes\b/.test(this.sourceSQL) && args.some(arg => String(arg).includes('nested-'))) {
+        nestedReads.push(this.sourceSQL);
+      }
+      return execute.apply(this, args);
+    });
+  }
+  const result = await reader.search('纸鹤灯塔', { persistTrace: false, options: { execution: 'inline', sqlPrefilterThreshold: 1 } });
+  assert.ok(result.records.some(row => row.memoryId === 'parent' && row.evidenceSources.some(link => link.kind === 'folded')));
+  assert.equal(reads.length, 2);
+  assert.ok(reads.every(rows => rows.length <= 256));
+  assert.deepEqual(reads.flat().sort(), expected.sort());
+  assert.ok(nestedReads.length <= 2, 'visibility and material reads must not issue SQL per level');
 });

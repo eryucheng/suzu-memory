@@ -83,7 +83,9 @@ export const searchIndexMethods = {
       ), ranked AS (
         SELECT hits.id, hits.term, ${frequency}
           ROW_NUMBER() OVER (PARTITION BY hits.term ORDER BY (instr(memory_search_text(node.title), hits.term) > 0) DESC,
-            ${bodyRank} node.importance DESC, node.recorded_at DESC, node.id) AS rank
+            ${bodyRank} node.importance DESC,
+            CASE WHEN COALESCE(json_extract(node.metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE node.recorded_at END DESC,
+            node.id) AS rank
         FROM hits JOIN memory_nodes node ON node.id = hits.id
       ) SELECT ${idsOnly ? 'id' : '*, (SELECT COUNT(*) FROM documents) AS documentCount'}
       FROM ranked WHERE rank <= ? ORDER BY term, rank`)
@@ -181,7 +183,7 @@ export const searchIndexMethods = {
           ${worldFrameClause}
           ${kindClause}
           ${layerClause}
-        ORDER BY search_rank ASC, node.importance DESC
+        ORDER BY search_rank ASC, node.importance DESC, node.id ASC
         ${limitClause}
       `), [`"${text.replaceAll('"', '""')}"`, agentId, ...filters, ...limitParameters]);
       if (readAny) return matches;
@@ -204,7 +206,9 @@ export const searchIndexMethods = {
           ${kindClause}
         ${layerClause}
         AND (${document}.title LIKE ? ESCAPE '\\' OR ${document}.content LIKE ? ESCAPE '\\')
-      ORDER BY node.importance DESC, node.recorded_at DESC
+      ORDER BY node.importance DESC,
+        CASE WHEN COALESCE(json_extract(node.metadata_json, '$.sourceTimeKnown'), 1) = 0 THEN '' ELSE node.recorded_at END DESC,
+        node.id ASC
       ${limitClause}
     `), [agentId, ...filters, pattern, pattern, ...limitParameters]).matches;
   },

@@ -170,7 +170,7 @@ function collectTriggeredCandidates(groups, messagesByRef, skipBindings) {
     const rawByRef = new Map((Array.isArray(group.rawEntities) ? group.rawEntities : []).filter(e => e?.ref).map(e => [e.ref, e]));
     for (const [memIndex, memory] of (group.memories || []).entries()) {
       for (const mention of memory.entityMentions || []) {
-        if (!PERSONAL_ENTITY_KINDS.has(mention.kind)) continue;
+        if (!PERSONAL_ENTITY_KINDS.has(mention.kind) || mention.temporary) continue;
         const ref = mention.ref, rawDecl = rawByRef.get(ref);
         if (!candidatesByRef.has(ref)) {
           const rawName = clean(rawDecl?.name ?? mention.name);

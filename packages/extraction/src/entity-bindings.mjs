@@ -68,7 +68,8 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
     });
   };
   const actorKey = (role, key) => role + '\u001f' + key;
-  const byActor = new Map(participants.map(person => [actorKey(person.actorRole, person.actorKey), person]));
+  const persistentParticipants = participants.filter(person => !person?.temporary);
+  const byActor = new Map(persistentParticipants.map(person => [actorKey(person.actorRole, person.actorKey), person]));
   const actorsByWorld = new Map();
   for (const candidate of candidates) {
     const declarations = declarationsByScope.get(candidate.entityScope) || new Map();
@@ -291,7 +292,7 @@ export function createExtractionEntityBinder(repository, agentId, candidates, pa
       let entity = personEntity(repository, agentId, id, world);
       if (!entity) {
         const key = personWorldKey(actorWorld || {});
-        if (!actorsByWorld.has(key)) actorsByWorld.set(key, new Map(participants.map(person => [
+        if (!actorsByWorld.has(key)) actorsByWorld.set(key, new Map(persistentParticipants.map(person => [
           actorEntityId(agentId, person.actorRole, person.actorKey, actorWorld), person,
         ])));
         const host = actorsByWorld.get(key).get(id);

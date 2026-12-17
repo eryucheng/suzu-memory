@@ -23,6 +23,16 @@ import {
 } from './event-source-execution.mjs';
 import { observedPersonSourceVersion, personFactSourceVersion } from './person-storage.mjs';
 import { listNonHostPersonEntityIdsForMemories, queueNonHostPersonEntitiesForMemories } from './person-projection.mjs';
+import {
+  isValidZonedTimestamp,
+  normalizeCalendarTimeValue,
+  sourceCalendarTimeKnown,
+  UNKNOWN_CALENDAR_TIME,
+} from './calendar-time.mjs';
+import {
+  compareEventSourceCoordinates,
+  eventSourceCoordinate,
+} from './event-source-contract.mjs';
 import { SOURCE_AUTHORITIES, WORLD_FRAMES, memoryWorldsCompatible } from "./ontology.mjs";
 import {
   clean,
@@ -49,12 +59,160 @@ const currentReviewSource = `source.lifecycle = 'active' AND (
       AND utterance.status = 'active' AND utterance.content = source.content)
 )`;
 
+function diagnosticWarningKey(warning) {
+  if (!warning || typeof warning !== 'object') return '';
+  return JSON.stringify([
+    clean(warning.code),
+    clean(warning.eventId),
+    clean(warning.participantKind),
+    clean(warning.participantId),
+    clean(warning.reason),
+  ]);
+}
+
+function mergeEventSourceDiagnostics(existingMetadata, incomingMetadata) {
+  const incomingWarnings = Array.isArray(incomingMetadata?.eventSourceDiagnostics?.warnings)
+    ? incomingMetadata.eventSourceDiagnostics.warnings
+    : [];
+  if (!incomingWarnings.length) return null;
+  const existingWarnings = Array.isArray(existingMetadata?.eventSourceDiagnostics?.warnings)
+    ? existingMetadata.eventSourceDiagnostics.warnings
+    : [];
+  const merged = [...existingWarnings];
+  const seen = new Set(existingWarnings.map(diagnosticWarningKey).filter(Boolean));
+  let added = false;
+  for (const warning of incomingWarnings) {
+    const key = diagnosticWarningKey(warning);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(warning);
+    added = true;
+  }
+  if (!added) return null;
+  return {
+    ...(existingMetadata || {}),
+    eventSourceDiagnostics: {
+      ...(existingMetadata?.eventSourceDiagnostics && typeof existingMetadata.eventSourceDiagnostics === 'object'
+        ? existingMetadata.eventSourceDiagnostics
+        : {}),
+      warnings: merged,
+    },
+  };
+}
+
+function normalizeInputEventHashMetadata(occurredAt, rawMetadata) {
+  const {
+    suzuMemoryProcessing: _processing,
+    eventSourceMigration: _migration,
+    eventSourceDiagnostics: _diagnostics,
+    ...metadata
+  } = rawMetadata || {};
+  const defaultTimestampTime = isValidZonedTimestamp(occurredAt)
+    && (metadata.sourceTimeKnown === undefined || metadata.sourceTimeKnown === true)
+    && (metadata.sourceTimePrecision === undefined || metadata.sourceTimePrecision === 'timestamp')
+    && metadata.timelineOrder !== 'synthetic-only';
+  if (defaultTimestampTime) {
+    delete metadata.sourceTimeKnown;
+    delete metadata.sourceTimePrecision;
+  }
+  return metadata;
+}
+
 export function inputEventContentHash(event) {
-  const { suzuMemoryProcessing: _processing, eventSourceMigration: _migration, ...metadata } = event.metadata || {};
+  const metadata = normalizeInputEventHashMetadata(event.occurred_at, event.metadata);
   return canonicalHash({ protocolVersion: Number(event.protocol_version), eventType: event.event_type,
     actor: { role: event.actor_role, key: event.actor_key }, participants: event.participants,
     world: { id: event.world_id, frame: event.world_frame }, occurredAt: event.occurred_at,
     knownAt: event.known_at, content: event.content, source: event.source, metadata });
+}
+
+const V2_SOURCE_ORDER_EXPRESSIONS = Object.freeze([
+  "json_extract(metadata_json, '$.eventSource.experienceRef.experienceSequence')",
+  "json_extract(metadata_json, '$.eventSource.experienceRef.itemIndex')",
+  "json_extract(metadata_json, '$.eventSource.commitSequence')",
+  "COALESCE(json_extract(metadata_json, '$.suzuMemoryFragment.index'), 0)",
+  'external_id',
+]);
+
+const V1_SOURCE_ORDER_EXPRESSIONS = Object.freeze([
+  "COALESCE(json_extract(metadata_json, '$.eventSource.observation.commitSequence'), json_extract(metadata_json, '$.eventSource.commitSequence'))",
+  "json_extract(metadata_json, '$.eventSource.commitSequence')",
+  "COALESCE(json_extract(metadata_json, '$.suzuMemoryFragment.index'), 0)",
+  'external_id',
+]);
+
+function sourceCursorTuple(event, version) {
+  const coord = eventSourceCoordinate(event);
+  if (!coord) return null;
+  if (version === 2) {
+    return [coord.experienceSequence, coord.itemIndex, coord.commitSequence, coord.fragmentIndex, coord.externalId];
+  }
+  return [coord.effectiveCommitSequence, coord.commitSequence, coord.fragmentIndex, coord.externalId];
+}
+
+function appendScopedSourceOrderClauses(clauses, parameters, { sourceScope, beforeSourceEvent = null, afterSourceEvent = null }) {
+  if (!sourceScope) return null;
+  const isV2 = sourceScope.version === 2;
+  const expressions = isV2 ? V2_SOURCE_ORDER_EXPRESSIONS : V1_SOURCE_ORDER_EXPRESSIONS;
+  clauses.push("lifecycle = 'active'", 'protocol_version = 2');
+  if (isV2) {
+    clauses.push(
+      "json_extract(metadata_json, '$.eventSource.version') = 2",
+      "json_extract(metadata_json, '$.eventSource.owner') = ?",
+      "json_extract(metadata_json, '$.eventSource.agentGeneration') = ?",
+    );
+    parameters.push(sourceScope.owner, sourceScope.agentGeneration);
+    const beforeTuple = beforeSourceEvent ? sourceCursorTuple(beforeSourceEvent, 2) : null;
+    const afterTuple = afterSourceEvent ? sourceCursorTuple(afterSourceEvent, 2) : null;
+    if (afterTuple && afterTuple[0] > sourceScope.clearedThroughExperienceSequence) {
+      clauses.push(`${expressions[0]} >= ?`);
+      parameters.push(afterTuple[0]);
+    } else {
+      clauses.push(`${expressions[0]} > ?`);
+      parameters.push(sourceScope.clearedThroughExperienceSequence);
+    }
+    const upperBound = beforeTuple
+      ? Math.min(sourceScope.experienceUpperBound, beforeTuple[0])
+      : sourceScope.experienceUpperBound;
+    clauses.push(`${expressions[0]} <= ?`);
+    parameters.push(upperBound);
+    if (beforeTuple) {
+      clauses.push(`(${expressions.join(', ')}) < (?, ?, ?, ?, ?)`);
+      parameters.push(...beforeTuple);
+    }
+    if (afterTuple) {
+      clauses.push(`(${expressions.join(', ')}) > (?, ?, ?, ?, ?)`);
+      parameters.push(...afterTuple);
+    }
+  } else {
+    clauses.push(
+      "json_extract(metadata_json, '$.eventSource.version') = 1",
+      "json_extract(metadata_json, '$.eventSource.owner') = ?",
+    );
+    parameters.push(sourceScope.owner);
+    const beforeTuple = beforeSourceEvent ? sourceCursorTuple(beforeSourceEvent, 1) : null;
+    const afterTuple = afterSourceEvent ? sourceCursorTuple(afterSourceEvent, 1) : null;
+    if (afterTuple) {
+      clauses.push(`${expressions[0]} >= ?`);
+      parameters.push(afterTuple[0]);
+    }
+    const upperBound = beforeTuple
+      ? Math.min(sourceScope.eventUpperBound, beforeTuple[0])
+      : sourceScope.eventUpperBound;
+    clauses.push(`${expressions[0]} <= ?`);
+    parameters.push(upperBound);
+    if (beforeTuple) {
+      clauses.push(`(${expressions.join(', ')}) < (?, ?, ?, ?)`);
+      parameters.push(...beforeTuple);
+    }
+    if (afterTuple) {
+      clauses.push(`(${expressions.join(', ')}) > (?, ?, ?, ?)`);
+      parameters.push(...afterTuple);
+    }
+  }
+  clauses.push('memory_input_source_eligible(protocol_version, lifecycle, event_type, actor_key, metadata_json, ?)');
+  parameters.push(JSON.stringify(sourceScope));
+  return expressions;
 }
 
 function inputEventFragment(event) {
@@ -191,8 +349,11 @@ export const inputEventMethods = {
       const organizationBefore = memoryIds.length ? readOrganizationInput(this, normalizedAgentId, memoryIds) : null;
       const createdAt = nowIso();
       const contentHash = createHash("sha256").update(normalizedContent).digest("hex");
-      const nextSource = { ...previous, content_hash: contentHash, occurred_at: occurredAt || null,
-        known_at: knownAt || occurredAt || recordedAt, speaker: clean(speaker),
+      const sourceTimeKnown = sourceCalendarTimeKnown({ metadata });
+      const storedOccurredAt = sourceTimeKnown ? (occurredAt || null) : null;
+      const storedKnownAt = sourceTimeKnown ? (knownAt || occurredAt || recordedAt) : null;
+      const nextSource = { ...previous, content_hash: contentHash, occurred_at: storedOccurredAt,
+        known_at: storedKnownAt, speaker: clean(speaker),
         world_id: normalizedWorldId, world_frame: normalizedWorldFrame, metadata };
       const versionChanged = previous && personFactSourceVersion(previous) !== personFactSourceVersion(nextSource);
       const sourceMetadata = versionChanged || previous?.metadata.personSourceRevised
@@ -220,8 +381,8 @@ export const inputEventMethods = {
         normalizedKind,
         clean(sourceLocator),
         normalizedExternalId,
-        occurredAt || null,
-        knownAt || occurredAt || recordedAt,
+        storedOccurredAt,
+        storedKnownAt,
         recordedAt,
         clean(speaker),
         normalizedWorldId,
@@ -388,17 +549,47 @@ export const inputEventMethods = {
     if (!normalizedContent || !clean(normalizedContent.text)) {
       throw new Error("Input event content.text is required.");
     }
-    const normalizedOccurredAt = new Date(clean(occurredAt));
-    const normalizedKnownAt = new Date(clean(knownAt));
     const normalizedRecordedAt = new Date(clean(recordedAt));
-    if (![normalizedOccurredAt, normalizedKnownAt, normalizedRecordedAt]
-      .every((value) => Number.isFinite(value.getTime()))) {
+    if (!Number.isFinite(normalizedRecordedAt.getTime())) {
       throw new Error("Input event timestamps are invalid.");
+    }
+    const rawOccurredAt = clean(occurredAt);
+    const rawKnownAt = clean(knownAt);
+    const timelessInput = rawOccurredAt === UNKNOWN_CALENDAR_TIME
+      || (!rawOccurredAt && (normalizedMetadata.sourceTimeKnown === false || normalizedMetadata.sourceTimePrecision === 'none'));
+    let storedOccurredAt;
+    let storedKnownAt;
+    if (timelessInput) {
+      if (rawKnownAt && rawKnownAt !== UNKNOWN_CALENDAR_TIME) {
+        throw new Error("Input event timestamps are invalid.");
+      }
+      storedOccurredAt = UNKNOWN_CALENDAR_TIME;
+      storedKnownAt = UNKNOWN_CALENDAR_TIME;
+    } else {
+      const parsedOccurredAt = normalizeCalendarTimeValue(occurredAt, { allowDate: true, allowNone: false, requireZone: false });
+      const parsedKnownAt = rawKnownAt
+        ? normalizeCalendarTimeValue(knownAt, { allowDate: true, allowNone: false, requireZone: false })
+        : parsedOccurredAt;
+      if (!parsedOccurredAt || !parsedKnownAt) {
+        throw new Error("Input event timestamps are invalid.");
+      }
+      storedOccurredAt = parsedOccurredAt.value;
+      storedKnownAt = parsedKnownAt.value;
     }
     const inputHash = inputEventContentHash({ protocol_version: protocolVersion, event_type: normalizedEventType,
       actor_role: normalizedActorRole, actor_key: normalizedActorKey, participants: normalizedParticipants,
-      world_id: normalizedWorldId, world_frame: normalizedWorldFrame, occurred_at: normalizedOccurredAt.toISOString(),
-      known_at: normalizedKnownAt.toISOString(), content: normalizedContent, source: normalizedSource, metadata: normalizedMetadata });
+      world_id: normalizedWorldId, world_frame: normalizedWorldFrame, occurred_at: storedOccurredAt,
+      known_at: storedKnownAt, content: normalizedContent, source: normalizedSource, metadata: normalizedMetadata });
+    const persistReplayDiagnostics = storedRow => {
+      const mergedMetadata = mergeEventSourceDiagnostics(storedRow.metadata, normalizedMetadata);
+      if (!mergedMetadata) return storedRow;
+      this.database.prepare(`
+        UPDATE memory_input_events
+        SET metadata_json = ?
+        WHERE id = ? AND agent_id = ?
+      `).run(canonicalJson(mergedMetadata, {}), storedRow.id, normalizedAgentId);
+      return this.getInputEventByExternalId(normalizedAgentId, normalizedExternalId) || storedRow;
+    };
     const existing = this.getInputEventByExternalId(normalizedAgentId, normalizedExternalId);
     if (existing) {
       if (existing.input_hash !== inputHash) {
@@ -406,7 +597,7 @@ export const inputEventMethods = {
         error.code = "INPUT_EVENT_CONFLICT";
         throw error;
       }
-      return { event: existing, wasInserted: false };
+      return { event: persistReplayDiagnostics(existing), wasInserted: false };
     }
     const eventId = clean(id) || stableId("input", normalizedAgentId, normalizedExternalId);
     const timestamp = nowIso();
@@ -430,8 +621,8 @@ export const inputEventMethods = {
       canonicalJson(normalizedParticipants, []),
       normalizedWorldId,
       normalizedWorldFrame,
-      normalizedOccurredAt.toISOString(),
-      normalizedKnownAt.toISOString(),
+      storedOccurredAt,
+      storedKnownAt,
       normalizedRecordedAt.toISOString(),
       canonicalJson(normalizedContent, {}),
       canonicalJson(normalizedSource, {}),
@@ -447,7 +638,8 @@ export const inputEventMethods = {
       error.code = "INPUT_EVENT_CONFLICT";
       throw error;
     }
-    return { event: stored, wasInserted: Number(insertion.changes || 0) === 1 };
+    const wasInserted = Number(insertion.changes || 0) === 1;
+    return { event: wasInserted ? stored : persistReplayDiagnostics(stored), wasInserted };
   },
 
   getInputEvent(agentId, eventId) {
@@ -693,6 +885,7 @@ export const inputEventMethods = {
     sourceOrder = false,
     descending = false,
     beforeSourceEvent = null,
+    includeTotal = true,
   } = {}) {
     const normalizedAgentId = clean(agentId);
     if (!normalizedAgentId) throw new Error("listInputEvents requires agentId.");
@@ -708,41 +901,59 @@ export const inputEventMethods = {
     const parameters = [normalizedAgentId];
     assertEventSourceExecutionCurrent(normalizedAgentId);
     const sourceScope = currentEventSourceExecution()?.sourceScope;
-    if (sourceScope) {
-      clauses.push('memory_input_source_eligible(protocol_version, lifecycle, event_type, actor_key, metadata_json, ?)');
-      parameters.push(JSON.stringify(sourceScope));
-    }
-    const sourceSequence = "COALESCE(json_extract(metadata_json, '$.eventSource.observation.commitSequence'), json_extract(metadata_json, '$.eventSource.commitSequence'), 0)";
-    if (beforeSourceEvent !== null) {
-      const source = beforeSourceEvent.metadata?.eventSource || {};
-      if (!beforeSourceEvent.metadata?.eventSource) {
-        const cursorKey = clean(beforeSourceEvent.id) ? ['id', clean(beforeSourceEvent.id)]
-          : clean(beforeSourceEvent.external_id) ? ['external_id', clean(beforeSourceEvent.external_id)] : null;
-        const cursor = cursorKey && this.database.prepare(
-          `SELECT occurred_at, created_at, rowid FROM memory_input_events WHERE agent_id = ? AND ${cursorKey[0]} = ?`,
-        ).get(normalizedAgentId, cursorKey[1]);
-        clauses.push(cursor ? '(occurred_at, created_at, rowid) < (?, ?, ?)' : '(occurred_at, created_at, external_id) < (?, ?, ?)');
-        parameters.push(...(cursor
-          ? [cursor.occurred_at, cursor.created_at, cursor.rowid]
-          : [beforeSourceEvent.occurred_at, beforeSourceEvent.created_at || '', beforeSourceEvent.external_id || '']));
-      } else {
-        clauses.push(`(${sourceSequence}, COALESCE(json_extract(metadata_json, '$.eventSource.commitSequence'), 0),
-          COALESCE(json_extract(metadata_json, '$.suzuMemoryFragment.index'), 0), external_id) < (?, ?, ?, ?)`);
-        parameters.push(source.observation?.commitSequence ?? source.commitSequence ?? 0,
-          source.commitSequence ?? 0, beforeSourceEvent.metadata?.suzuMemoryFragment?.index || 0, beforeSourceEvent.external_id);
-      }
-    }
-    if (selectedStatuses.length) {
+    if (selectedStatuses.length === 1) {
+      clauses.push('status = ?');
+      parameters.push(selectedStatuses[0]);
+    } else if (selectedStatuses.length) {
       clauses.push(`status IN (${selectedStatuses.map(() => "?").join(", ")})`);
       parameters.push(...selectedStatuses);
+    }
+    const activeOnly = selectedLifecycles.length === 1 && selectedLifecycles[0] === 'active';
+    const scopedExpressions = sourceScope && activeOnly
+      ? appendScopedSourceOrderClauses(clauses, parameters, { sourceScope, beforeSourceEvent })
+      : null;
+    if (!scopedExpressions) {
+      if (sourceScope) {
+        clauses.push('memory_input_source_eligible(protocol_version, lifecycle, event_type, actor_key, metadata_json, ?)');
+        parameters.push(JSON.stringify(sourceScope));
+      }
+      if (beforeSourceEvent !== null) {
+        const coord = eventSourceCoordinate(beforeSourceEvent);
+        if (!coord) {
+          const cursorKey = clean(beforeSourceEvent.id) ? ['id', clean(beforeSourceEvent.id)]
+            : clean(beforeSourceEvent.external_id) ? ['external_id', clean(beforeSourceEvent.external_id)] : null;
+          const cursor = cursorKey && this.database.prepare(
+            `SELECT occurred_at, created_at, rowid FROM memory_input_events WHERE agent_id = ? AND ${cursorKey[0]} = ?`,
+          ).get(normalizedAgentId, cursorKey[1]);
+          const cursorOccurred = cursor ? cursor.occurred_at : beforeSourceEvent.occurred_at;
+          if (cursorOccurred === UNKNOWN_CALENDAR_TIME && cursor) {
+            clauses.push(`(CASE WHEN occurred_at = 'unknown' THEN 1 ELSE 0 END, CASE WHEN occurred_at = 'unknown' THEN '' ELSE occurred_at END, CASE WHEN occurred_at = 'unknown' THEN '' ELSE created_at END, rowid) < (1, '', '', ?)`);
+            parameters.push(cursor.rowid);
+          } else {
+            clauses.push(cursor ? '(occurred_at, created_at, rowid) < (?, ?, ?)' : '(occurred_at, created_at, external_id) < (?, ?, ?)');
+            parameters.push(...(cursor
+              ? [cursor.occurred_at, cursor.created_at, cursor.rowid]
+              : [beforeSourceEvent.occurred_at, beforeSourceEvent.created_at || '', beforeSourceEvent.external_id || '']));
+          }
+        } else if (coord.version === 2) {
+          clauses.push(`(${V2_SOURCE_ORDER_EXPRESSIONS.join(', ')}) < (?, ?, ?, ?, ?)`);
+          parameters.push(coord.experienceSequence, coord.itemIndex, coord.commitSequence, coord.fragmentIndex, coord.externalId);
+        } else {
+          clauses.push(`(${V1_SOURCE_ORDER_EXPRESSIONS.join(', ')}) < (?, ?, ?, ?)`);
+          parameters.push(coord.effectiveCommitSequence, coord.commitSequence, coord.fragmentIndex, coord.externalId);
+        }
+      }
+      if (selectedLifecycles.length === 1) {
+        clauses.push('lifecycle = ?');
+        parameters.push(selectedLifecycles[0]);
+      } else if (selectedLifecycles.length) {
+        clauses.push(`lifecycle IN (${selectedLifecycles.map(() => "?").join(", ")})`);
+        parameters.push(...selectedLifecycles);
+      }
     }
     if (selectedTypes.length) {
       clauses.push(`event_type IN (${selectedTypes.map(() => "?").join(", ")})`);
       parameters.push(...selectedTypes);
-    }
-    if (selectedLifecycles.length) {
-      clauses.push(`lifecycle IN (${selectedLifecycles.map(() => "?").join(", ")})`);
-      parameters.push(...selectedLifecycles);
     }
     if (normalizedHostId) {
       clauses.push("json_extract(metadata_json, '$.host.id') = ?");
@@ -756,9 +967,23 @@ export const inputEventMethods = {
     const skip = Math.max(0, Math.trunc(Number(offset) || 0));
     const where = clauses.join(" AND ");
     const direction = descending ? 'DESC' : 'ASC';
-    const order = sourceOrder
-      ? `${sourceSequence} ${direction}, json_extract(metadata_json, '$.eventSource.commitSequence') ${direction}, COALESCE(json_extract(metadata_json, '$.suzuMemoryFragment.index'), 0) ${direction}, external_id ${direction}`
-      : `occurred_at ${direction}, created_at ${direction}, rowid ${direction}`;
+    const order = scopedExpressions
+      ? scopedExpressions.map(expr => `${expr} ${direction}`).join(', ')
+      : sourceOrder
+        ? (beforeSourceEvent?.metadata?.eventSource?.version === 2 ? V2_SOURCE_ORDER_EXPRESSIONS : V1_SOURCE_ORDER_EXPRESSIONS)
+          .map(expr => `${expr} ${direction}`).join(', ')
+        : `CASE WHEN occurred_at = 'unknown' THEN 1 ELSE 0 END ${direction}, CASE WHEN occurred_at = 'unknown' THEN '' ELSE occurred_at END ${direction}, CASE WHEN occurred_at = 'unknown' THEN '' ELSE created_at END ${direction}, rowid ${direction}`;
+    if (!includeTotal) {
+      const rows = this.database.prepare(`
+        SELECT * FROM memory_input_events
+        WHERE ${where}
+        ORDER BY ${order}
+        LIMIT ? OFFSET ?
+      `).all(...parameters, maximum + 1, skip);
+      const hasMore = rows.length > maximum;
+      const items = rows.slice(0, maximum).map(normalizeInputEvent);
+      return { items, hasMore, limit: maximum, offset: skip };
+    }
     const items = this.database.prepare(`
       SELECT * FROM memory_input_events
       WHERE ${where}
@@ -768,7 +993,7 @@ export const inputEventMethods = {
     const total = Number(this.database.prepare(`
       SELECT COUNT(*) AS count FROM memory_input_events WHERE ${where}
     `).get(...parameters).count || 0);
-    return { items, total, limit: maximum, offset: skip };
+    return { items, total, hasMore: skip + items.length < total, limit: maximum, offset: skip };
   },
 
   inspectInputPipeline(agentId, {
@@ -948,24 +1173,51 @@ export const inputEventMethods = {
     return this.transaction(() => {
       const timestamp = claimedAt.toISOString();
       this.recoverProcessingInputBatches(normalizedAgentId, { recoveredAt: timestamp });
-      const candidateScope = scopedCandidateIds.length
-        ? `AND id IN (${scopedCandidateIds.map(() => "?").join(", ")})`
-        : "";
       assertEventSourceExecutionCurrent(normalizedAgentId);
       const sourceScope = currentEventSourceExecution()?.sourceScope;
-      const candidates = this.database.prepare(`
-        SELECT * FROM memory_input_events
-        WHERE agent_id = ? AND status = 'pending' AND lifecycle = 'active'
-          ${candidateScope}
-          ${sourceScope ? 'AND memory_input_source_eligible(protocol_version, lifecycle, event_type, actor_key, metadata_json, ?)' : ''}
-        ORDER BY occurred_at ASC, created_at ASC, rowid ASC
-        LIMIT ?
-      `).all(
-        normalizedAgentId,
-        ...scopedCandidateIds,
-        ...(sourceScope ? [JSON.stringify(sourceScope)] : []),
-        scopedCandidateIds.length ? scopedCandidateIds.length : 501,
-      ).map(normalizeInputEvent);
+      const readCandidateBatch = (afterSourceEvent = null) => {
+        if (scopedCandidateIds.length) {
+          const rows = this.database.prepare(`
+            SELECT * FROM memory_input_events
+            WHERE agent_id = ? AND status = 'pending' AND lifecycle = 'active'
+              AND id IN (${scopedCandidateIds.map(() => "?").join(", ")})
+              ${sourceScope ? 'AND memory_input_source_eligible(protocol_version, lifecycle, event_type, actor_key, metadata_json, ?)' : ''}
+            ORDER BY CASE WHEN occurred_at = 'unknown' THEN 1 ELSE 0 END ASC,
+              CASE WHEN occurred_at = 'unknown' THEN '' ELSE occurred_at END ASC,
+              CASE WHEN occurred_at = 'unknown' THEN '' ELSE created_at END ASC,
+              rowid ASC
+          `).all(
+            normalizedAgentId,
+            ...scopedCandidateIds,
+            ...(sourceScope ? [JSON.stringify(sourceScope)] : []),
+          ).map(normalizeInputEvent);
+          if (sourceScope) {
+            rows.sort((left, right) => compareEventSourceCoordinates(eventSourceCoordinate(left), eventSourceCoordinate(right)));
+          }
+          return rows;
+        }
+        if (sourceScope) {
+          const clauses = ["agent_id = ?", "status = 'pending'"];
+          const parameters = [normalizedAgentId];
+          const expressions = appendScopedSourceOrderClauses(clauses, parameters, { sourceScope, afterSourceEvent });
+          const pageSize = Math.min(501, Math.max(maximum + 1, 64));
+          return this.database.prepare(`
+            SELECT * FROM memory_input_events
+            WHERE ${clauses.join(' AND ')}
+            ORDER BY ${expressions.map(expr => `${expr} ASC`).join(', ')}
+            LIMIT ?
+          `).all(...parameters, pageSize).map(normalizeInputEvent);
+        }
+        return this.database.prepare(`
+          SELECT * FROM memory_input_events
+          WHERE agent_id = ? AND status = 'pending' AND lifecycle = 'active'
+          ORDER BY CASE WHEN occurred_at = 'unknown' THEN 1 ELSE 0 END ASC,
+            CASE WHEN occurred_at = 'unknown' THEN '' ELSE occurred_at END ASC,
+            CASE WHEN occurred_at = 'unknown' THEN '' ELSE created_at END ASC,
+            rowid ASC
+          LIMIT 501
+        `).all(normalizedAgentId).map(normalizeInputEvent);
+      };
       let events = [];
       const selectedGroups = [];
       const selectedLogicalEvents = new Set();
@@ -1028,68 +1280,81 @@ export const inputEventMethods = {
           && matching.at(-1)?.fragment.endCharacter === descriptor.originalCharacters;
         return { logicalEventId: descriptor.parentEventId, events: matching.map(({ event: item }) => item), descriptor, invalid: !complete };
       };
-      let overflowIndex = candidates.length;
-      for (let index = 0; index < candidates.length; index += 1) {
-        const event = candidates[index];
-        const group = fragmentGroup(event);
-        if (selectedLogicalEvents.has(group.logicalEventId)) continue;
-        selectedLogicalEvents.add(group.logicalEventId);
-        if (group.invalid) {
-          const message = `Input event fragment group ${group.logicalEventId} is incomplete or inconsistent and cannot be sent to the extraction model.`;
-          quarantineGroup(group, "INPUT_EVENT_FRAGMENT_GROUP_INCOMPLETE", message, {
-            expectedFragments: group.descriptor?.count || 0,
-            availableFragments: group.events.length,
-          });
-          continue;
-        }
-        const validation = validateLogicalEvent?.(group.events);
-        if (validation) {
-          quarantineGroup(group, validation.code, validation.message, validation.details || {});
-          continue;
-        }
-        const characterCount = group.events.reduce(
-          (total, item) => total + String(item.content?.text ?? "").length,
-          0,
-        );
-        const size = useCharacters || contentBudget === Infinity ? characterCount : countInputEventTokens(group.events);
-        if (group.events.length > maximum) {
-          const message = `Logical input event ${group.logicalEventId} contains ${group.events.length} fragments, exceeding the ${maximum}-event batch limit.`;
-          quarantineGroup(group, "INPUT_EVENT_FRAGMENT_GROUP_TOO_LARGE", message, {
-            fragmentCount: group.events.length,
-            maximumEvents: maximum,
-            characterCount,
-            [budgetField]: contentBudget,
-          });
-          continue;
-        }
-        if (size > contentBudget && !measureBatchRequest) {
-          const fragmented = Boolean(group.descriptor);
-          const message = `Logical input event ${group.logicalEventId} uses ${size} ${unit}s, exceeding the ${contentBudget}-${unit} batch budget.`;
-          quarantineGroup(
-            group,
-            fragmented ? "INPUT_EVENT_FRAGMENT_GROUP_TOO_LARGE" : "INPUT_EVENT_TOO_LARGE",
-            message,
-            {
-              characterCount,
-              ...(useCharacters ? {} : { tokenCount: size }),
-              [budgetField]: contentBudget,
-              ...(fragmented ? { fragmentCount: group.events.length } : {}),
-            },
+      let overflowCandidates = [];
+      let cursor = null;
+      const scopedPageSize = Math.min(501, Math.max(maximum + 1, 64));
+      for (;;) {
+        const candidates = readCandidateBatch(cursor);
+        if (!candidates.length) break;
+        let overflowIndex = candidates.length;
+        for (let index = 0; index < candidates.length; index += 1) {
+          const event = candidates[index];
+          const group = fragmentGroup(event);
+          if (selectedLogicalEvents.has(group.logicalEventId)) continue;
+          selectedLogicalEvents.add(group.logicalEventId);
+          if (group.invalid) {
+            const message = `Input event fragment group ${group.logicalEventId} is incomplete or inconsistent and cannot be sent to the extraction model.`;
+            quarantineGroup(group, "INPUT_EVENT_FRAGMENT_GROUP_INCOMPLETE", message, {
+              expectedFragments: group.descriptor?.count || 0,
+              availableFragments: group.events.length,
+            });
+            continue;
+          }
+          const validation = validateLogicalEvent?.(group.events);
+          if (validation) {
+            quarantineGroup(group, validation.code, validation.message, validation.details || {});
+            continue;
+          }
+          const characterCount = group.events.reduce(
+            (total, item) => total + String(item.content?.text ?? "").length,
+            0,
           );
-          continue;
+          const size = useCharacters || contentBudget === Infinity ? characterCount : countInputEventTokens(group.events);
+          if (group.events.length > maximum) {
+            const message = `Logical input event ${group.logicalEventId} contains ${group.events.length} fragments, exceeding the ${maximum}-event batch limit.`;
+            quarantineGroup(group, "INPUT_EVENT_FRAGMENT_GROUP_TOO_LARGE", message, {
+              fragmentCount: group.events.length,
+              maximumEvents: maximum,
+              characterCount,
+              [budgetField]: contentBudget,
+            });
+            continue;
+          }
+          if (size > contentBudget && !measureBatchRequest) {
+            const fragmented = Boolean(group.descriptor);
+            const message = `Logical input event ${group.logicalEventId} uses ${size} ${unit}s, exceeding the ${contentBudget}-${unit} batch budget.`;
+            quarantineGroup(
+              group,
+              fragmented ? "INPUT_EVENT_FRAGMENT_GROUP_TOO_LARGE" : "INPUT_EVENT_TOO_LARGE",
+              message,
+              {
+                characterCount,
+                ...(useCharacters ? {} : { tokenCount: size }),
+                [budgetField]: contentBudget,
+                ...(fragmented ? { fragmentCount: group.events.length } : {}),
+              },
+            );
+            continue;
+          }
+          if (events.length && (
+            events.length + group.events.length > maximum
+            || inputSize + size > contentBudget
+          )) { overflowIndex = index; break; }
+          events.push(...group.events);
+          selectedGroups.push({ ...group, characterCount, turnKey: inputEventTurnKey(group.events[0]) });
+          inputCharacterCount += characterCount;
+          inputSize += size;
         }
-        if (events.length && (
-          events.length + group.events.length > maximum
-          || inputSize + size > contentBudget
-        )) { overflowIndex = index; break; }
-        events.push(...group.events);
-        selectedGroups.push({ ...group, characterCount, turnKey: inputEventTurnKey(group.events[0]) });
-        inputCharacterCount += characterCount;
-        inputSize += size;
+        if (overflowIndex < candidates.length) {
+          overflowCandidates = candidates.slice(overflowIndex);
+          break;
+        }
+        if (!sourceScope || scopedCandidateIds.length || candidates.length < scopedPageSize) break;
+        cursor = candidates.at(-1);
       }
-      if (overflowIndex < candidates.length && selectedGroups.length > 1) {
+      if (overflowCandidates.length && selectedGroups.length > 1) {
         const selectedIds = new Set(events.map((item) => item.id));
-        const remainingTurnKeys = new Set(candidates.slice(overflowIndex)
+        const remainingTurnKeys = new Set(overflowCandidates
           .filter((item) => !selectedIds.has(item.id)).map(inputEventTurnKey).filter(Boolean));
         const trimmed = trimTrailingSplitTurn(selectedGroups, remainingTurnKeys);
         if (trimmed.length < selectedGroups.length) {

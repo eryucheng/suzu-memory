@@ -1,4 +1,10 @@
-import { MODEL_TOKEN_BUDGETS, countInputEventTokens } from '@suzu-memory/core';
+import {
+  compareEventSourceCoordinates,
+  countInputEventTokens,
+  eventSourceCoordinate,
+  MODEL_TOKEN_BUDGETS,
+  sourceCalendarTimeKnown,
+} from '@suzu-memory/core';
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -66,8 +72,15 @@ export function archiveMemoryWindowUnitId(event) {
 
 function chronologicalEvents(events = []) {
   return (Array.isArray(events) ? events : [])
-    .map((event, index) => ({ event, index }))
+    .map((event, index) => ({ event, index, coord: eventSourceCoordinate(event) }))
     .sort((left, right) => {
+      if (left.coord && right.coord && left.coord.domainKey === right.coord.domainKey) {
+        const compared = compareEventSourceCoordinates(left.coord, right.coord);
+        if (compared) return compared;
+      }
+      if (!sourceCalendarTimeKnown(left.event) || !sourceCalendarTimeKnown(right.event)) {
+        return left.index - right.index;
+      }
       const leftTime = clean(left.event?.occurred_at || left.event?.occurredAt)
         || clean(left.event?.known_at || left.event?.knownAt)
         || clean(left.event?.recorded_at || left.event?.recordedAt);

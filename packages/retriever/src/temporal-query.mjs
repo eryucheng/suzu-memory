@@ -1,10 +1,10 @@
-import { dateKeyInTimeZone, DEFAULT_MEMORY_TIME_ZONE, recentCalendarWindows, resolveCalendarArguments,
+import { calendarDateKey, DEFAULT_MEMORY_TIME_ZONE, recentCalendarWindows, resolveCalendarArguments,
   resolveCalendarExpression, CALENDAR_DATE_EXCLUSION as DATE_EXCLUSION } from '@suzu-memory/core';
 import { maskQuotedText, maskRejectedRequests, queryConnectorLength } from './query-text.mjs';
 export { addCalendarDays } from '@suzu-memory/core';
 
 export function resolveStructuredTemporalQuery(query, time, now, timeZone) {
-  const today = time ? dateKeyInTimeZone(now, timeZone) : '';
+  const today = time && now !== null ? calendarDateKey(now, timeZone) : '';
   const ordering = today && ['latest', 'recent'].includes(time?.order) ? time.order : 'relevance';
   const dates = ordering === 'relevance' ? resolveCalendarArguments(today, time) : null;
   const exactWindow = dates ? { startDate: dates.startDate, endDate: dates.endDate } : null;
@@ -67,7 +67,7 @@ export function resolveTemporalQuery(query, now = new Date(), timeZone = DEFAULT
   if (!selected) {
     // A standalone month or schedule overview uses the caller's local year.
     const month = /^\s*((?:1[0-2]|0?[1-9])\s*月)\s*/u.exec(grammar);
-    if (month) {
+    if (month && now !== null) {
       const remainingQuery = text.slice(month[0].length).trim();
       if (/^[？?。！!]*$/u.test(remainingQuery) || isScheduleOverview(remainingQuery)) {
         const { span: inferredSpan, ...inferred } = resolveCalendarExpression('今年' + month[1], now, timeZone);
@@ -84,7 +84,7 @@ export function resolveTemporalQuery(query, now = new Date(), timeZone = DEFAULT
   }
   return {
     ...resolved,
-    ...(resolved.ordering === 'latest' ? { cutoffDate: dateKeyInTimeZone(now, timeZone) } : {}),
+    ...(resolved.ordering === 'latest' && now !== null ? { cutoffDate: calendarDateKey(now, timeZone) } : {}),
     expression: text.slice(span.start, span.end),
     remainingQuery: remainingQuery.replace(/\s+/gu, ' ').trim(),
   };

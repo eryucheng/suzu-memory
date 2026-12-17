@@ -1,4 +1,5 @@
-import { addCalendarDays, isCurrentDisputeAnchor, MEMORY_DISPUTE_PROVENANCE, memoryWorldsCompatible } from '@suzu-memory/core';
+import { addCalendarDays, isCurrentDisputeAnchor, MEMORY_DISPUTE_PROVENANCE, memoryWorldsCompatible,
+  sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { memoryKnownBy, memoryRecordedCalendarDate, memoryWithinCalendarWindow } from './temporal-ranking.mjs';
 
 const parse = value => { try { return JSON.parse(value); } catch { return {}; } };
@@ -130,9 +131,12 @@ export function createRecallEligibility(database, agentId, { reader, provisional
   const reportSlots = database.prepare(`${sql} AND node.state_family='preference' AND node.representation_layer='reported'
     AND node.status IN ('active','disputed') AND node.subject_role=? AND node.subject_key=?
     AND node.canonical_key=? AND node.state_scope_key=?
-    ORDER BY COALESCE(node.known_at, node.valid_from, node.recorded_at) DESC, node.id`);
-  const specialSelection = calendarCandidates
-    ? `SELECT node.id FROM json_each(?) candidate CROSS JOIN memory_nodes node ON node.id=candidate.value WHERE ${base}` : sql;
+    ORDER BY CASE WHEN json_extract(node.metadata_json, '$.sourceTimeKnown') = 0 THEN ''
+      ELSE COALESCE(node.known_at, node.valid_from, node.recorded_at) END DESC, node.id`);
+  const subsetSql = `SELECT node.id FROM json_each(?) candidate CROSS JOIN memory_nodes node
+    INDEXED BY memory_nodes_id_agent ON node.id=candidate.value WHERE ${base}`;
+  let subsetQuery;
+  const specialSelection = calendarCandidates ? subsetSql : sql;
   const specialParameters = calendarCandidates ? [JSON.stringify([...calendarCandidates]), ...parameters] : parameters;
   const specialIds = calendarCandidates?.size === 0 ? [] : database.prepare(`${specialSelection} AND (
     json_extract(node.metadata_json, '$.memoryDisputeSide')=1
@@ -191,29 +195,35 @@ export function createRecallEligibility(database, agentId, { reader, provisional
       }
       // Stored ISO offsets and the query time zone can be on opposite sides of the date line.
       const first = addCalendarDays(startDate, -2), after = addCalendarDays(endDate, 3);
+      const trustedEventSql = "(json_extract(metadata_json, '$.sourceTimeKnown') IS NOT 0 OR json_extract(metadata_json, '$.explicitEventTime') = 1)";
+      const knownSourceSql = "json_extract(metadata_json, '$.sourceTimeKnown') IS NOT 0";
       const rows = database.prepare(`
         WITH bounds(agent, first_date, last_date, first_stamp, after_stamp) AS (VALUES (?, ?, ?, ?, ?)),
         candidates AS (
-          SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date BETWEEN first_date AND last_date
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date IS NULL
-            AND event_start>=first_stamp AND event_start<after_stamp
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND known_at>=first_stamp AND known_at<after_stamp
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND known_at IS NULL
+          SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
+            AND event_date BETWEEN first_date AND last_date
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
+            AND event_date IS NULL AND event_start>=first_stamp AND event_start<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${knownSourceSql}
+            AND known_at>=first_stamp AND known_at<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${knownSourceSql}
+            AND known_at IS NULL
             AND ((valid_from>=first_stamp AND valid_from<after_stamp) OR (recorded_at>=first_stamp AND recorded_at<after_stamp))
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND kind='episode'
-            AND event_start<after_stamp AND event_end>=first_stamp
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND kind='utterance'
-            AND event_date IS NOT NULL AND event_start>=first_stamp AND event_start<after_stamp
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND kind='utterance'
-            AND event_start IS NULL AND recorded_at>=first_stamp AND recorded_at<after_stamp
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND event_date IS NULL AND event_start IS NULL
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
+            AND kind='episode' AND event_start<after_stamp AND event_end>=first_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${knownSourceSql}
+            AND kind='utterance' AND event_date IS NOT NULL AND event_start>=first_stamp AND event_start<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${knownSourceSql}
+            AND kind='utterance' AND event_date IS NULL AND event_start IS NULL AND recorded_at>=first_stamp AND recorded_at<after_stamp
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
+            AND event_date IS NULL AND event_start IS NULL
             AND json_extract(metadata_json, '$.eventTimeRange.startDate')<=last_date
             AND json_extract(metadata_json, '$.eventTimeRange.endDate')>=first_date
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
             AND json_extract(metadata_json, '$.expectedDate') BETWEEN first_date AND last_date
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
             AND json_extract(metadata_json, '$.expectedStart')>=first_stamp AND json_extract(metadata_json, '$.expectedStart')<after_stamp
-          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent
+          UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND ${trustedEventSql}
             AND json_extract(metadata_json, '$.expectedTimeRange.startDate')<=last_date
             AND json_extract(metadata_json, '$.expectedTimeRange.endDate')>=first_date
           UNION SELECT id FROM bounds CROSS JOIN memory_nodes WHERE agent_id=agent AND state_family='goal'
@@ -235,7 +245,25 @@ export function createRecallEligibility(database, agentId, { reader, provisional
     const where = [eligibleWhere, ...filters].join(' AND ');
     const select = `${selectIds} WHERE ${where}`;
     let count;
-    return { where, parameters: args,
+    // Share only base visibility between selections. Person and calendar
+    // mismatches must not become cached denials on another route.
+    const visibility = {
+      where: base, parameters,
+      missing: ids => [...new Set(ids)].filter(id =>
+        (!match || match.has(id)) && !hidden.has(id) && !rawVisibility.has(id)),
+      record(id, allowed) { rawVisibility.set(id, allowed); },
+    };
+    return { where, parameters: args, visibility,
+      prefetch(ids) {
+        const missing = visibility.missing(ids);
+        for (let i = 0; i < missing.length; i += 256) {
+          subsetQuery ??= database.prepare(subsetSql);
+          const batch = missing.slice(i, i + 256);
+          const rows = subsetQuery.all(JSON.stringify(batch), ...parameters);
+          for (const id of batch) rawVisibility.set(id, false);
+          for (const { id } of rows) rawVisibility.set(id, true);
+        }
+      },
       has(id) {
         return (!match || match.has(id)) && has(id);
       },
@@ -249,7 +277,9 @@ export function createRecallEligibility(database, agentId, { reader, provisional
     for (const id of idsInScope) rawVisibility.set(id, true);
     reader.load(idsInScope.filter(id => !pending.has(id)));
     const statusOrder = node => pending.has(node.id) ? 2 : node.status === 'active' ? 0 : 1;
+    const knownRecorded = node => (sourceCalendarTimeKnown(node) ? String(node.recorded_at || '') : '');
     return idsInScope.map(id => nodeById.get(id)).sort((a, b) => statusOrder(a) - statusOrder(b)
-      || b.recorded_at.localeCompare(a.recorded_at) || a.id.localeCompare(b.id));
+      || knownRecorded(b).localeCompare(knownRecorded(a))
+      || a.id.localeCompare(b.id));
   } };
 }

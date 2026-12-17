@@ -1,4 +1,5 @@
-import { calendarDateKey, eventCalendarRange, isStatefulMemoryKind, legacyGoalCalendarDate,
+import { calendarDateKey, eventCalendarRange, eventCalendarTimeTrusted, hasExplicitEventTime,
+  isStatefulMemoryKind, isValidCalendarDate, legacyGoalCalendarDate,
   normalizeCalendarRange, sourceCalendarTimeKnown } from '@suzu-memory/core';
 
 const DAY_MS = 86_400_000;
@@ -8,13 +9,19 @@ const isState = node => isStatefulMemoryKind(node.kind)
   || !['', 'not_applicable', 'unspecified'].includes(clean(node.state_family));
 
 export function memoryRecordedCalendarDate(node, timeZone) {
-  if (node.metadata?.sourceTimeKnown === false) return '';
+  if (!sourceCalendarTimeKnown(node)) return '';
   return calendarDateKey(node.known_at || node.valid_from || node.recorded_at, timeZone);
 }
 
 export function memoryCalendarDate(node, timeZone) {
-  if (node.metadata?.sourceTimeKnown === false) return legacyGoalCalendarDate(node);
-  if (node.kind === 'utterance') return calendarDateKey(node.event_start || node.recorded_at, timeZone);
+  if (!sourceCalendarTimeKnown(node)) {
+    if (node.kind === 'utterance') return '';
+    if (hasExplicitEventTime(node)) {
+      return calendarDateKey(node.event_date || node.event_start, timeZone) || legacyGoalCalendarDate(node);
+    }
+    return legacyGoalCalendarDate(node);
+  }
+  if (node.kind === 'utterance') return calendarDateKey(node.event_date || node.event_start || node.recorded_at, timeZone);
   const eventDate = calendarDateKey(node.event_date || node.event_start, timeZone);
   if (isState(node)) {
     return eventDate || legacyGoalCalendarDate(node) || memoryRecordedCalendarDate(node, timeZone);
@@ -26,14 +33,14 @@ const point = date => ({ startDate: date, endDate: date });
 
 export function memoryCalendarRange(node, timeZone) {
   const range = eventCalendarRange(node);
-  if (range || node.kind !== 'episode' || !sourceCalendarTimeKnown(node)) return range;
+  if (range || node.kind !== 'episode' || !eventCalendarTimeTrusted(node)) return range;
   const startDate = calendarDateKey(node.event_start, timeZone);
   const endDate = calendarDateKey(node.event_end, timeZone);
   return startDate && endDate > startDate ? { startDate, endDate, precision: 'range', spansRange: true } : null;
 }
 
 export function memoryExpectedCalendarExtent(node, timeZone) {
-  if (!node || node.kind === 'utterance' || !sourceCalendarTimeKnown(node)) return null;
+  if (!node || node.kind === 'utterance' || !eventCalendarTimeTrusted(node)) return null;
   const range = normalizeCalendarRange(node.metadata?.expectedTimeRange);
   if (range) return range;
   const date = calendarDateKey(node.metadata?.expectedDate || node.metadata?.expectedStart, timeZone);
@@ -128,9 +135,14 @@ function dateOrder(candidate, timeZone) {
   const date = candidate.temporalRanking ? rankingStartDate(candidate.temporalRanking)
     : memoryCalendarExtents(candidate.node, timeZone)[0]?.startDate;
   const node = candidate.node;
-  const instant = node.kind === 'utterance' ? node.event_start || node.recorded_at
+  const known = sourceCalendarTimeKnown(node);
+  const instant = !known
+    ? (hasExplicitEventTime(node) && node.kind !== 'utterance' ? node.event_start : '')
+    : node.kind === 'utterance' ? node.event_start || (node.event_date ? '' : node.recorded_at)
     : isState(node) ? node.known_at || node.valid_from : node.event_start;
-  return [date || '', Number.isFinite(Date.parse(instant)) ? Date.parse(instant) : 0];
+  const parsed = instant && !isValidCalendarDate(instant) && Number.isFinite(Date.parse(instant))
+    ? Date.parse(instant) : 0;
+  return [date || '', parsed];
 }
 
 // A topicless, unbounded past query should cover the history rather than spend
@@ -225,7 +237,7 @@ export function temporalDueReminderCandidates(nodes, temporal, options) {
       if (range && matchingExtent(range, window)) {
         extent = range;
       } else {
-        const explicitDate = node.metadata?.sourceTimeKnown === false
+        const explicitDate = !eventCalendarTimeTrusted(node)
           ? legacyGoalCalendarDate(node)
           : (calendarDateKey(node.event_date || node.event_start, options.timeZone) || legacyGoalCalendarDate(node));
         const planned = explicitDate ? point(explicitDate) : null;

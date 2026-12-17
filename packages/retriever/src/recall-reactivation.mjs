@@ -1,5 +1,8 @@
 import {
   ACCESS_DECAY_MODEL,
+  calendarAgeDays,
+  DEFAULT_MEMORY_TIME_ZONE,
+  resolveSearchReferenceTime,
   shiftedPowerLawHalfLifeDays,
   shiftedPowerLawRetention,
 } from "@suzu-memory/core";
@@ -67,22 +70,24 @@ export function normalizeRecallReactivationOptions(value) {
   });
 }
 
-export function buildRecallReactivationAdjustments(states, now, policy) {
+export function buildRecallReactivationAdjustments(
+  states,
+  now,
+  policy,
+  timeZone = DEFAULT_MEMORY_TIME_ZONE,
+) {
   if (!policy?.enabled) return new Map();
-  const executionTime = now instanceof Date ? now : new Date(now);
-  if (!Number.isFinite(executionTime.getTime())) {
-    throw new Error("回忆再激活的 now 不是有效时间。");
-  }
+  const resolved = resolveSearchReferenceTime(now, "回忆再激活的 now");
+  if (resolved.value === null) return new Map();
   const adjustments = new Map();
   for (const state of Array.isArray(states) ? states : []) {
     const memoryId = clean(state?.memory_id);
     if (!memoryId || clean(state?.policy_version) !== policy.configurationVersion) continue;
     const lastActivatedAt = new Date(state?.last_activated_at || "");
     if (!Number.isFinite(lastActivatedAt.getTime())) continue;
-    const ageDays = Math.max(
-      0,
-      (executionTime.getTime() - lastActivatedAt.getTime()) / 86_400_000,
-    );
+    const ageDays = resolved.precision === "timestamp"
+      ? Math.max(0, (resolved.date.getTime() - lastActivatedAt.getTime()) / 86_400_000)
+      : (calendarAgeDays(lastActivatedAt.toISOString(), resolved.value, timeZone)?.ageDays ?? 0);
     const storedValue = Math.min(
       policy.maximumActivation,
       unit(state.value, "recall reactivation value"),

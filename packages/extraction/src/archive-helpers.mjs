@@ -4,11 +4,15 @@ import {
   entityLabelKey,
   entityLabelOccurs,
   extractedMemoryWorld,
+  isEventSourceSenderTemporary,
   isStatefulMemoryKind,
   isCurrentEvidenceSource,
+  isValidCalendarDate,
   MAINTENANCE_TASK_TYPES,
   normalizeStateAnalysisTargetSpec,
+  sourceCalendarTimeKnown,
   storedPersonText,
+  UNKNOWN_CALENDAR_TIME,
 } from "@suzu-memory/core";
 import { resolveExtractionActor } from './participant-identity.mjs';
 import { normalizeExtractionLanguage } from './prompt.mjs';
@@ -18,8 +22,17 @@ export function clean(value) {
 }
 
 export function isoTimestamp(value, fallback = null) {
-  if (value === null || value === undefined || value === '') return fallback;
+  if (value === null || value === undefined || value === '' || value === UNKNOWN_CALENDAR_TIME) return fallback;
   const timestamp = new Date(value);
+  return Number.isFinite(timestamp.getTime()) ? timestamp.toISOString() : fallback;
+}
+
+export function preserveCalendarTime(value, fallback = null) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const text = clean(value);
+  if (!text || text === UNKNOWN_CALENDAR_TIME) return fallback;
+  if (isValidCalendarDate(text)) return text;
+  const timestamp = new Date(text);
   return Number.isFinite(timestamp.getTime()) ? timestamp.toISOString() : fallback;
 }
 
@@ -32,6 +45,18 @@ export function sourceTimeMetadata(generated, referenced) {
   const expectedDate = clean(generated.expectedDate);
   const expectedStart = isoTimestamp(generated.expectedStart, '');
   const expectedEnd = isoTimestamp(generated.expectedEnd, '');
+  const hasExtractedEventTime = Boolean(generated.eventDate || generated.eventStart || generated.eventEnd || range
+    || expectedDate || expectedStart || expectedEnd || expectedRange);
+  const itemKnown = item => sourceCalendarTimeKnown({
+    ...item.source,
+    metadata: item.message?.sourceMetadata || item.source?.metadata,
+  });
+  const allSourcesTimeless = referenced.length > 0 && referenced.every(item => !itemKnown(item));
+  const anySynthetic = referenced.some(item =>
+    item.message?.sourceMetadata?.timelineOrder === 'synthetic-only'
+    || item.message?.sourceMetadata?.eventMetadata?.timelineOrder === 'synthetic-only'
+    || item.source?.metadata?.timelineOrder === 'synthetic-only'
+    || item.source?.metadata?.eventMetadata?.timelineOrder === 'synthetic-only');
   return {
     ...(anchor ? { eventTimeSourceId: anchor.source.id } : {}),
     ...(range ? { eventTimeRange: range } : {}),
@@ -39,10 +64,11 @@ export function sourceTimeMetadata(generated, referenced) {
     ...(expectedStart ? { expectedStart } : {}),
     ...(expectedEnd ? { expectedEnd } : {}),
     ...(expectedRange ? { expectedTimeRange: expectedRange } : {}),
-    ...(!generated.eventDate && !generated.eventStart && !generated.eventEnd && !range
-      && !expectedDate && !expectedStart && !expectedEnd && !expectedRange
-      && referenced.some(item => item.message.sourceMetadata?.sourceTimeKnown === false)
-      ? { sourceTimeKnown: false } : {}),
+    ...(allSourcesTimeless ? {
+      sourceTimeKnown: false,
+      sourceTimePrecision: 'none',
+      ...(hasExtractedEventTime && !anySynthetic ? { explicitEventTime: true } : {}),
+    } : {}),
   };
 }
 
@@ -93,7 +119,9 @@ export function actorIdentityKeys(agentId, identity = {}) {
   return {
     primaryUserId: clean(identity?.primaryUserId ?? "user"),
     companionId: clean(identity?.companionId) || clean(agentId),
-    participants: (identity.participants || []).map(({ actorRole, actorKey, name, aliases }) => ({ actorRole, actorKey, name, aliases })),
+    participants: (identity.participants || []).map(({ actorRole, actorKey, name, aliases, temporary }) => ({
+      actorRole, actorKey, name, aliases, ...(temporary ? { temporary: true } : {}),
+    })),
     unresolvedActorScope: clean(identity.unresolvedActorScope),
     ...(identity.eventSourceIdentity ? { eventSourceIdentity: true } : {}),
   };
@@ -199,10 +227,12 @@ export function resolveExtractedCandidateIdentity(candidate, agentId, identity) 
 }
 
 export function extractionSourceEvidence(candidate, message, agentId, identity) {
-  const speaker = message.speakerIdentity || (message.role === "user"
-    ? { actorRole: "user", actorKey: clean(identity.primaryUserId ?? "user") }
-    : message.role === "assistant"
-      ? { actorRole: "agent", actorKey: clean(identity.companionId) || clean(agentId) } : null);
+  const speaker = isEventSourceSenderTemporary(message.eventSource)
+    ? null
+    : message.speakerIdentity || (message.role === "user"
+      ? { actorRole: "user", actorKey: clean(identity.primaryUserId ?? "user") }
+      : message.role === "assistant"
+        ? { actorRole: "agent", actorKey: clean(identity.companionId) || clean(agentId) } : null);
   const sameSubject = speaker && candidate.subjectRole === speaker.actorRole
     && subjectKeyFor(candidate, agentId, identity) === speaker.actorKey;
   const participant = speaker && structuredActorRoles(candidate, agentId, identity).some(actor =>
@@ -217,10 +247,19 @@ export function extractionSourceEvidence(candidate, message, agentId, identity) 
 }
 
 export function firstEvidenceKnownAt(referenced, fallback) {
-  return referenced.reduce((earliest, item) => {
-    const timestamp = isoTimestamp(item.source.known_at);
-    return timestamp && (!earliest || timestamp < earliest) ? timestamp : earliest;
-  }, "") || fallback;
+  if (referenced.length > 0 && referenced.every(item => !sourceCalendarTimeKnown({
+    ...item.source,
+    metadata: item.message?.sourceMetadata || item.source?.metadata,
+  }))) {
+    return null;
+  }
+  const dated = referenced
+    .filter(item => sourceCalendarTimeKnown({ ...item.source, metadata: item.message?.sourceMetadata || item.source?.metadata }))
+    .map(item => preserveCalendarTime(item.source.known_at))
+    .filter(Boolean)
+    .map(value => ({ value, sortKey: isValidCalendarDate(value) ? `${value}T00:00:00.000Z` : value }))
+    .sort((left, right) => left.sortKey.localeCompare(right.sortKey));
+  return dated[0]?.value || fallback;
 }
 
 export function decisionForResult(result) {

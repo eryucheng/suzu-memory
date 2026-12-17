@@ -1,7 +1,10 @@
 import {
   ACCESS_DECAY_MODEL,
+  calendarAgeDays,
+  DEFAULT_MEMORY_TIME_ZONE,
   shiftedPowerLawHalfLifeDays,
   shiftedPowerLawRetention,
+  sourceCalendarTimeKnown,
 } from "@suzu-memory/core";
 
 function clean(value) {
@@ -51,26 +54,59 @@ export function normalizeNaturalDecayOptions(value) {
   });
 }
 
-function ageFromNode(node, now) {
+function bypassedNaturalDecay(policy, bypassReason) {
+  return Object.freeze({
+    value: 1,
+    retention: 1,
+    ageDays: null,
+    referenceTime: null,
+    timeBasis: "none",
+    floor: policy.floor,
+    model: policy.model,
+    scaleDays: policy.scaleDays,
+    decayExponent: policy.decayExponent,
+    equivalentHalfLifeDays: policy.equivalentHalfLifeDays,
+    configurationVersion: policy.configurationVersion,
+    scoreAdjustment: 0,
+    bypassed: true,
+    bypassReason,
+  });
+}
+
+function ageFromNode(node, now, timeZone) {
   const candidates = [
     ["known_at", node?.known_at],
     ["recorded_at", node?.recorded_at],
   ];
   for (const [timeBasis, value] of candidates) {
-    const timestamp = new Date(value || "");
-    if (!Number.isFinite(timestamp.getTime())) continue;
+    if (!value) continue;
+    const computed = calendarAgeDays(value, now, timeZone);
+    if (!computed) continue;
     return Object.freeze({
-      ageDays: Math.max(0, (now.getTime() - timestamp.getTime()) / 86_400_000),
-      referenceTime: timestamp.toISOString(),
+      ageDays: computed.ageDays,
+      referenceTime: computed.referenceTime,
       timeBasis,
     });
   }
   return null;
 }
 
-export function naturalDecayAdjustment(node, now, policy, relevance, specificity) {
+export function naturalDecayAdjustment(
+  node,
+  now,
+  policy,
+  relevance,
+  specificity,
+  timeZone = DEFAULT_MEMORY_TIME_ZONE,
+) {
   if (!policy?.enabled) return null;
-  const age = ageFromNode(node, now);
+  if (!sourceCalendarTimeKnown(node)) {
+    return bypassedNaturalDecay(policy, "unknown-source-time");
+  }
+  if (now === null) {
+    return bypassedNaturalDecay(policy, "unknown-query-time");
+  }
+  const age = ageFromNode(node, now, timeZone);
   if (!age) return null;
   const retention = shiftedPowerLawRetention(age.ageDays, policy);
   const relevanceRatio = 1 - policy.floor;

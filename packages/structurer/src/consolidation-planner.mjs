@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 
-import { DIRECT_INGESTION_MEMORY_KINDS, executionEventSourceView, readOrganizationInput, readOrganizationWorkInput, memoryWorldsCompatible,
-  reportedStateEvidenceAvailable, STRUCTURE_ASSOCIATION_PROVENANCE } from "@suzu-memory/core";
+import { DIRECT_INGESTION_MEMORY_KINDS, executionEventSourceView, hasExplicitEventTime, readOrganizationInput,
+  readOrganizationWorkInput, memoryWorldsCompatible, reportedStateEvidenceAvailable, sourceCalendarTimeKnown,
+  STRUCTURE_ASSOCIATION_PROVENANCE } from "@suzu-memory/core";
 import { buildStructureSnapshot } from './snapshot.mjs';
 
 export const CONSOLIDATION_POLICY_VERSION = "consolidation-plan-v3";
@@ -39,7 +40,12 @@ function stableHash(value) {
 }
 
 function orderingTime(memory) {
-  for (const value of [memory.event_start, memory.known_at, memory.recorded_at]) {
+  const candidates = sourceCalendarTimeKnown(memory)
+    ? [memory.event_start, memory.known_at, memory.recorded_at]
+    : hasExplicitEventTime(memory)
+      ? [memory.event_start, memory.event_date]
+      : [];
+  for (const value of candidates) {
     const timestamp = Date.parse(value || "");
     if (Number.isFinite(timestamp)) return timestamp;
   }

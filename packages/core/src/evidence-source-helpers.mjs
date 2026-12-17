@@ -1,3 +1,5 @@
+import { isEventSourceSenderTemporary } from './event-source-contract.mjs';
+
 export function isCurrentEvidenceSource(memory, source) {
   return memory?.status === 'active' && source?.lifecycle === 'active';
 }
@@ -5,6 +7,7 @@ export function isCurrentEvidenceSource(memory, source) {
 export function evidenceSourceSpeakerIdentity(source) {
   const metadata = source?.metadata;
   const event = metadata?.eventSource || metadata?.eventMetadata?.eventSource;
+  if (isEventSourceSenderTemporary(event)) return null;
   return metadata?.speakerIdentity || (event?.sender?.id ? { actorKey: event.sender.id } : null);
 }
 

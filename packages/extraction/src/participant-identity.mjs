@@ -1,6 +1,19 @@
 import { createHash } from 'node:crypto';
+import { isEventSourceSenderTemporary, personWorldKey } from '@suzu-memory/core';
+
 const clean = value => String(value ?? '').trim();
 export const extractionParticipantNameKey = value => clean(value).normalize('NFKC').toLowerCase().replace(/’/gu, "'");
+export const TEMPORARY_ACTOR_ENTITY_PREFIX = 'temporary-actor-';
+export const isTemporaryActorEntityId = id => typeof id === 'string' && id.startsWith(TEMPORARY_ACTOR_ENTITY_PREFIX);
+export const extractionActorMapKey = person => `${person.actorRole}\u001f${person.actorKey}\u001f${person.temporary ? '1' : '0'}`;
+
+export function temporaryActorEntityId(agentId, role, key, world) {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([clean(agentId), clean(role), clean(key), personWorldKey(world || {})]))
+    .digest('hex')
+    .slice(0, 24);
+  return TEMPORARY_ACTOR_ENTITY_PREFIX + digest;
+}
 
 export function scanExtractionWireReferences(value) {
   if (typeof value !== 'string' || !value.includes('⟦')) return [];
@@ -33,10 +46,14 @@ export function collectExtractionActors(messages, identity = {}) {
   const product = messages.some(message => message.eventSource);
   const ownerId = clean(identity.companionId || identity.agentId
     || messages.find(message => message.eventSource)?.eventSource.recipientAgentId || (!product ? 'agent' : ''));
-  function add(actorRole, actorKey, name, aliases = []) {
+  const fixedPrimaryUserId = clean(identity.primaryUserId);
+  function add(actorRole, actorKey, name, aliases = [], temporary = false) {
     if (!actorKey || !['user', 'agent', 'other'].includes(actorRole)) return;
-    const key = `${actorRole}\u001f${actorKey}`;
-    const record = records.get(key) || { actorRole, actorKey, name: '', aliases: [] };
+    const isFixedIdentity = (actorRole === 'agent' && actorKey === ownerId)
+      || (actorRole === 'user' && fixedPrimaryUserId && actorKey === fixedPrimaryUserId);
+    const isTemp = Boolean(temporary) && !isFixedIdentity;
+    const key = `${actorRole}\u001f${actorKey}\u001f${isTemp ? '1' : '0'}`;
+    const record = records.get(key) || { actorRole, actorKey, name: '', aliases: [], ...(isTemp ? { temporary: true } : {}) };
     if (!record.name) record.name = clean(name);
     record.aliases = [...new Set([...record.aliases, clean(name), ...aliases.map(clean)].filter(Boolean))];
     records.set(key, record);
@@ -45,12 +62,18 @@ export function collectExtractionActors(messages, identity = {}) {
   for (const message of messages) {
     if (message.eventSource) {
       const source = message.eventSource;
+      const tempByKindId = new Set(
+        (source.topology?.participants || [])
+          .filter(participant => participant?.temporary === true)
+          .map(participant => `${participant.kind}\u001f${participant.id}`),
+      );
       for (const actor of [source.sender, ...(source.topology?.participants || [])]) {
         const role = actor.kind === 'agent' && actor.id === ownerId ? 'agent'
           : actor.kind === 'local-user' && actor.id === identity.primaryUserId ? 'user'
             : ['system', 'world', 'unknown'].includes(actor.kind) ? '' : 'other';
         const configuredName = role === 'agent' ? identity.companionName : role === 'user' ? identity.primaryUserName : '';
-        add(role, actor.id, actor.name || configuredName, [configuredName]);
+        const temporary = actor.temporary === true || tempByKindId.has(`${actor.kind}\u001f${actor.id}`);
+        add(role, actor.id, actor.name || configuredName, [configuredName], temporary);
       }
     } else {
       const role = message.role === 'assistant' ? 'agent' : message.role === 'user' ? 'user' : '';
@@ -65,6 +88,99 @@ export function collectExtractionActors(messages, identity = {}) {
   return [...records.values()].map(participant => ({ ...participant, name: participant.name || '未命名人物' }));
 }
 
+export function collectCandidateSourceParticipantScope(referencedMessages = [], identity = {}) {
+  const existingParticipants = Array.isArray(identity.participants) ? identity.participants : [];
+  const owner = existingParticipants.find(person => person.actorRole === 'agent' && !person.temporary);
+  const user = existingParticipants.find(person => person.actorRole === 'user' && !person.temporary);
+  const resolvedIdentity = {
+    ...identity,
+    companionId: identity.companionId || owner?.actorKey || identity.agentId,
+    companionName: identity.companionName || owner?.name,
+    primaryUserId: identity.primaryUserId ?? user?.actorKey,
+    primaryUserName: identity.primaryUserName ?? user?.name,
+  };
+  const hasEventSource = referencedMessages.some(message => message?.eventSource);
+  const sourceParticipants = hasEventSource
+    ? collectExtractionActors(referencedMessages, resolvedIdentity)
+    : existingParticipants;
+  const persistentActorKeys = new Set();
+  const temporaryActors = [];
+  const temporaryActorKeys = new Set();
+  const temporaryNameKeys = new Set();
+  const extraAliasesByTempKey = new Map();
+  for (const person of existingParticipants) {
+    if (!person?.temporary) continue;
+    const key = `${person.actorRole}\u001f${person.actorKey}`;
+    const set = extraAliasesByTempKey.get(key) || new Set();
+    for (const label of [person.name, ...(person.aliases || [])]) {
+      const normalized = extractionParticipantNameKey(label);
+      if (normalized) set.add(normalized);
+    }
+    extraAliasesByTempKey.set(key, set);
+  }
+  for (const person of sourceParticipants) {
+    const key = `${person.actorRole}\u001f${person.actorKey}`;
+    if (person.temporary) {
+      temporaryActors.push(person);
+      temporaryActorKeys.add(key);
+      for (const label of [person.name, ...(person.aliases || [])]) {
+        const normalized = extractionParticipantNameKey(label);
+        if (normalized) temporaryNameKeys.add(normalized);
+      }
+      for (const normalized of extraAliasesByTempKey.get(key) || []) temporaryNameKeys.add(normalized);
+    } else {
+      persistentActorKeys.add(key);
+    }
+  }
+  const batchPersistent = existingParticipants.filter(person => {
+    if (person?.temporary) return false;
+    const key = `${person.actorRole}\u001f${person.actorKey}`;
+    return !temporaryActorKeys.has(key) || persistentActorKeys.has(key);
+  });
+  const persistentParticipants = batchPersistent.length
+    ? batchPersistent
+    : sourceParticipants.filter(person => !person.temporary);
+  const participants = [...persistentParticipants, ...temporaryActors];
+  const isTemporaryName = (name, aliases = []) => {
+    if (!temporaryNameKeys.size) return false;
+    for (const label of [name, ...(Array.isArray(aliases) ? aliases : [])]) {
+      const normalized = extractionParticipantNameKey(label);
+      if (normalized && temporaryNameKeys.has(normalized)) return true;
+    }
+    return false;
+  };
+  const isTemporaryActor = (entry, temporaryEntityRefs = null, temporaryEntityIds = null) => {
+    if (!entry) return false;
+    if (entry.temporary === true) return true;
+    const entityId = clean(entry.entityId);
+    if (isTemporaryActorEntityId(entityId)) return true;
+    if (entityId && temporaryEntityIds?.has(entityId)) return true;
+    if (entry.entityRef && temporaryEntityRefs?.has(entry.entityRef)) return true;
+    const role = clean(entry.role);
+    const key = clean(entry.key);
+    if (role && key) {
+      const actorKey = `${role}\u001f${key}`;
+      if (temporaryActorKeys.has(actorKey) && !persistentActorKeys.has(actorKey)) return true;
+      if (role === 'other' && key.startsWith('entity:') && temporaryEntityIds?.has(key.slice(7))) return true;
+    }
+    const unbound = !entityId && !entry.entityRef
+      && (!key || key.startsWith('unresolved-person-') || entry.status === 'ambiguous' || entry.status === 'unresolved');
+    if (unbound && isTemporaryName(entry.name)) return true;
+    return false;
+  };
+  return {
+    hasEventSource,
+    participants,
+    persistentParticipants,
+    persistentActorKeys,
+    temporaryActors,
+    temporaryActorKeys,
+    temporaryNameKeys,
+    isTemporaryName,
+    isTemporaryActor,
+  };
+}
+
 export function resolveExtractionParticipant(name, participants = []) {
   const selected = extractionParticipantNameKey(name);
   if (!selected) return { status: 'unknown' };
@@ -76,9 +192,15 @@ export function resolveExtractionParticipant(name, participants = []) {
 
 export function resolveExtractionSpeaker(message, participants) {
   const actorKey = message.eventSource?.sender.id || message.speakerIdentity?.actorKey;
-  const matches = actorKey ? participants.filter(participant => participant.actorKey === actorKey)
-    : participants.filter(participant => participant.actorRole === (message.role === 'assistant' ? 'agent' : 'user')
+  const temporary = isEventSourceSenderTemporary(message.eventSource);
+  let matches = actorKey
+    ? participants.filter(participant => participant.actorKey === actorKey && Boolean(participant.temporary) === temporary)
+    : participants.filter(participant => !participant.temporary
+      && participant.actorRole === (message.role === 'assistant' ? 'agent' : 'user')
       && (!message.speaker || [participant.name, ...participant.aliases].includes(message.speaker)));
+  if (!matches.length && actorKey && !temporary) {
+    matches = participants.filter(participant => participant.actorKey === actorKey && !participant.temporary);
+  }
   return matches.length === 1 ? matches[0]
     : matches.find(participant => participant.actorRole === message.speakerIdentity?.actorRole);
 }
@@ -111,10 +233,17 @@ export function resolveExtractionActor({ ref, role, key, name, status }, identit
   if (role === 'shared') return { role, key: clean(key) || (!identity.eventSourceIdentity && identity.primaryUserId
     ? `shared:${identity.companionId || identity.agentId}:${identity.primaryUserId}` : ''), name: resolvedName, status: 'scope' };
   if (clean(key)) {
-    const known = participants.find(person => person.actorRole === role && person.actorKey === key);
+    const known = participants.find(person => person.actorRole === role && person.actorKey === key && !person.temporary)
+      || participants.find(person => person.actorRole === role && person.actorKey === key);
     const provisional = role === 'other' && (/^(?:unresolved-person-|entity:)/u.test(key));
     if (identity.eventSourceIdentity && !known && !provisional) return { role, key: '', name: resolvedName, status: 'conflict' };
-    return { role, key: clean(key), name: resolvedName || known?.name || '', status: status || 'bound' };
+    return {
+      role,
+      key: clean(key),
+      name: resolvedName || known?.name || '',
+      status: status || 'bound',
+      ...(known?.temporary ? { temporary: true } : {}),
+    };
   }
   if (status === 'entity') return { role: role || 'other', key: '', name: resolvedName, status };
   if (status === 'ambiguous' || status === 'conflict') return { role: role || 'other', key: '', name: resolvedName, status };
@@ -124,7 +253,13 @@ export function resolveExtractionActor({ ref, role, key, name, status }, identit
       const person = resolved.participant;
       return role && role !== person.actorRole
         ? { role, key: '', name: resolvedName, status: 'conflict' }
-        : { role: person.actorRole, key: person.actorKey, name: resolvedName || person.name, status: 'bound' };
+        : {
+          role: person.actorRole,
+          key: person.actorKey,
+          name: resolvedName || person.name,
+          status: 'bound',
+          ...(person.temporary ? { temporary: true } : {}),
+        };
     }
     if (resolved.status === 'ambiguous') return { role: role || 'other', key: '', name: resolvedName, status: 'ambiguous' };
   }

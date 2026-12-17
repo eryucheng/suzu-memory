@@ -1,13 +1,14 @@
 import path from 'node:path';
 import { createRetrievalQueryPlan } from './query-plan.mjs';
 import { selectRetrievalContext } from './context-selection.mjs';
-import { applyRawEvidencePolicy, fuseCandidateLanes, hasExplicitScoreMultiplier,
+import { applyRawEvidencePolicy, compareCandidateRank, fuseCandidateLanes, hasExplicitScoreMultiplier,
   isPotentialNeighborBoostedUtterance, isRawEvidenceMemory } from './candidate-selection.mjs';
 export { fuseCandidateLanes } from './candidate-selection.mjs';
 import { deliveredSources, formatRecallCandidate, closedStateLabel, renderRecallOutput, createRecallPersonProjection } from './context-renderer.mjs';
-import { createStateReadView, isProvisionalMemory as isProvisionalNode, reportedStateEvidenceAvailable,
-  unavailableStructureSummaryIds, REAL_WORLD_COMPATIBLE_FRAMES, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT,
-  readRetrievalCacheStamp, eventSourceCalendarDate,
+import { aggregateComparableSourceOrder, createStateReadView, isProvisionalMemory as isProvisionalNode, reportedStateEvidenceAvailable,
+  readStructureAvailability, REAL_WORLD_COMPATIBLE_FRAMES, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT,
+  readRetrievalCacheStamp, resolveSearchReferenceTime, eventSourceCalendarDate,
+  eventSourceOf, isEventSourceActorTemporary, isEventSourceSenderTemporary,
   createPersonFactView, boundActorEntity,
   memoryPersonText, projectIndexedParticipantTexts,
   createEventSourceView, DEFAULT_MEMORY_TIME_ZONE, MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
@@ -176,11 +177,7 @@ function applyProvisionalCandidatePolicy(candidates, options) {
         "provisional-review": score - before,
       },
     };
-  }).sort((left, right) => (
-    right.score - left.score
-    || right.node.importance - left.node.importance
-    || Date.parse(right.node.recorded_at || "") - Date.parse(left.node.recorded_at || "")
-  ));
+  }).sort(compareCandidateRank);
 }
 
 function loadAccessibilityAdjustments(repository, agentId, plasticityPolicy) {
@@ -200,21 +197,27 @@ function hasSourceAuthoritySchema(database) {
 }
 
 function loadRecallSources(database, schemaKey, agentId, memoryIds, allowsSource, timeZone) {
-  const authorities = new Map(), sourceDates = new Map();
+  const authorities = new Map(), sourceDates = new Map(), sourceOrderByMemoryId = new Map();
   const ids = [...new Set(memoryIds.map(clean).filter(Boolean))];
-  const result = { sourceAuthoritiesByMemoryId: authorities, sourceDatesByMemoryId: sourceDates };
+  const result = {
+    sourceAuthoritiesByMemoryId: authorities,
+    sourceDatesByMemoryId: sourceDates,
+    sourceOrderByMemoryId,
+  };
   if (!ids.length) return result;
   const readSchemaVersion = () => database.prepare('PRAGMA schema_version').get().schema_version;
   if (!cachedRetrievalRead(sourceAuthoritySchemas, schemaKey, readSchemaVersion(), readSchemaVersion,
     () => hasSourceAuthoritySchema(database))) return result;
   const placeholders = ids.map(() => "?").join(", ");
+  const sourcesByMemoryId = new Map();
   for (const row of database.prepare(`
-    SELECT link.memory_id, link.source_id, link.authority, anchor.occurred_at,
-           anchor.lifecycle, anchor.metadata_json
+    SELECT link.memory_id, link.source_id, link.authority,
+           memory.kind AS memory_kind,
+           json_extract(memory.metadata_json, '$.eventTimeSourceId') AS event_time_source_id,
+           source.occurred_at, source.known_at, source.lifecycle, source.metadata_json
     FROM memory_sources AS link
     JOIN memory_nodes AS memory ON memory.id = link.memory_id
-    LEFT JOIN source_records AS anchor ON anchor.id = link.source_id AND anchor.agent_id = memory.agent_id
-      AND memory.kind = 'event' AND anchor.id = json_extract(memory.metadata_json, '$.eventTimeSourceId')
+    LEFT JOIN source_records AS source ON source.id = link.source_id AND source.agent_id = memory.agent_id
     WHERE memory.agent_id = ? AND link.memory_id IN (${placeholders}) AND ${reportedStateEvidenceAvailable('link')}
     ORDER BY link.memory_id ASC, link.source_id ASC
   `).all(agentId, ...ids)) {
@@ -223,12 +226,100 @@ function loadRecallSources(database, schemaKey, agentId, memoryIds, allowsSource
     const values = authorities.get(row.memory_id);
     const authority = clean(row.authority);
     if (authority && !values.includes(authority)) values.push(authority);
-    if (row.occurred_at) {
-      const date = eventSourceCalendarDate({ ...row, metadata: parseJson(row.metadata_json) }, timeZone);
-      if (date) sourceDates.set(row.memory_id, date);
+    if (row.lifecycle === 'active') {
+      const metadata = parseJson(row.metadata_json);
+      if (!sourcesByMemoryId.has(row.memory_id)) sourcesByMemoryId.set(row.memory_id, []);
+      sourcesByMemoryId.get(row.memory_id).push({
+        id: row.source_id,
+        lifecycle: row.lifecycle,
+        occurred_at: row.occurred_at,
+        known_at: row.known_at,
+        metadata,
+      });
+      if (row.memory_kind === 'event' && row.source_id === row.event_time_source_id && row.occurred_at) {
+        const date = eventSourceCalendarDate({ ...row, metadata }, timeZone);
+        if (date) sourceDates.set(row.memory_id, date);
+      }
     }
   }
+  for (const [memoryId, sources] of sourcesByMemoryId) {
+    const order = aggregateComparableSourceOrder(sources);
+    if (order) sourceOrderByMemoryId.set(memoryId, order);
+  }
   return result;
+}
+
+const RECALL_LINK_ORDER = Object.freeze({
+  supersedes: 0,
+  corrects: 1,
+  completes: 2,
+  cancels: 3,
+  established_from: 4,
+});
+
+function sortRecallLinks(links) {
+  return links.sort((left, right) => (
+    (left.direction === 'outgoing' ? 0 : 1) - (right.direction === 'outgoing' ? 0 : 1)
+    || (RECALL_LINK_ORDER[left.relation] ?? 9) - (RECALL_LINK_ORDER[right.relation] ?? 9)
+    || left.targetMemoryId.localeCompare(right.targetMemoryId)
+  ));
+}
+
+function loadRecallRelationLinks(database, agentId, memoryIds, visibleMemoryIds, prefetchMemoryIds, revisionEvidenceAvailable) {
+  const revisionLinksByMemoryId = new Map();
+  const provenanceLinksByMemoryId = new Map();
+  const ids = [...new Set(memoryIds.map(clean).filter(Boolean))];
+  if (!ids.length) return { revisionLinksByMemoryId, provenanceLinksByMemoryId };
+  const idSet = new Set(ids);
+  const rawEdges = database.prepare(`
+    WITH targets(id) AS (SELECT value FROM json_each(?))
+    SELECT edge.id, edge.from_memory_id, edge.to_memory_id, edge.relation, edge.metadata_json
+    FROM targets
+    CROSS JOIN memory_edges AS edge INDEXED BY memory_edges_from
+      ON edge.agent_id = ? AND edge.from_memory_id = targets.id
+     AND edge.relation IN ('supersedes', 'corrects', 'completes', 'cancels', 'established_from')
+    WHERE ${reportedStateEvidenceAvailable('edge')}
+    UNION ALL
+    SELECT edge.id, edge.from_memory_id, edge.to_memory_id, edge.relation, edge.metadata_json
+    FROM targets
+    CROSS JOIN memory_edges AS edge INDEXED BY memory_edges_to
+      ON edge.agent_id = ? AND edge.to_memory_id = targets.id
+     AND edge.relation IN ('supersedes', 'corrects', 'completes', 'cancels', 'established_from')
+    WHERE ${reportedStateEvidenceAvailable('edge')}
+  `).all(JSON.stringify(ids), agentId, agentId);
+  if (!rawEdges.length) return { revisionLinksByMemoryId, provenanceLinksByMemoryId };
+  const edges = [...new Map(rawEdges.map(edge => [edge.id, edge])).values()];
+  prefetchMemoryIds?.prefetch?.(edges.flatMap(edge => [edge.from_memory_id, edge.to_memory_id]));
+  const seen = new Set();
+  const push = (map, ownerId, entry) => {
+    const key = `${ownerId}|${entry.relation}|${entry.direction}|${entry.targetMemoryId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (!map.has(ownerId)) map.set(ownerId, []);
+    map.get(ownerId).push(entry);
+  };
+  for (const edge of edges) {
+    if (revisionEvidenceAvailable && !revisionEvidenceAvailable(edge)) continue;
+    if (visibleMemoryIds && (!visibleMemoryIds.has(edge.from_memory_id) || !visibleMemoryIds.has(edge.to_memory_id))) continue;
+    const targetMap = edge.relation === 'established_from' ? provenanceLinksByMemoryId : revisionLinksByMemoryId;
+    if (idSet.has(edge.from_memory_id)) {
+      push(targetMap, edge.from_memory_id, {
+        relation: edge.relation,
+        direction: 'outgoing',
+        targetMemoryId: edge.to_memory_id,
+      });
+    }
+    if (idSet.has(edge.to_memory_id)) {
+      push(targetMap, edge.to_memory_id, {
+        relation: edge.relation,
+        direction: 'incoming',
+        targetMemoryId: edge.from_memory_id,
+      });
+    }
+  }
+  for (const links of revisionLinksByMemoryId.values()) sortRecallLinks(links);
+  for (const links of provenanceLinksByMemoryId.values()) sortRecallLinks(links);
+  return { revisionLinksByMemoryId, provenanceLinksByMemoryId };
 }
 
 function findUtteranceIdsWithFollowedByNeighbors(database, agentId, candidates, eligibleMemoryIds, options) {
@@ -307,8 +398,8 @@ export async function retrieveMemories({
   const normalizedAgentId = clean(agentId), normalizedQuery = clean(query);
   if (!normalizedAgentId) throw new Error('retrieveMemories 需要 agentId。');
   if (!normalizedQuery) throw new Error('retrieveMemories 需要 query。');
-  const executionTime = now instanceof Date ? now : new Date(now);
-  if (!Number.isFinite(executionTime.getTime())) throw new Error('now 不是有效时间。');
+  const searchTime = resolveSearchReferenceTime(now, 'now');
+  const executionTime = searchTime.value;
   const options = { ...DEFAULT_RETRIEVAL_OPTIONS, ...overrides };
   const companionUtteranceMultiplierExplicit = hasExplicitScoreMultiplier(overrides?.companionUtteranceScoreMultiplier);
   const worldScope = normalizeWorldScope(world, allowCrossWorld);
@@ -339,10 +430,11 @@ export async function retrieveMemories({
     const accessibility = loadAccessibilityAdjustments(repository, normalizedAgentId, plasticityPolicy);
     const recallStates = recallPolicy.enabled ? repository.listMemoryRecallReactivationStates(normalizedAgentId,
       { policyVersions: [recallPolicy.configurationVersion] }) : [];
-    const reactivation = buildRecallReactivationAdjustments(recallStates, executionTime, recallPolicy);
+    const reactivation = buildRecallReactivationAdjustments(recallStates, executionTime, recallPolicy, options.timeZone);
     const reader = createNodeReader(database, normalizedAgentId, options);
     if (!transaction) { database.exec('BEGIN'); transaction = true; }
-    const unavailableSummaries = unavailableStructureSummaryIds(repository, normalizedAgentId);
+    const { unavailable: unavailableSummaries, materials: structureMaterials } =
+      readStructureAvailability(repository, normalizedAgentId, sourceView?.structureMaterials);
     const provisional = loadPendingProvisionalNodes(repository, normalizedAgentId);
     const eligible = createRecallEligibility(database, normalizedAgentId, { reader, provisional,
       unavailable: unavailableSummaries, sourceView, world: worldScope, cutoffDate: temporal.cutoffDate,
@@ -351,7 +443,13 @@ export async function retrieveMemories({
     const personWorld = !worldScope.allowCrossWorld && worldScope.reality
       ? { reality: worldScope.reality, ...(worldScope.id && { worldId: worldScope.id }),
         ...(worldScope.frame && { worldFrame: worldScope.frame }) } : undefined;
-    const personAt = temporal.cutoffDate ? executionTime.getTime() : undefined;
+    const personAt = temporal.cutoffDate
+      ? (searchTime.precision === 'timestamp'
+        ? searchTime.date.getTime()
+        : searchTime.precision === 'date'
+          ? Date.parse(`${searchTime.value}T23:59:59.999Z`)
+          : undefined)
+      : undefined;
     const personView = { world: personWorld, sourceView, at: personAt };
     let personIds = null;
     if (personEntityIds.length) {
@@ -368,7 +466,7 @@ export async function retrieveMemories({
     const calendar = calendarQuery && eligible.selection({ ids: personIds, window: calendarQuery });
     if (calendar?.size) routes.push({ name: 'calendar-topic', query: calendarQuery.text, eligibleMemoryIds: calendar });
     const vectors = await vectorScores({ repository, agentId: normalizedAgentId, routes,
-      embeddingProvider, usageLedgerPath, now: executionTime, eligibleMemoryIds,
+      embeddingProvider, usageLedgerPath, now: searchTime.date || new Date(), eligibleMemoryIds,
       scopedEmbeddingIds: (calendarWindow && routes[0].query) || (sourceView && eligibleMemoryIds.size <= 256) ? eligibleMemoryIds.ids() : null,
       embeddingCache: options.embeddingCache !== false, embeddingCacheMaxBytes: options.embeddingCacheMaxBytes, signal });
     signal?.throwIfAborted();
@@ -505,15 +603,29 @@ export async function retrieveMemories({
         return Boolean(current && current.id !== node.id);
       },
     };
-    const graphMemoryIds = { has(id) {
-      if (!contextMemoryIds.has(id)) return false;
-      const node = nodeById.get(id);
-      return !isProvisionalNode(node) || node.metadata?.epistemicStatus === 'reported_state';
-    } };
+    const graphMemoryIds = {
+      prefetch(ids) {
+        const unique = [...new Set(ids)];
+        contextMemoryIds.prefetch?.(unique);
+        const visible = unique.filter(id => contextMemoryIds.has(id));
+        for (let i = 0; i < visible.length; i += 256) reader.load(visible.slice(i, i + 256));
+      },
+      has(id) {
+        if (!contextMemoryIds.has(id)) return false;
+        const node = nodeById.get(id);
+        return !isProvisionalNode(node) || node.metadata?.epistemicStatus === 'reported_state';
+      },
+    };
     const speakers = new Map();
     const speakerEntity = node => {
-      if (!speakers.has(node.id)) speakers.set(node.id,
-        boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id);
+      if (!speakers.has(node.id)) {
+        const source = eventSourceOf(node);
+        const temporarySpeaker = isEventSourceSenderTemporary(source)
+          || isEventSourceActorTemporary(source, node.subject_role, node.subject_key);
+        speakers.set(node.id, temporarySpeaker
+          ? undefined
+          : boundActorEntity(repository, normalizedAgentId, node.subject_role, node.subject_key, node)?.id);
+      }
       return speakers.get(node.id);
     };
     const requestedPeople = new Set(entities.matches.filter(match => isPersonEntity(match)).map(match => match.entityId));
@@ -522,7 +634,7 @@ export async function retrieveMemories({
       [queryPerspective.addresseeKey, queryPerspective.addresseeNames?.[0]],
     ].filter(([key, name]) => key && name));
     const chain = (traversalCandidates.some(candidate => candidate.admission !== 'convergence-only') || overflowDistilledCandidates.length > 0)
-      ? selectRetrievalContext({ database, repository, agentId: normalizedAgentId,
+      ? selectRetrievalContext({ database, repository, reader, structureMaterials, agentId: normalizedAgentId,
       primaryCandidate, candidates, convergenceCandidates, overflowDistilledCandidates, traversalCandidates, graphMemoryIds,
       eligibleMemoryIds: contextMemoryIds, plasticityPolicy, calendarWindow,
       preparedQuery, scoreLexical, embeddingVectors: vectors[vectorIndex].vectors, stateView, preferredMemoryId, disputes, nodeById,
@@ -532,13 +644,32 @@ export async function retrieveMemories({
       : { nodes: [], paths: [], activation: null, selection: null, seeds: { enabled: false, candidates: [], connections: [] } };
     signal?.throwIfAborted();
     const returnedCandidates = candidates.slice(0, options.maximumReturnedCandidates);
-    const recallSources = loadRecallSources(database, databaseKey && JSON.stringify(databaseKey), normalizedAgentId, [
+    const displayIds = [
       ...chain.nodes.map(node => node.id), ...(chain.unfoldedNodes || []).map(node => node.id),
       ...(chain.folded || []).map(({ node }) => node.id),
       ...collectUtteranceNeighborIds(chain.utteranceContextNeighborsById),
       ...collectUtteranceNeighborIds(chain.unfoldedUtteranceContextNeighborsById),
       ...(options.includeCandidateContext ? returnedCandidates.map(candidate => candidate.node.id) : []),
-    ], sourceView?.allowsSource, options.timeZone);
+    ];
+    const recallSources = loadRecallSources(
+      database,
+      databaseKey && JSON.stringify(databaseKey),
+      normalizedAgentId,
+      displayIds,
+      sourceView?.allowsSource,
+      options.timeZone,
+    );
+    const recallRelationLinks = loadRecallRelationLinks(
+      database,
+      normalizedAgentId,
+      displayIds,
+      {
+        has: id => contextMemoryIds.has(id) || (options.includeCandidateContext && eligibleMemoryIds.has(id)),
+      },
+      eligibleMemoryIds,
+      chain.revisionEvidenceAvailable,
+    );
+    const recallPresentation = { ...recallSources, ...recallRelationLinks };
     const speakerEntityId = boundActorEntity(repository, normalizedAgentId, queryPerspective.speakerRole, queryPerspective.speakerKey, personWorld)?.id;
     const projectPage = createRecallPersonProjection(repository, normalizedAgentId,
       { sourceView, at: personAt, speakerEntityId, language: options.language });
@@ -548,7 +679,7 @@ export async function retrieveMemories({
     };
     const personOptions = { laterReports, personText: (node, field) => memoryPersonText(repository, node, field),
       speakerEntity, projectPage };
-    const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, ...recallSources,
+    const output = renderRecallOutput(chain, { ...options, ...stateDisplay, ...personOptions, ...recallPresentation,
       showRecallDate: true, actorNames });
     const displayedIds = output.records.map(record => record.memoryId), displayed = new Set(displayedIds);
     const selectedNodes = (output.usedUnfolded ? chain.unfoldedNodes : chain.nodes).filter(node => displayed.has(node.id));
@@ -635,8 +766,14 @@ export async function retrieveMemories({
         ...(options.includeCandidateContext ? { recallContext: (options.language === 'en'
           ? `Memory status: ${candidate.node.status}; Reality: ${candidate.node.reality || 'unknown'}; Time status: ${candidate.node.temporal_state || 'unknown'}.\n`
           : `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n`) + formatRecallCandidate(candidate.node,
-          { ...options, ...personOptions, ...recallSources, maximumContextChars: 1000,
+          { ...options, ...personOptions, ...recallPresentation, maximumContextChars: 1000,
             showRecallDate: laterReports.has(candidate.node.id) }),
+          ...(recallSources.sourceOrderByMemoryId.get(candidate.node.id)
+            ? { sourceOrder: recallSources.sourceOrderByMemoryId.get(candidate.node.id) } : {}),
+          ...(recallRelationLinks.revisionLinksByMemoryId.get(candidate.node.id)?.length
+            ? { revisionLinks: recallRelationLinks.revisionLinksByMemoryId.get(candidate.node.id) } : {}),
+          ...(recallRelationLinks.provenanceLinksByMemoryId.get(candidate.node.id)?.length
+            ? { provenanceLinks: recallRelationLinks.provenanceLinksByMemoryId.get(candidate.node.id) } : {}),
           ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id, laterReports.get(candidate.node.id)?.id].filter(Boolean)) } : {}) } : {}),
       })),
       records,

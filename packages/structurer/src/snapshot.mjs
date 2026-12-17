@@ -6,8 +6,7 @@ import {
   eventSourceMaterial,
   isFixedScopeMaterial,
   modelCalendarFields,
-  readStructureSummaryMaterial,
-  unavailableStructureSummaryIds,
+  readStructureAvailability,
 } from "@suzu-memory/core";
 
 function clean(value) {
@@ -189,15 +188,15 @@ export function buildStructureSnapshot({
   }
 
   const candidateIds = new Set();
-  let unavailableSummaries;
+  let availability;
   const addCandidate = (id) => {
     const normalized = clean(id);
     if (!normalized || candidateIds.has(normalized)) return;
     if (sourceView && !sourceView.memoryIds.has(normalized)) return;
-    unavailableSummaries ??= unavailableStructureSummaryIds(repository, normalizedAgentId);
-    if (unavailableSummaries.has(normalized)
+    availability ??= readStructureAvailability(repository, normalizedAgentId, sourceView?.structureMaterials);
+    if (availability.unavailable.has(normalized)
       && (!includePendingLegacyDynamicTopics
-        || isFixedScopeMaterial(readStructureSummaryMaterial(repository, repository.getMemory(normalized))))) return;
+        || isFixedScopeMaterial(availability.materials.get(normalized)))) return;
     candidateIds.add(normalized);
   };
   for (const id of uniqueStrings(nearbyContainerIds)) {

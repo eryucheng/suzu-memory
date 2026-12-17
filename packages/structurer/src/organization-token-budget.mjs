@@ -1,6 +1,7 @@
-import { MODEL_TOKEN_BUDGETS, fitModelRequestBatch, fitModelRequestContext, modelRequestTokenBudget,
-  organizationInputIsCurrent, prepareModelRequest, splitModelRequestItems, entityLabelKey, memoryWorldsCompatible,
-  createMemoryPersonModel, memoryPersonText, memoryTextLanguage } from '@suzu-memory/core';
+import { aggregateComparableSourceOrder, compareSourceOrders, MODEL_TOKEN_BUDGETS, fitModelRequestBatch,
+  fitModelRequestContext, modelRequestTokenBudget, organizationInputIsCurrent, prepareModelRequest,
+  splitModelRequestItems, entityLabelKey, memoryWorldsCompatible, createMemoryPersonModel, memoryPersonText,
+  memoryTextLanguage, sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { rankEventContinuityCandidates, prepareEventContinuity, findOrganizationHistoryCandidates,
   filterHistoryCandidatesBySimilarity, MAXIMUM_HISTORY_MEMORIES } from '@suzu-memory/analysis';
 import { selectConsolidationContext } from './consolidation-planner.mjs';
@@ -262,12 +263,26 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
   const outstanding = key => !part[key] && !part.coveredOutputs?.includes(key);
   const availablePlans = structurePlans.filter(group => !group.proposalId && !group.failure
     && organizationInputIsCurrent(repository, agentId, group.inputVersion));
+  const sourceOrderById = new Map();
+  const memorySourceOrder = id => {
+    if (!sourceOrderById.has(id)) {
+      sourceOrderById.set(id, aggregateComparableSourceOrder(repository.listMemorySources(id)));
+    }
+    return sourceOrderById.get(id);
+  };
   const historySortKey = id => {
     const memory = historyRecord(id);
+    if (!sourceCalendarTimeKnown(memory)) return '';
     return memory?.known_at || memory?.recorded_at || memory?.created_at || '';
   };
-  const stableHistoryOrder = ids => [...ids].sort((a, b) =>
-    historySortKey(a).localeCompare(historySortKey(b)) || a.localeCompare(b));
+  const stableHistoryOrder = ids => [...ids].sort((a, b) => {
+    const leftKey = historySortKey(a);
+    const rightKey = historySortKey(b);
+    if (leftKey || rightKey) return leftKey.localeCompare(rightKey) || a.localeCompare(b);
+    const compared = compareSourceOrders(memorySourceOrder(a), memorySourceOrder(b));
+    if (compared === -1 || compared === 1) return compared;
+    return a.localeCompare(b);
+  });
   const orderHistory = ids => {
     const included = new Set(ids);
     if (keptPrefix.length) {
@@ -439,11 +454,25 @@ export function prepareOrganizationPart(part, { repository, agentId, budget, sel
 export function planNewMemoryGroups({ repository, agentId, memoryIds, generator, embeddingModel,
   flush = true, tokenBudget, excludedIds = [] }) {
   const budget = organizationBudget(generator, tokenBudget);
-  const times = new Map(memoryIds.map(id => {
+  const times = new Map();
+  const orders = new Map();
+  for (const id of memoryIds) {
     const memory = repository.getMemory(id);
-    return [id, memory.known_at || memory.recorded_at || memory.created_at];
-  }));
-  let remaining = [...times.keys()].sort((a, b) => times.get(a).localeCompare(times.get(b)) || a.localeCompare(b));
+    if (sourceCalendarTimeKnown(memory)) {
+      times.set(id, memory.known_at || memory.recorded_at || memory.created_at || '');
+    } else {
+      times.set(id, '');
+      orders.set(id, aggregateComparableSourceOrder(repository.listMemorySources(id)));
+    }
+  }
+  let remaining = [...times.keys()].sort((a, b) => {
+    const leftKey = times.get(a);
+    const rightKey = times.get(b);
+    if (leftKey || rightKey) return leftKey.localeCompare(rightKey) || a.localeCompare(b);
+    const compared = compareSourceOrders(orders.get(a), orders.get(b));
+    if (compared === -1 || compared === 1) return compared;
+    return a.localeCompare(b);
+  });
   const groups = [];
   const excluded = [...excludedIds, ...remaining];
   while (remaining.length) {

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { memoryWorldScope, memoryWorldsCompatible } from './ontology.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { executionEventSourceView } from "./event-source-execution.mjs";
-import { eventCalendarRange, legacyGoalCalendarDate, modelCalendarFields } from './calendar-time.mjs';
+import { eventCalendarRange, hasExplicitEventTime, isValidCalendarDate, legacyGoalCalendarDate, modelCalendarFields, sourceCalendarTimeKnown } from './calendar-time.mjs';
 import { reportedStateEvidenceAvailable } from './evidence-source-helpers.mjs';
 import { readOrganizationInput } from './organization-input.mjs';
 import { finishOrganizationInputMutation } from './organization-invalidation.mjs';
@@ -94,11 +94,18 @@ export function reportedStateCalendar(proposal, semantic, previous, evidence) {
   const eventDate = calendar?.event_date || (!hasEventTime(calendar) && legacyGoalCalendarDate(priorTime)) || null;
   const eventTimeRange = eventCalendarRange(calendar);
   const eventTimeSourceId = calendar?.metadata?.eventTimeSourceId;
+  const sourceTimeMeta = modelCalendarFields(evidence.detail.memory, [], evidence.detail.sources);
+  const explicitEventTime = hasExplicitEventTime(calendar);
   return {
     eventDate, eventStart: calendar?.event_start || null, eventEnd: calendar?.event_end || null,
-    metadata: eventDate || hasEventTime(calendar) ? {
-      ...(eventTimeSourceId && { eventTimeSourceId }), ...(eventTimeRange && { eventTimeRange }),
-    } : modelCalendarFields(evidence.detail.memory, [], evidence.detail.sources),
+    metadata: {
+      ...sourceTimeMeta,
+      ...(eventDate || hasEventTime(calendar) ? {
+        ...(eventTimeSourceId && { eventTimeSourceId }),
+        ...(eventTimeRange && { eventTimeRange }),
+        ...(explicitEventTime && { explicitEventTime: true }),
+      } : {}),
+    },
   };
 }
 
@@ -135,8 +142,26 @@ export function publishedStateDraft(proposal) {
   return state;
 }
 
+function evidenceHasKnownCalendarTime(evidence) {
+  return sourceCalendarTimeKnown(evidence?.detail?.memory)
+    && (evidence?.detail?.sources || []).every(sourceCalendarTimeKnown);
+}
+
+function closureValidTo(proposal, evidence) {
+  if (!evidenceHasKnownCalendarTime(evidence)) return null;
+  const raw = clean(proposal?.draft?.validFrom) || clean(evidence?.observation?.observed_at);
+  if (!raw) return null;
+  return isValidCalendarDate(raw) ? raw : iso(raw, "validity end");
+}
+
 function materializeState(repository, proposal, evidence) {
-  const validityStart = iso(proposal.draft.validFrom, "validity start");
+  const sourceTimeKnown = evidenceHasKnownCalendarTime(evidence);
+  const rawValidFrom = clean(proposal.draft.validFrom);
+  const validityStart = !sourceTimeKnown
+    ? null
+    : !rawValidFrom
+      ? null
+      : isValidCalendarDate(rawValidFrom) ? rawValidFrom : iso(proposal.draft.validFrom, "validity start");
   const pending = repository.getMemory(provisionalStateId(proposal));
   const referenced = pending && pending.status !== 'deleted' && (proposal.state_family === 'preference'
     || pending.metadata?.reportedStateTransition || repository.database.prepare(`SELECT 1 FROM memory_reported_state_proposals
@@ -172,7 +197,7 @@ function materializeState(repository, proposal, evidence) {
       ? "add"
       : "update",
     ...calendar,
-    knownAt: semantic?.known_at || evidence.detail.memory.known_at || evidence.observation.observed_at,
+    knownAt: sourceTimeKnown ? (semantic?.known_at || evidence.detail.memory.known_at || evidence.observation.observed_at) : null,
     validFrom: validityStart,
     validTo: referenced ? pending.valid_to : null,
     status: proposal.action === 'dispute' ? 'disputed' : referenced && pending.status === "superseded" ? pending.status : "active",
@@ -543,7 +568,7 @@ export function applyReportedState(repository, proposal, evidence, pending = rep
     attachSelectedEvidence(repository, proposal, memory, evidence);
     if (current.status !== 'superseded') {
       const close = () => repository.closeCurrentMemoryState({
-        agentId: proposal.agent_id, memoryId: current.id, validTo: proposal.draft.validFrom, allowPending: true,
+        agentId: proposal.agent_id, memoryId: current.id, validTo: closureValidTo(proposal, evidence), allowPending: true,
       });
       transition = recordStateClosure(repository, proposal, current, close);
     }
@@ -563,7 +588,7 @@ export function applyReportedState(repository, proposal, evidence, pending = rep
     transition = recordStateClosure(repository, proposal, current, () => repository.closeReportedMemoryState({
       agentId: proposal.agent_id, memoryId: current.id, stateFamily: proposal.state_family,
       statePhase: terminal.statePhase, temporalState: terminal.temporalState,
-      status: 'superseded', validTo: evidence.observation.observed_at,
+      status: 'superseded', validTo: closureValidTo(proposal, evidence),
     }));
     return { status: proposal.action, memory: repository.getMemory(current.id), previous: current, transition };
   }
@@ -573,7 +598,7 @@ export function applyReportedState(repository, proposal, evidence, pending = rep
     const close = () => repository.closeReportedMemoryState({
       agentId: proposal.agent_id, memoryId: current.id, stateFamily: proposal.state_family,
       statePhase: 'retired', temporalState: 'historical', status: 'disputed',
-      validTo: evidence.observation.observed_at,
+      validTo: closureValidTo(proposal, evidence),
     });
     transition = recordStateClosure(repository, proposal, current, close);
     return { status: 'attribution-corrected', memory: repository.getMemory(current.id), previous: current, transition };

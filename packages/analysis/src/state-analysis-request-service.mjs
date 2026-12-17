@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { assertEventSourceExecutionCurrent, executionEventSourceView, appliedReportedStateMemory, dateKeyInTimeZone, eventGoalEvidenceIsCurrent, isStateAnalysisTargetComplete, ROOT_STATE_SCOPE_KEY,
+import { assertEventSourceExecutionCurrent, executionEventSourceView, appliedReportedStateMemory, calendarDateKey, eventGoalEvidenceIsCurrent, isStateAnalysisTargetComplete, ROOT_STATE_SCOPE_KEY,
   isPreferenceBehaviorObservation, materializeStateEvidenceMemory, memoryWorldScope, memoryWorldsCompatible,
   PreferenceStateValidationError } from '@suzu-memory/core';
 import { resolveExtractedCandidateIdentity, fallbackStateAnalysisToProvisionalReview } from '@suzu-memory/extraction';
@@ -138,7 +138,7 @@ function appendPreferenceHistory(repository, request, snapshot, context) {
       qualifications: ['qualified'], activeMemory: true, limit: 1000 })
       .filter(item => !seen.has(item.memory_id) && isPreferenceBehaviorObservation(item, sourceView));
     const support = observations.filter(item => item.effective_direction === 'support').map(item => ({ item,
-      day: dateKeyInTimeZone(item.observed_at, repository.timeZone) }));
+      day: item.payload?.sourceTimeKnown === false ? '' : calendarDateKey(item.observed_at, repository.timeZone) }));
     const contexts = new Set(), days = new Set(), tried = new Set();
     const pick = predicate => support.find(row => {
       if (tried.has(row.item.memory_id) || !predicate(row)) return false;

@@ -493,12 +493,12 @@ node packages/evaluation/src/benchmark-cli.mjs --dataset ./examples/benchmark/da
 
 ## 数据库迁移与兼容性
 
-记忆库是单个 SQLite 文件，当前 schema 为 **v75**。打开时自动执行增量迁移，不需要手动操作。
+记忆库是单个 SQLite 文件，当前 schema 为 **v76**。可写打开时自动执行增量迁移，不需要手动操作。
 
-- **基线**：v1–v51 的历史迁移已压成一份基线 [`schema-baseline-v51.sql`](packages/core/src/schema-baseline-v51.sql)，新库直接从 v51 起步，增量迁移覆盖 **v52–v75**（[`schema-migrations-v52-74.mjs`](packages/core/src/schema-migrations-v52-74.mjs)）。
-- **可升级范围**：v51 至 v75 的库都能直接升级，包含 Suzu Lives 正式版 v0.6.3（schema v51）与 v0.6.4（schema v55）写出的库。
-- **更早的库**：低于 v51 的库会在打开时以 `MEMORY_SCHEMA_TOO_OLD` 报错并保持原样。按报错提示，先备份整个目录（含 `-wal` / `-shm`），用支持该版本的历史 Memory 引擎把副本升级到 v51，再用当前版本打开。
-- **更新的库**：高于 v75 的库以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，需要使用更新的引擎。
+- **基线**：v1–v51 的历史迁移已压成一份基线 [`schema-baseline-v51.sql`](packages/core/src/schema-baseline-v51.sql)，新库直接从 v51 起步，增量迁移覆盖 **v52–v76**（[`schema-migrations-v52-74.mjs`](packages/core/src/schema-migrations-v52-74.mjs)）。
+- **可升级范围**：v48 至 v75 的库都能直接升级，包含 Suzu Lives 正式版 v0.6.3（schema v51）与 v0.6.4（schema v55）写出的库。历史库保留从 v1 开始的迁移记录；v48–v50 先执行剩余的[历史迁移](packages/core/src/schema-migrations-v49-51.mjs)，再沿用 v52 起的升级路径。只读打开不执行迁移。
+- **更早的库**：低于 v48 的库会在打开时以 `MEMORY_SCHEMA_TOO_OLD` 报错并保持原样。按报错提示，先备份整个目录（含 `-wal` / `-shm`），用支持该版本的历史 Memory 引擎把副本升级到 v48，再用当前版本打开。
+- **更新的库**：高于 v76 的库以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，需要使用更新的引擎。
 - **只读预览**：只读服务不迁移、不写入，旧版本库保持原状，适合查询与评测。
 
 ## 接入资料

@@ -1,6 +1,7 @@
 import { createPersonTextAccessor, decodePersonText, encodePersonText, isPersonReference, joinPersonText,
   normalizePersonText, personTextEntityIds, personTextWireView, renderPersonText } from './person-text.mjs';
 import { entityNameKey } from './entity-identity.mjs';
+import { eventSourceOf, isEventSourceActorTemporary, isEventSourceSenderTemporary } from './event-source-contract.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { boundActorEntity, personEntity, personWorldKey, personWorldCompatible } from './person-storage.mjs';
 import { createPersonFactView, visiblePersonRoleLabels } from './person-view.mjs';
@@ -194,7 +195,11 @@ export function createMemoryPersonModel(repository, agentId, rows, {
     const world = row.reality === undefined && row.id ? repository.getMemory(row.id) || row : row;
     const texts = Object.fromEntries(['title', 'content'].filter(field => row[field] != null)
       .map(field => [field, memoryPersonText(repository, row, field)]));
-    const actor = (role, key) => boundActorEntity(repository, agentId, role, key, world)?.id;
+    const rowEventSource = eventSourceOf(row) || eventSourceOf(world);
+    const actor = (role, key) => {
+      if (isEventSourceActorTemporary(rowEventSource, role, key)) return undefined;
+      return boundActorEntity(repository, agentId, role, key, world)?.id;
+    };
     const subject = actor(row.subjectRole ?? row.subject_role, row.subjectKey ?? row.subject_key);
     const actors = (row.actorRoles || []).map(item => actor(item.actorRole ?? item.actor_role, item.actorKey ?? item.actor_key));
     const entityIds = [subject, ...actors].filter(Boolean);
@@ -202,8 +207,11 @@ export function createMemoryPersonModel(repository, agentId, rows, {
   }));
   const sources = new Map(sourceRows.flatMap(row => {
     const source = repository.getSource(row.id);
+    const sourceEvent = eventSourceOf(source) || eventSourceOf(row);
     const actor = source?.metadata?.speakerIdentity;
-    const person = actor && boundActorEntity(repository, agentId, actor.actorRole, actor.actorKey, source);
+    if (!actor || isEventSourceSenderTemporary(sourceEvent)
+      || isEventSourceActorTemporary(sourceEvent, actor.actorRole, actor.actorKey)) return [];
+    const person = boundActorEntity(repository, agentId, actor.actorRole, actor.actorKey, source);
     return person ? [[row.id, { world: person.metadata?.world || {}, entityIds: [person.id], texts: {} }]] : [];
   }));
   let orderedItems;

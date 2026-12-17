@@ -5,6 +5,7 @@ import {
   executionEventSourceView,
   personModelTable,
   personModelTextInstruction,
+  resolveSearchReferenceTime,
 } from "@suzu-memory/core";
 import {
   collectExtractionActors,
@@ -242,7 +243,8 @@ export const memoryRetrievalMethods = {
       if (reactivate && !persistTrace && !clean(activationId)) {
         throw new Error("Trace-free reactivation requires a stable activationId.");
       }
-      const executionTime = validDate(now, "search now");
+      const searchTime = resolveSearchReferenceTime(now, "search now");
+      const executionTime = searchTime.value;
       const retrievalOptions = {
         ...this.defaults.retrieval,
         ...(options && typeof options === "object" ? options : {}),
@@ -309,7 +311,7 @@ export const memoryRetrievalMethods = {
           memoryIds: result.status === "ready" ? [...new Set([
             ...result.trace.selectedIds, ...(result.trace.metadata?.recalledMemoryIds || []),
           ])] : [],
-          activatedAt: executionTime.toISOString(),
+          activatedAt: (searchTime.date || new Date()).toISOString(),
           policy: recallReactivationPolicy,
         }) : { status: "disabled", applied: 0, states: [] };
         return { storedTrace, reactivation };

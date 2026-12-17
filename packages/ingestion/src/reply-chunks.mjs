@@ -1,4 +1,4 @@
-import { MODEL_TOKEN_BUDGETS, countInputEventTokens, fittingPrefix, modelRequestTokenBudget } from '@suzu-memory/core';
+import { currentEventSourceExecution, MODEL_TOKEN_BUDGETS, countInputEventTokens, fittingPrefix, modelRequestTokenBudget } from '@suzu-memory/core';
 import { logicalArchiveEventId } from './archive-windows.mjs';
 
 export const DEFAULT_LENGTH_ARCHIVE_POLICY = Object.freeze({
@@ -135,7 +135,12 @@ export async function planReplyChunk({ pending, previous = [], resolveReply = co
 
 
 export async function selectReplyChunk({ repository, agentId, policy, measure, requestBudget }) {
-  const scope = { hostId: policy.hostId, sessionId: policy.sessionId, sourceOrder: !policy.hostId };
+  const scope = {
+    hostId: policy.hostId,
+    sessionId: policy.sessionId,
+    sourceOrder: !policy.hostId || Boolean(currentEventSourceExecution()?.sourceScope),
+    includeTotal: false,
+  };
   const page = repository.listInputEvents(agentId, { ...scope, statuses: ['pending'], limit: 500 });
   if (page.items.length) {
     const preceding = repository.listInputEvents(agentId, {
@@ -154,7 +159,7 @@ export async function selectReplyChunk({ repository, agentId, policy, measure, r
   const splitLimit = page.items[0]?.metadata?.suzuMemoryProcessing?.extractionMaximumMessages;
   const splitPolicy = Number.isSafeInteger(splitLimit) && splitLimit > 0 ? { maximumCoreMessages: Math.min(
     policy.maximumCoreMessages ?? DEFAULT_LENGTH_ARCHIVE_POLICY.maximumCoreMessages, splitLimit), flush: true } : {};
-  return planReplyChunk({ pending, readPrevious, scanFull: page.total > page.items.length,
+  return planReplyChunk({ pending, readPrevious, scanFull: Boolean(page.hasMore),
     ...policy, ...(retryTaskId ? { flush: true } : {}), ...splitPolicy,
     measure, requestBudget });
 }

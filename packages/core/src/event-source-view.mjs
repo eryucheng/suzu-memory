@@ -1,3 +1,4 @@
+import { attachRollbackError, rollbackSqliteBoundary, sqliteTransactionActive } from './sqlite-transaction.mjs';
 import { assertEventSourceScope } from './event-source-state.mjs';
 import { eventSourceEligible, eventSourceInputEligible } from './event-source-contract.mjs';
 import { readStructureDependencies } from './structure-provenance.mjs';
@@ -10,6 +11,23 @@ const uniqueEvents = events => [...new Map(events.map(event => [`${event.owner}:
  * guessed session identifiers can establish eligibility. Mixed material needs
  * every source; independently supported memories keep their normal RAG routes. */
 export function createEventSourceView(repository, value, agentId) {
+  const { database } = repository;
+  if (sqliteTransactionActive(database)) return readView(repository, value, agentId);
+  // Standalone readers (including answer projection) need the same snapshot
+  // across scope validation, provenance and all observation dependencies.
+  database.exec('BEGIN');
+  try {
+    const view = readView(repository, value, agentId);
+    database.exec('COMMIT');
+    return view;
+  } catch (error) {
+    try { rollbackSqliteBoundary(database); }
+    catch (rollbackError) { attachRollbackError(error, rollbackError); }
+    throw error;
+  }
+}
+
+function readView(repository, value, agentId) {
   const scope = assertEventSourceScope(repository, value, agentId);
   const database = repository.database;
   const selectInputs = `SELECT id, event_type, actor_key, metadata_json
@@ -97,35 +115,14 @@ export function createEventSourceView(repository, value, agentId) {
   // possible even when the old summary itself is no longer eligible for retrieval.
   const summaryMemoryIds = new Set([...structures].filter(([, item]) => item.memory.status === 'active'
     && item.memberIds.length && item.memberIds.every(id => provenance.has(id))).map(([id]) => id));
-  const runMemories = database.prepare('SELECT memory_id FROM memory_state_analysis_run_memories WHERE analysis_run_id=?');
-  const runSources = database.prepare('SELECT source_id FROM memory_state_analysis_run_sources WHERE analysis_run_id=?');
-  const analysisRuns = new Set(database.prepare('SELECT id, state_family, analyzer_role, metadata_json FROM memory_state_analysis_runs WHERE agent_id=?').all(agentId)
-    .filter(row => {
-      const material = parse(row.metadata_json).eventSourceMaterial;
-      if (material?.version === 1 && material.sourceScope?.agentId === agentId && row.state_family === 'preference'
-        && ['object-grounding','explicit-expression','behavior-conditions','sharing-affect','time-scope'].includes(row.analyzer_role)) {
-        const memories = runMemories.all(row.id), sources = runSources.all(row.id);
-        return memories.length > 0 && sources.length > 0
-          && memories.every(link => provenance.has(link.memory_id)) && sources.every(link => sourceEvents.has(link.source_id));
-      }
-      return material?.version === 1 && material.sourceScope?.agentId === agentId
-        && Array.isArray(material.memoryIds) && material.memoryIds.every(id => provenance.has(id))
-        && Array.isArray(material.sourceIds) && material.sourceIds.every(id => sourceEvents.has(id))
-        && Array.isArray(material.eventSources) && material.eventSources.every(source => eventSourceEligible(source, scope));
-    }).map(row => row.id));
-  const observationIds = new Set(database.prepare(`SELECT observation.id FROM memory_state_evidence_observations observation
-    WHERE observation.agent_id=? AND observation.memory_id IN (SELECT value FROM json_each(?))
-      AND NOT EXISTS (SELECT 1 FROM memory_state_observation_sources link WHERE link.observation_id=observation.id
-        AND link.source_id NOT IN (SELECT value FROM json_each(?)))
-      AND NOT EXISTS (SELECT 1 FROM memory_state_observation_runs link WHERE link.observation_id=observation.id
-        AND link.analysis_run_id NOT IN (SELECT value FROM json_each(?)))`).all(agentId,
-    JSON.stringify([...provenance.keys()]), selectedSources, JSON.stringify([...analysisRuns])).map(row => row.id));
   const memoryIds = new Set(provenance.keys());
+  const observationIds = eligibleObservations(database, scope, memoryIds, sourceEvents, selectedSources);
   // Work with a retired member can settle or replan within its original scope.
   // Its retired evidence remains unavailable to retrieval and model material.
   const maintenanceMemoryIds = retired.size ? new Set([...memoryIds, ...retired]) : memoryIds;
   return { scope, memoryIds, maintenanceMemoryIds, sourceIds: new Set(sourceEvents.keys()), inputIds: new Set(inputEvents.keys()),
     observationIds, summaryMemoryIds,
+    structureMaterials: new Map([...structures].map(([id, item]) => [id, item.material])),
     allows: node => Boolean(node && provenance.has(node.id) && !node.metadata?.eventSourceErased),
     allowsSource: (memoryId, sourceId) => relationshipSources.get(memoryId)?.has(sourceId) ?? sourceEvents.has(sourceId),
     sourcesFor: ids => uniqueEvents(ids.flatMap(id => provenance.get(id) || [])),
@@ -133,4 +130,76 @@ export function createEventSourceView(repository, value, agentId) {
     sourcesForInputIds: ids => uniqueEvents(ids.map(id => inputEvents.get(id)).filter(Boolean)),
     assertCurrent: () => { repository.sourceEpoch.assert(); assertEventSourceScope(repository, scope, agentId); },
   };
+}
+
+function eligibleObservations(database, scope, memoryIds, sourceEvents, selectedSources) {
+  const candidates = new Set(database.prepare(`SELECT observation.id
+    FROM json_each(?) ids CROSS JOIN memory_state_evidence_observations observation
+      INDEXED BY memory_state_evidence_observations_memory
+      ON observation.memory_id=ids.value AND observation.agent_id=?
+    WHERE NOT EXISTS (SELECT 1 FROM memory_state_observation_sources link
+      WHERE link.observation_id=observation.id AND link.source_id NOT IN (SELECT value FROM json_each(?)))`)
+    .all(JSON.stringify([...memoryIds]), scope.agentId, selectedSources).map(row => row.id));
+  if (!candidates.size) return candidates;
+
+  const references = database.prepare(`SELECT link.observation_id, link.analysis_run_id
+    FROM json_each(?) ids CROSS JOIN memory_state_observation_runs link ON link.observation_id=ids.value`)
+    .all(JSON.stringify([...candidates]));
+  if (!references.length) return candidates;
+
+  const runIds = new Set(references.map(link => link.analysis_run_id));
+  const eligible = eligibleRuns(database, scope, runIds, memoryIds, sourceEvents);
+  for (const link of references) {
+    if (!eligible.has(link.analysis_run_id)) candidates.delete(link.observation_id);
+  }
+  return candidates;
+}
+
+// SQLite paths take the first duplicate key; JSON.parse takes the last.
+// Check the type after choosing the member, so a bad final value masks
+// earlier matches (including JSON true, whose SQLite value is also 1).
+const lastMember = (json, key, types) => `(SELECT CASE WHEN type IN (${types}) THEN value END
+  FROM json_each(${json}) WHERE key='${key}' ORDER BY id DESC LIMIT 1)`;
+const runMaterial = lastMember('run.metadata_json', 'eventSourceMaterial', "'object'");
+const materialVersion = lastMember(runMaterial, 'version', "'integer','real'");
+const materialScope = lastMember(runMaterial, 'sourceScope', "'object'");
+const materialAgent = lastMember(materialScope, 'agentId', "'text'");
+
+function eligibleRuns(database, scope, runIds, memoryIds, sourceEvents) {
+  const rows = database.prepare(`SELECT run.id,
+      CASE WHEN run.state_family='preference' AND run.analyzer_role IN
+        ('object-grounding','explicit-expression','behavior-conditions','sharing-affect','time-scope')
+        THEN NULL ELSE ${runMaterial} END AS material
+    FROM json_each(?) ids CROSS JOIN memory_state_analysis_runs run INDEXED BY memory_state_analysis_runs_id_agent
+      ON run.id=ids.value AND run.agent_id=?
+    WHERE CASE WHEN json_valid(run.metadata_json) THEN
+      ${materialVersion}=1 AND ${materialAgent}=run.agent_id END`)
+    .iterate(JSON.stringify([...runIds]), scope.agentId);
+  const eligible = new Set(), preference = [];
+  for (const row of rows) {
+    if (row.material === null) {
+      preference.push(row.id);
+      continue;
+    }
+    const material = parse(row.material);
+    if (Array.isArray(material.memoryIds) && material.memoryIds.every(id => memoryIds.has(id))
+      && Array.isArray(material.sourceIds) && material.sourceIds.every(id => sourceEvents.has(id))
+      && Array.isArray(material.eventSources) && material.eventSources.every(source => eventSourceEligible(source, scope))) {
+      eligible.add(row.id);
+    }
+  }
+  if (!preference.length) return eligible;
+
+  const ids = JSON.stringify(preference);
+  const memories = Map.groupBy(database.prepare(`SELECT link.analysis_run_id, link.memory_id
+    FROM json_each(?) ids CROSS JOIN memory_state_analysis_run_memories link ON link.analysis_run_id=ids.value`)
+    .iterate(ids), link => link.analysis_run_id);
+  const sources = Map.groupBy(database.prepare(`SELECT link.analysis_run_id, link.source_id
+    FROM json_each(?) ids CROSS JOIN memory_state_analysis_run_sources link ON link.analysis_run_id=ids.value`)
+    .iterate(ids), link => link.analysis_run_id);
+  for (const id of preference) {
+    if (memories.get(id)?.every(link => memoryIds.has(link.memory_id))
+      && sources.get(id)?.every(link => sourceEvents.has(link.source_id))) eligible.add(id);
+  }
+  return eligible;
 }

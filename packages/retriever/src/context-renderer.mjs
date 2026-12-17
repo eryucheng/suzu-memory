@@ -1,4 +1,5 @@
-import { isStructuredStateMemory as structuredStateNode, legacyGoalCalendarDate, modelTimestampLabel,
+import { eventCalendarTimeTrusted, hasExplicitEventTime, isStructuredStateMemory as structuredStateNode,
+  legacyGoalCalendarDate, modelTimestampLabel, sourceCalendarTimeKnown,
   MEMORY_EXPLANATORY_RELATIONS, createPersonTextAccessor, createPersonModelCodec, createPersonFactView,
   joinPersonText, normalizePersonText, memoryPersonText, personTextEntityIds, personWorldKey, readReportedStateDraft,
   renderPersonText, mergePersonModelTables, visiblePersonRoleLabels, personModelRoleLabel } from '@suzu-memory/core';
@@ -28,6 +29,12 @@ const recallWording = {
     episodeChild: '隶属子事件',
     companionUtterance: '助手当时猜测/建议（非用户确认事实）',
     record: '记忆编号', relation: MEMORY_EXPLANATORY_RELATIONS,
+    revisionPrefix: '覆盖关系：',
+    revisionOutgoing: { supersedes: '取代 ', corrects: '更正 ', completes: '完成 ', cancels: '取消 ' },
+    revisionIncoming: { supersedes: ref => `已被 ${ref} 取代`, corrects: ref => `已被 ${ref} 更正`,
+      completes: ref => `已被 ${ref} 完成`, cancels: ref => `已被 ${ref} 取消` },
+    establishedFrom: ref => `建立依据：${ref}`,
+    basisFor: ref => `作为 ${ref} 的建立依据`,
   },
   en: {
     colon: ': ', separator: '; ', to: ' to ', unknownTime: 'Time unknown', speaker: { agent: 'Agent', other: 'User' },
@@ -49,6 +56,12 @@ const recallWording = {
     episodeChild: 'Sub-event',
     companionUtterance: "Assistant's prior guess/suggestion (not a user-confirmed fact)",
     record: 'Memory reference', relation: { causes: 'Cause', reason_for: 'Reason for the decision', condition_for: 'Condition' },
+    revisionPrefix: 'Revision: ',
+    revisionOutgoing: { supersedes: 'supersedes ', corrects: 'corrects ', completes: 'completes ', cancels: 'cancels ' },
+    revisionIncoming: { supersedes: ref => `superseded by ${ref}`, corrects: ref => `corrected by ${ref}`,
+      completes: ref => `completed by ${ref}`, cancels: ref => `cancelled by ${ref}` },
+    establishedFrom: ref => `Established from: ${ref}`,
+    basisFor: ref => `Basis for: ${ref}`,
   },
 };
 const wording = language => language === 'en' ? recallWording.en : recallWording.zh;
@@ -124,12 +137,17 @@ function companionUtteranceLabel(node, copy) {
   return isCompanionUtterance(node) ? '[' + copy.companionUtterance + '] ' : '';
 }
 
+function utteranceTimeLabel(node, options, copy) {
+  if (!sourceCalendarTimeKnown(node)) return copy.unknownTime;
+  if (node.event_date && !node.event_start) return node.event_date;
+  return timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
+}
+
 function formatUtterance(node, options) {
   const copy = wording(options.language);
   const speaker = node.metadata?.speaker || options.actorNames?.get(node.subject_key)
     || (node.subject_role === 'agent' ? copy.speaker.agent : copy.speaker.other);
-  const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime
-    : timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
+  const time = utteranceTimeLabel(node, options, copy);
   return `${realityLabel(node, copy)}[${time}] ${companionUtteranceLabel(node, copy)}${speaker}${copy.colon}${boundedText(node.content, options.maximumMessageChars ?? options.maximumContextChars)}`;
 }
 
@@ -155,7 +173,7 @@ function expectedCalendarLabel(node, timeZone, copy) {
 }
 
 function eventCalendarLabel(node, options, copy) {
-  if (node.metadata?.sourceTimeKnown === false) return '';
+  if (!eventCalendarTimeTrusted(node)) return '';
   const range = calendarRangeLabel(node, options.timeZone, copy);
   const expected = expectedCalendarLabel(node, options.timeZone, copy);
   if (node.kind === 'episode' && range) return [range, expected].filter(Boolean).join(copy.separator);
@@ -173,7 +191,9 @@ function eventCalendarLabel(node, options, copy) {
 function formatEvidenceMemory(node, options) {
   if (node.kind === "utterance") return formatUtterance(node, options);
   const copy = wording(options.language);
-  const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime : calendarRangeLabel(node, options.timeZone, copy)
+  const time = !sourceCalendarTimeKnown(node)
+    ? (hasExplicitEventTime(node) ? eventCalendarLabel(node, options, copy) || copy.unknownTime : copy.unknownTime)
+    : calendarRangeLabel(node, options.timeZone, copy)
     || node.event_date || expectedCalendarLabel(node, options.timeZone, copy)
     || timestampLabel(node.event_start || node.recorded_at, options.timeZone, options.language);
   return `[${time}] ${formatStatement(node, options, options.maximumMessageChars ?? options.maximumContextChars)}`;
@@ -218,11 +238,97 @@ function sourceEvidenceNature(node, options, copy) {
 export function goalCalendarLabel(node, options) {
   if (node.state_family !== 'goal') return '';
   const copy = wording(options.language);
-  const date = node.event_start
-    ? timestampLabel(node.event_start, options.timeZone, options.language)
-    : node.event_date || legacyGoalCalendarDate(node);
+  const date = !eventCalendarTimeTrusted(node)
+    ? legacyGoalCalendarDate(node)
+    : node.event_start
+      ? timestampLabel(node.event_start, options.timeZone, options.language)
+      : node.event_date || legacyGoalCalendarDate(node);
   return calendarRangeLabel(node, options.timeZone, copy)
     || (date && !String(node.content).includes(date) ? copy.date + copy.colon + date : '');
+}
+
+function formatSequenceRange(range) {
+  if (!range || range.min == null) return '';
+  return range.min === range.max ? `#${range.min}` : `#${range.min}–#${range.max}`;
+}
+
+export function formatSourceOrderLine(sourceOrder, language) {
+  if (!sourceOrder?.domain || !sourceOrder.commitSequence) return '';
+  const english = language === 'en';
+  const commit = formatSequenceRange(sourceOrder.commitSequence);
+  if (sourceOrder.experienceSequence) {
+    const prefix = `${sourceOrder.domain}/g${sourceOrder.agentGeneration}`;
+    const experience = formatSequenceRange(sourceOrder.experienceSequence);
+    const observation = sourceOrder.observationSequence ? formatSequenceRange(sourceOrder.observationSequence) : '';
+    return english
+      ? `Experience order: ${prefix}${experience}; Source commit order: ${commit}${observation ? `; Observation order: ${observation}` : ''} (submission and acceptance order within domain only, not event occurrence order)`
+      : `经历序号：${prefix}${experience}；来源提交序号：${commit}${observation ? `；观察序号：${observation}` : ''}（仅表同域提交与接纳顺序，非事件发生顺序）`;
+  }
+  if (sourceOrder.observationSequence) {
+    const observation = formatSequenceRange(sourceOrder.observationSequence);
+    return english
+      ? `Observation order: ${sourceOrder.domain}${observation}; Source commit order: ${commit} (submission and observation order within domain only, not event occurrence order)`
+      : `观察序号：${sourceOrder.domain}${observation}；来源提交序号：${commit}（仅表同域提交与观察顺序，非事件发生顺序）`;
+  }
+  return english
+    ? `Source commit order: ${sourceOrder.domain}${commit} (submission order within domain only, not event occurrence order)`
+    : `来源提交序号：${sourceOrder.domain}${commit}（仅表同域提交顺序，非事件发生顺序）`;
+}
+
+export function formatRevisionLinksLine(links, language, mapRef = id => id) {
+  if (!Array.isArray(links) || !links.length) return '';
+  const copy = wording(language);
+  const entries = links.map(link => {
+    const ref = mapRef(link.targetMemoryId);
+    if (link.direction === 'outgoing') return `${copy.revisionOutgoing[link.relation] || ''}${ref}`;
+    const formatIncoming = copy.revisionIncoming[link.relation];
+    return formatIncoming ? formatIncoming(ref) : '';
+  }).filter(Boolean);
+  return entries.length ? `${copy.revisionPrefix}${entries.join(copy.separator)}` : '';
+}
+
+export function formatProvenanceLinksLine(links, language, mapRef = id => id) {
+  if (!Array.isArray(links) || !links.length) return '';
+  const copy = wording(language);
+  const entries = links.map(link => {
+    const ref = mapRef(link.targetMemoryId);
+    return link.direction === 'outgoing' ? copy.establishedFrom(ref) : copy.basisFor(ref);
+  }).filter(Boolean);
+  return entries.join(copy.separator);
+}
+
+export function remapRecallRecordLinks(record, mapRef, language) {
+  const revisionLinks = record?.revisionLinks;
+  const provenanceLinks = record?.provenanceLinks;
+  if ((!revisionLinks?.length && !provenanceLinks?.length) || !record?.document) return record;
+  const linkLines = [
+    formatRevisionLinksLine(revisionLinks, language, mapRef),
+    formatProvenanceLinksLine(provenanceLinks, language, mapRef),
+  ].filter(Boolean);
+  if (!linkLines.length || record.document.linkRangeStart == null) return record;
+  const start = record.document.linkRangeStart;
+  const baseText = record.document.text.slice(0, start);
+  const nextText = baseText ? `${baseText}\n${linkLines.join('\n')}` : linkLines.join('\n');
+  const primarySource = { kind: 'primary', memoryId: record.memoryId };
+  const preservedRanges = (record.document.sourceRanges || []).filter(range => range.end <= start);
+  let cursor = baseText ? start + 1 : 0;
+  const linkRanges = linkLines.map(line => {
+    const rangeStart = cursor;
+    cursor += line.length + 1;
+    return { start: rangeStart, end: cursor - 1, source: primarySource };
+  });
+  const nextDocument = {
+    text: nextText,
+    personSpans: record.document.personSpans,
+    sourceRanges: [...preservedRanges, ...linkRanges],
+    ...(record.document.quotations ? { quotations: record.document.quotations } : {}),
+    linkRangeStart: start,
+  };
+  return {
+    ...record,
+    document: nextDocument,
+    sourceTextLength: nextText.length,
+  };
 }
 
 export function stateStatusLabel(node, showsHistory, language) {
@@ -269,7 +375,7 @@ export function formatPrimary(primary, evidence, options, {
       const node = messages[0];
       const speaker = node.metadata?.speaker || options.actorNames?.get(node.subject_key)
         || (node.subject_role === 'agent' ? copy.speaker.agent : copy.speaker.other);
-      const time = node.metadata?.sourceTimeKnown === false ? copy.unknownTime : timestamp(node.event_start || node.recorded_at);
+      const time = utteranceTimeLabel(node, options, copy);
       const who = options.speakerEntity?.(node);
       const label = who ? { text: speaker, personSpans: [{ start_utf16: 0, end_utf16: speaker.length, entity_id: who }] } : speaker;
       return joinPersonText([
@@ -283,13 +389,21 @@ export function formatPrimary(primary, evidence, options, {
     );
   }
   const eventRecord = primary.kind === 'event' || primary.kind === 'episode';
-  const showsHistory = primary.status !== 'superseded' || (options.historicalStatusVisible?.(primary) ?? true);
+  const revisionLinks = options.revisionLinksByMemoryId?.get(primary.id) || [];
+  const provenanceLinks = options.provenanceLinksByMemoryId?.get(primary.id) || [];
+  const establishedBasisOnly = primary.status === 'superseded'
+    && provenanceLinks.some(link => link.direction === 'incoming')
+    && !revisionLinks.some(link => link.direction === 'incoming'
+      && (link.relation === 'supersedes' || link.relation === 'corrects'));
+  const showsHistory = !establishedBasisOnly && (primary.status !== 'superseded' || (options.historicalStatusVisible?.(primary) ?? true));
   const validTo = showsHistory ? primary.valid_to : null;
+  const sourceKnown = sourceCalendarTimeKnown(primary);
   const recordedDate = options.showRecallDate && structuredStateNode(primary)
     ? memoryRecordedCalendarDate(primary, options.timeZone) : '';
-  const stateTime = primary.valid_from
+  const stateTime = sourceKnown && primary.valid_from
     ? tag(copy.stateFrom, timestamp(primary.valid_from) + (validTo ? copy.to + timestamp(validTo) : '')) : '';
-  const time = primary.metadata?.sourceTimeKnown === false ? copy.unknownTime
+  const time = !sourceKnown
+    ? (hasExplicitEventTime(primary) ? eventCalendarLabel(primary, options, copy) || copy.unknownTime : copy.unknownTime)
     : recordedDate
     ? tag(copy.stateDate, recordedDate) + (stateTime ? copy.separator + stateTime : '')
     : structuredStateNode(primary) && primary.valid_from
@@ -300,9 +414,9 @@ export function formatPrimary(primary, evidence, options, {
     ? tag(copy.knownAt, timestamp(primary.known_at))
     : tag(copy.recordedAt, timestamp(primary.recorded_at)));
   const closed = options.closureLabel?.(primary);
-  const status = closed ? closed + copy.separator + tag(copy.endedAt, timestamp(primary.valid_to))
+  const status = closed ? closed + (sourceKnown && primary.valid_to ? copy.separator + tag(copy.endedAt, timestamp(primary.valid_to)) : '')
     : stateStatusLabel(primary, showsHistory, options.language);
-  const sourceDate = options.sourceDatesByMemoryId?.get(primary.id);
+  const sourceDate = sourceKnown ? options.sourceDatesByMemoryId?.get(primary.id) : '';
   const sourceLine = sourceDate ? tag(copy.sourceDate, sourceDate) : '';
   const timePrefix = time ? '[' + time + ']' + (sourceLine ? '\n' : ' ') : '';
   const statementPrefix = timePrefix + (sourceLine ? sourceLine + '\n' : '');
@@ -649,19 +763,35 @@ function recallRecord(node, primary, explanations, options, headers = [], uttera
   const later = report ? [joinPersonText([laterReport + colon,
     fullBody(report, { ...options, showRecallDate: true, scopedException: false })])] : [];
   const primarySource = { kind: 'primary', memoryId: node.id };
-  const parts = [
+  const sourceOrder = options.sourceOrderByMemoryId?.get(node.id) || null;
+  const revisionLinks = options.revisionLinksByMemoryId?.get(node.id) || [];
+  const provenanceLinks = options.provenanceLinksByMemoryId?.get(node.id) || [];
+  const sourceOrderLine = sourceOrder && !sourceCalendarTimeKnown(node)
+    ? formatSourceOrderLine(sourceOrder, options.language) : '';
+  const linkLines = [
+    formatRevisionLinksLine(revisionLinks, options.language),
+    formatProvenanceLinksLine(provenanceLinks, options.language),
+  ].filter(Boolean);
+  const bodyParts = [
     ...headers.map(text => ({ text, source: primarySource })),
     ...beforeParts,
     { text: primaryPart, source: primarySource, node },
     ...afterParts,
     ...later.map(text => ({ text, source: { kind: 'later-report', memoryId: report.id } })),
     ...explanations,
+    ...(sourceOrderLine ? [{ text: normalizePersonText(sourceOrderLine), source: primarySource }] : []),
   ];
+  const linkParts = linkLines.map(line => ({ text: normalizePersonText(line), source: primarySource }));
+  const parts = [...bodyParts, ...linkParts];
   const document = joinPersonText(parts.map(part => part.text), '\n');
   const textVersion = createHash('sha256').update(JSON.stringify(document)).digest('hex');
   let cursor = 0;
-  document.sourceRanges = parts.map(({ text: value, source, node }) => {
+  let linkRangeStart = null;
+  document.sourceRanges = parts.map(({ text: value, source, node }, index) => {
     const start = cursor;
+    if (linkParts.length && index === bodyParts.length) {
+      linkRangeStart = bodyParts.length ? start - 1 : 0;
+    }
     cursor += value.text.length + 1;
     if (options.deferRecordRendering && node) {
       const quote = quotationRange(node, value, cursor - 1);
@@ -669,11 +799,15 @@ function recallRecord(node, primary, explanations, options, headers = [], uttera
     }
     return { start, end: cursor - 1, source };
   });
+  if (linkRangeStart !== null) document.linkRangeStart = linkRangeStart;
   const position = options.recordOffsets?.[node.id];
   const requestedOffset = position?.textVersion === textVersion ? position.offset : 0;
   const offset = createPersonTextAccessor(document).boundaries.includes(requestedOffset) ? requestedOffset : 0;
   return { memoryId: node.id, kind: node.kind, textVersion, textOffset: offset, sourceTextLength: document.text.length,
     document, world: { reality: node.reality, worldId: node.world_id, worldFrame: node.world_frame },
+    ...(sourceOrder ? { sourceOrder } : {}),
+    ...(revisionLinks.length ? { revisionLinks } : {}),
+    ...(provenanceLinks.length ? { provenanceLinks } : {}),
     ...(report && { laterReportMemoryId: report.id }),
     ...(neighborIds.length && { contextNeighborMemoryIds: neighborIds }),
     ...(messageLimit !== null && !neighborIds.length && { maximumBodyChars: messageLimit }) };

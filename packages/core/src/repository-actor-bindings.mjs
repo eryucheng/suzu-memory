@@ -1,4 +1,5 @@
 import { normalizedEntityName, entityNameKey, entityNameKeys } from './entity-identity.mjs';
+import { loadMemoryTemporaryActorChecker } from './event-source-contract.mjs';
 import { withParticipantIndexUpdate } from './embedding-invalidation.mjs';
 import { actorEntityId, isPersonEntity, personWorldCompatible, REPORTED_COUNTERPART_INDEX, isNamedParticipantRole } from './person-storage.mjs';
 import { isDisplayLabel } from './person-view.mjs';
@@ -440,7 +441,8 @@ export const actorBindingMethods = {
   },
 
   listMemoryActorEntities(memoryId) {
-    return this.database.prepare(`
+    const id = clean(memoryId);
+    const rows = this.database.prepare(`
       SELECT role.role AS memory_role, role.actor_role, role.actor_key,
              role.is_primary, role.confidence,
              binding.display_name AS actor_display_name,
@@ -459,13 +461,17 @@ export const actorBindingMethods = {
       WHERE role.memory_id = ?
       ORDER BY role.is_primary DESC, role.role ASC,
                entity.canonical_name ASC, entity.id ASC
-    `).all(clean(memoryId)).map(normalizeMemoryActorEntity);
+    `).all(id);
+    if (!rows.length) return [];
+    const isTemporary = loadMemoryTemporaryActorChecker(this.database, rows[0].entity_agent_id, [id]);
+    return rows.filter(row => !isTemporary(id, row.actor_role, row.actor_key)).map(normalizeMemoryActorEntity);
   },
 
   listActorEntityMemories({ agentId, entityId, statuses = ["active"] }) {
     const normalizedStatuses = [...new Set(statuses.map(clean).filter(Boolean))];
     if (!normalizedStatuses.length) return [];
-    return this.database.prepare(`
+    const normalizedAgentId = clean(agentId);
+    const rows = this.database.prepare(`
       SELECT memory.*, role.role AS actor_memory_role,
              role.actor_role AS actor_identity_role,
              role.actor_key AS actor_identity_key,
@@ -483,16 +489,22 @@ export const actorBindingMethods = {
       ORDER BY COALESCE(memory.event_start, memory.known_at, memory.recorded_at) DESC,
                memory.updated_at DESC, role.role ASC
     `).all(
-      clean(agentId),
+      normalizedAgentId,
       clean(entityId),
       ...normalizedStatuses,
-    ).map((row) => ({
-      ...normalizeNode(row),
-      actorMemoryRole: row.actor_memory_role,
-      actorIdentityRole: row.actor_identity_role,
-      actorIdentityKey: row.actor_identity_key,
-      actorIsPrimary: Boolean(row.actor_is_primary),
-      actorConfidence: Number(row.actor_confidence),
-    }));
+    );
+    const isTemporary = rows.length
+      ? loadMemoryTemporaryActorChecker(this.database, normalizedAgentId, rows.map(row => row.id))
+      : null;
+    return rows
+      .filter(row => !isTemporary?.(row.id, row.actor_identity_role, row.actor_identity_key))
+      .map((row) => ({
+        ...normalizeNode(row),
+        actorMemoryRole: row.actor_memory_role,
+        actorIdentityRole: row.actor_identity_role,
+        actorIdentityKey: row.actor_identity_key,
+        actorIsPrimary: Boolean(row.actor_is_primary),
+        actorConfidence: Number(row.actor_confidence),
+      }));
   },
 };

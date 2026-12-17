@@ -44,7 +44,7 @@ export function createExtractionEntityHintReader(repository, agentId) {
     if (!eligibleMemories.has(id)) {
       const activeView = currentView();
       const memory = repository.getMemory(id);
-      if (['topic', 'episode'].includes(memory?.kind)) unavailableSummaries ??= unavailableStructureSummaryIds(repository, agentId);
+      if (['topic', 'episode'].includes(memory?.kind)) unavailableSummaries ??= unavailableStructureSummaryIds(repository, agentId, activeView?.structureMaterials);
       const usable = (memory?.status === 'active' || memory?.state_family === 'relationship' && isCurrentDisputeAnchor(memory))
         && memory.kind !== 'utterance' && memory.layer !== 'provisional' && !memory.metadata.provisional
         && !memory.metadata.stateAnalysisDraft && !memory.metadata.eventSourceErased && !unavailableSummaries?.has(id)
@@ -106,7 +106,11 @@ export function createExtractionEntityHintReader(repository, agentId) {
       const [singles, prefixes] = namePrefixes(text);
       matchingIds.set(text, names.all(singles, agentId, prefixes, agentId));
     }
-    const participantsNames = new Set(participants.flatMap(({ name, aliases = [] }) => [name, ...aliases].map(entityLabelKey)));
+    const participantsNames = new Set(
+      participants
+        .filter(participant => !participant?.temporary)
+        .flatMap(({ name, aliases = [] }) => [name, ...aliases].map(entityLabelKey)),
+    );
     const matches = new Map();
     for (const { id } of matchingIds.get(text)) {
       if (!knownEntities.has(id)) knownEntities.set(id, repository.getEntity(agentId, id));

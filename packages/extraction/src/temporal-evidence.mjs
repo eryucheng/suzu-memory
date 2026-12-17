@@ -1,4 +1,4 @@
-import { calendarArgumentFields, dateKeyInTimeZone, instantForLocalClock, isValidCalendarDate, normalizeCalendarRange,
+import { calendarArgumentFields, calendarDateKey, dateKeyInTimeZone, instantForLocalClock, isValidCalendarDate, normalizeCalendarRange,
   resolveCalendarArguments, sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { EXTRACTION_MODEL_SOURCE_REFERENCE } from './evidence-references.mjs';
 
@@ -21,11 +21,13 @@ export const extractionModelCalendarTime = language => ({
 export function resolveExtractionCalendarTime(value, message, timeZone) {
   if (!message) return null;
   const { ref: _ref, spansRange, clock, ...calendar } = value;
-  const anchor = sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata })
-    ? dateKeyInTimeZone(message.timestamp, timeZone) : '';
+  const known = sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata });
+  const anchor = known ? calendarDateKey(message.timestamp, timeZone) : '';
   if (clock === 'now' && Object.keys(calendar).length === 0) {
-    const start = anchor && zonedInstant(message.timestamp);
-    return start ? { date: anchor, start, sourceRef: message.memoryRef } : null;
+    if (!known || !anchor) return null;
+    const start = zonedInstant(message.timestamp);
+    if (start) return { date: anchor, start, sourceRef: message.memoryRef };
+    return isValidCalendarDate(message.timestamp) ? { date: anchor, sourceRef: message.memoryRef } : null;
   }
   const range = resolveCalendarArguments(anchor, calendar, { compact: true });
   if (!range) return null;
@@ -92,15 +94,15 @@ export function sourcedExtractionTime(value, timeZone, { kind, temporalState, so
   if (kind !== 'event' || !['historical', 'completed'].includes(temporalState) || !readMessage) return time;
   const startDate = time.range?.startDate || time.date || dateKeyInTimeZone(time.start, timeZone);
   if (!startDate || !sourceRefs.length) return time;
-  let latestEvidence = -Infinity;
+  let latestEvidenceDay = '';
   for (const ref of sourceRefs) {
     const source = readMessage(ref);
     if (!source || !sourceCalendarTimeKnown({ ...source, metadata: source.sourceMetadata ?? source.metadata })) return time;
-    const knownAt = Date.parse(source.knownAt || source.occurredAt || source.timestamp);
-    if (!Number.isFinite(knownAt)) return time;
-    latestEvidence = Math.max(latestEvidence, knownAt);
+    const day = calendarDateKey(source.knownAt || source.occurredAt || source.timestamp, timeZone);
+    if (!day) return time;
+    if (!latestEvidenceDay || day > latestEvidenceDay) latestEvidenceDay = day;
   }
-  if (startDate <= dateKeyInTimeZone(latestEvidence, timeZone)) return time;
+  if (startDate <= latestEvidenceDay) return time;
   if (temporalState === 'completed') {
     return {
       ...(time.range ? { expectedTimeRange: time.range } : { expectedDate: startDate }),

@@ -1,6 +1,8 @@
 import { lexicalCoverage, lexicalScore, prepareLexicalQuery } from "./query.mjs";
 import { utteranceStatements } from './query-text.mjs';
-import { buildMemorySearchDocument, expectedCalendarDate, expectedCalendarRange, isProvisionalMemory, memoryIdentitySearchLabels } from '@suzu-memory/core';
+import { buildMemorySearchDocument, expectedCalendarDate, expectedCalendarRange, isProvisionalMemory,
+  memoryIdentitySearchLabels } from '@suzu-memory/core';
+import { compareCandidateRank } from "./candidate-selection.mjs";
 import { naturalDecayAdjustment } from "./natural-decay.mjs";
 
 function clean(value) {
@@ -244,7 +246,7 @@ export function buildOrdinarySeedCandidates({
     const accessibility = accessibilityAdjustments.get(node.id) || null;
     const accessibilityAdjustment = Number(accessibility?.scoreAdjustment || 0);
     const naturalDecay = naturalDecayAdjustment(
-      node, now, naturalDecayPolicy, relevance, naturalDecaySpecificityByMemory.get(node.id),
+      node, now, naturalDecayPolicy, relevance, naturalDecaySpecificityByMemory.get(node.id), options.timeZone,
     );
     const naturalDecayScore = naturalDecay?.scoreAdjustment ?? 0;
     const recallReactivation = recallReactivationAdjustments.get(node.id) || null;
@@ -283,11 +285,8 @@ export function buildOrdinarySeedCandidates({
       ]),
     });
   }
-  return values.filter(item => includeWeakLexical || item.admission !== 'convergence-only').sort((left, right) => (
-    right.score - left.score
-    || right.node.importance - left.node.importance
-    || Date.parse(right.node.recorded_at || "") - Date.parse(left.node.recorded_at || "")
-  ));
+  return values.filter(item => includeWeakLexical || item.admission !== 'convergence-only')
+    .sort(compareCandidateRank);
 }
 
 export function seedRoutingAudit({
@@ -359,7 +358,7 @@ export function seedRoutingAudit({
       naturalDecay: candidate.naturalDecay ? {
         value: Number(candidate.naturalDecay.value),
         retention: Number(candidate.naturalDecay.retention),
-        ageDays: Number(candidate.naturalDecay.ageDays),
+        ageDays: candidate.naturalDecay.ageDays == null ? null : Number(candidate.naturalDecay.ageDays),
         referenceTime: candidate.naturalDecay.referenceTime,
         timeBasis: candidate.naturalDecay.timeBasis,
         model: candidate.naturalDecay.model,

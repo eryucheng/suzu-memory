@@ -1,7 +1,8 @@
 import { selectConvergedSeeds, followMemoryChain, createRevisionEvidenceFilter } from './memory-chain.mjs';
 import { applyRawEvidencePolicy, fuseCandidateLanes, isRawEvidenceMemory, normalizedEvidenceLimit } from './candidate-selection.mjs';
 import { selectRankedContext } from './ranked-context.mjs';
-import { isProvisionalMemory, isStructuredStateMemory, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT } from '@suzu-memory/core';
+import { compareEventSourceCoordinates, eventSourceCoordinate, isProvisionalMemory, isStructuredStateMemory,
+  reportedStateEvidenceAvailable, sourceCalendarTimeKnown, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT } from '@suzu-memory/core';
 import { readRelationContext } from './relation-context.mjs';
 import { createEvidencePacker, EVIDENCE_FOLD_WINDOW } from './evidence-folding.mjs';
 
@@ -15,14 +16,59 @@ function parseJson(value, fallback = {}) {
   }
 }
 
-function utteranceTimestamp(node) {
-  const value = Date.parse(node?.event_start || node?.recorded_at || '');
-  return Number.isFinite(value) ? value : 0;
+function utteranceCalendarKey(node) {
+  if (!sourceCalendarTimeKnown(node)) return null;
+  if (node?.event_start) {
+    const value = Date.parse(node.event_start);
+    if (Number.isFinite(value)) return { kind: 'instant', value };
+  }
+  if (node?.event_date) return { kind: 'date', value: String(node.event_date) };
+  if (node?.recorded_at) {
+    const value = Date.parse(node.recorded_at);
+    if (Number.isFinite(value)) return { kind: 'instant', value };
+  }
+  return null;
 }
 
-function compareUtteranceAsc(left, right) {
-  return utteranceTimestamp(left) - utteranceTimestamp(right)
+function compareUtteranceOrder(left, right, coordsById) {
+  const leftKey = utteranceCalendarKey(left);
+  const rightKey = utteranceCalendarKey(right);
+  if (leftKey && rightKey) {
+    if (leftKey.kind === 'instant' && rightKey.kind === 'instant' && leftKey.value !== rightKey.value) {
+      return leftKey.value - rightKey.value;
+    }
+    const leftDate = leftKey.kind === 'date' ? leftKey.value : new Date(leftKey.value).toISOString().slice(0, 10);
+    const rightDate = rightKey.kind === 'date' ? rightKey.value : new Date(rightKey.value).toISOString().slice(0, 10);
+    if (leftDate !== rightDate) return leftDate.localeCompare(rightDate);
+  } else {
+    const compared = compareEventSourceCoordinates(coordsById?.get(left.id), coordsById?.get(right.id));
+    if (compared) return compared;
+  }
+  return 0;
+}
+
+function compareUtteranceAsc(left, right, coordsById) {
+  return compareUtteranceOrder(left, right, coordsById)
     || String(left.id).localeCompare(String(right.id));
+}
+
+function loadUtteranceSourceCoordinates(database, agentId, nodes) {
+  const coordsById = new Map();
+  const timelessIds = [...new Set(nodes.filter(node => !sourceCalendarTimeKnown(node)).map(node => node.id))];
+  if (!timelessIds.length) return coordsById;
+  const rows = database.prepare(`
+    SELECT link.memory_id, source.metadata_json
+    FROM memory_sources AS link
+    JOIN source_records AS source ON source.id = link.source_id AND source.agent_id = ? AND source.lifecycle = 'active'
+    WHERE link.memory_id IN (SELECT value FROM json_each(?)) AND ${reportedStateEvidenceAvailable('link')}
+    ORDER BY link.memory_id ASC, link.source_id ASC
+  `).all(agentId, JSON.stringify(timelessIds));
+  for (const row of rows) {
+    if (coordsById.has(row.memory_id)) continue;
+    const coord = eventSourceCoordinate({ metadata: parseJson(row.metadata_json, {}) });
+    if (coord) coordsById.set(row.memory_id, coord);
+  }
+  return coordsById;
 }
 
 function normalizeNeighborRow(row) {
@@ -85,6 +131,12 @@ function resolveUtteranceContextNeighbors(database, agentId, nodes, {
     }
   }
 
+  const allNeighborNodes = [...byTarget.values()].flatMap(group => [
+    ...[...group.before.values()].map(entry => entry.node),
+    ...[...group.after.values()].map(entry => entry.node),
+  ]);
+  const coordsById = loadUtteranceSourceCoordinates(database, agentId, allNeighborNodes);
+
   const shownIds = new Set(nodes.map(node => node.id));
   for (const node of targets) {
     const grouped = byTarget.get(node.id);
@@ -102,25 +154,25 @@ function resolveUtteranceContextNeighbors(database, agentId, nodes, {
     const before = [...grouped.before.values()]
       .filter(entry => canAttach(entry.node))
       .sort((left, right) => (
-        utteranceTimestamp(right.node) - utteranceTimestamp(left.node)
+        compareUtteranceOrder(right.node, left.node, coordsById)
         || right.edgeWeight - left.edgeWeight
         || String(left.node.id).localeCompare(String(right.node.id))
       ))
       .slice(0, MAX_UTTERANCE_NEIGHBORS_PER_DIRECTION)
       .map(entry => entry.node)
-      .sort(compareUtteranceAsc);
+      .sort((left, right) => compareUtteranceAsc(left, right, coordsById));
     for (const neighbor of before) shownIds.add(neighbor.id);
 
     const after = [...grouped.after.values()]
       .filter(entry => canAttach(entry.node))
       .sort((left, right) => (
-        utteranceTimestamp(left.node) - utteranceTimestamp(right.node)
+        compareUtteranceOrder(left.node, right.node, coordsById)
         || right.edgeWeight - left.edgeWeight
         || String(left.node.id).localeCompare(String(right.node.id))
       ))
       .slice(0, MAX_UTTERANCE_NEIGHBORS_PER_DIRECTION)
       .map(entry => entry.node)
-      .sort(compareUtteranceAsc);
+      .sort((left, right) => compareUtteranceAsc(left, right, coordsById));
     for (const neighbor of after) shownIds.add(neighbor.id);
 
     if (before.length || after.length) {
@@ -160,7 +212,7 @@ function resolveSelectedEpisodeParents(database, agentId, nodes) {
 }
 
 /** All searches use the same evidence selection, including anchored follow-ups. */
-export function selectRetrievalContext({ database, repository, agentId, primaryCandidate, candidates,
+export function selectRetrievalContext({ database, repository, reader, structureMaterials, agentId, primaryCandidate, candidates,
   convergenceCandidates, overflowDistilledCandidates = [], traversalCandidates, graphMemoryIds, eligibleMemoryIds, plasticityPolicy, preparedQuery, scoreLexical,
   embeddingVectors, stateView, preferredMemoryId, disputes, nodeById, eligibleSourceIds, allowsSource, cutoffDate, calendarWindow,
   requestedPeople, speakerEntity, actorNames, options }) {
@@ -176,7 +228,7 @@ export function selectRetrievalContext({ database, repository, agentId, primaryC
       return quote?.kind === 'utterance' && quote.world_id === anchor.world_id ? quote : null;
     } : null;
   const discovered = graphPrimary
-    ? followMemoryChain({ database, agentId, primary: graphPrimary.node,
+    ? followMemoryChain({ database, agentId, reader, primary: graphPrimary.node,
       seedCandidates: seeds.candidates, eligibleMemoryIds: graphMemoryIds, revisionEvidenceAvailable,
       readAnchorQuotation, plasticityPolicy, options })
     : { nodes: [], paths: [], candidates: [], activation: null };
@@ -227,15 +279,15 @@ export function selectRetrievalContext({ database, repository, agentId, primaryC
       protectedIds.add(id);
       protectedIds.add(revision.node.id);
     }
-    const pack = createEvidencePacker({ repository, database, agentId, eligibleMemoryIds, allowsSource,
+    const pack = createEvidencePacker({ repository, database, structureMaterials, agentId, eligibleMemoryIds, allowsSource,
       relationsFor, protectedIds, maximum, requestedPeople, speakerEntity, actorNames, preparedQuery });
-    ({ nodes, folded } = pack(selection.nodes));
-    if (folded.length && selection.nodes.length === maximum && maximum < EVIDENCE_FOLD_WINDOW) {
-      const extended = selection.rankUntil(EVIDENCE_FOLD_WINDOW);
-      ({ nodes, folded } = pack(extended.nodes));
-      if (folded.length) audit = extended.audit;
-    }
+    let extended;
+    ({ nodes, folded } = pack(selection.nodes, () => {
+      extended = selection.rankUntil(EVIDENCE_FOLD_WINDOW);
+      return extended.nodes;
+    }));
     if (folded.length) {
+      if (extended) audit = extended.audit;
       const packedIds = new Set([...nodes.map(node => node.id), ...folded.map(({ node }) => node.id)]);
       audit = { ...audit, selectedRecordCount: nodes.length,
         ...(audit.slotQuota && {
@@ -269,6 +321,7 @@ export function selectRetrievalContext({ database, repository, agentId, primaryC
     : undefined;
   return { nodes, paths: discovered.paths.filter(path => selected.has(path.memoryId)),
     relations: relationsFor(material),
+    revisionEvidenceAvailable,
     scopedExceptionIds, episodeParentByChildId, utteranceContextNeighborsById,
     activation: discovered.activation, selection: audit, seeds,
     ...(folded.length && {

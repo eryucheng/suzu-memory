@@ -1,7 +1,9 @@
-import { dateKeyInTimeZone, isProvisionalMemory as isProvisionalNode, isStructuredStateMemory, MEMORY_EXPLANATORY_RELATIONS,
-  memoryWorldsCompatible, reportedStateEvidenceAvailable, STRUCTURE_ASSOCIATION_PROVENANCE, MEMORY_DISPUTE_PROVENANCE } from '@suzu-memory/core';
+import { calendarDateKey, isProvisionalMemory as isProvisionalNode, isStructuredStateMemory, MEMORY_EXPLANATORY_RELATIONS,
+  memoryWorldsCompatible, reportedStateEvidenceAvailable, sourceCalendarTimeKnown,
+  STRUCTURE_ASSOCIATION_PROVENANCE, MEMORY_DISPUTE_PROVENANCE } from '@suzu-memory/core';
 import { appliedPlasticityAudit, edgeRelationUtilityAdjustment } from './plasticity-ranking.mjs';
 import { normalizedEvidenceLimit } from './candidate-selection.mjs';
+import { createNodeReader } from './node-reader.mjs';
 import { APPLIED_RELATION_JOIN, minimumRelationStrength } from './relation-context.mjs';
 const parseJson = (value, fallback = {}) => { try { return JSON.parse(value); } catch { return fallback; } };
 const RELATION_UTILITY_BY_VIEW = Object.freeze({
@@ -137,10 +139,10 @@ function nodeAllowedForTraversal(node) {
 
 const MAXIMUM_REVISION_DEPTH = 4;
 const REVISION_PATH_RELATIONS = new Set(['corrects', 'supersedes', 'same_thread']);
-const knowledgeTime = node => node.known_at || node.recorded_at || '';
+const knowledgeTime = node => (sourceCalendarTimeKnown(node) ? node.known_at || node.recorded_at || '' : '');
 
 export function createRevisionEvidenceFilter({ database, agentId, eligibleSourceIds, cutoffDate, timeZone }) {
-  const source = database.prepare(`SELECT known_at, occurred_at FROM source_records
+  const source = database.prepare(`SELECT known_at, occurred_at, metadata_json FROM source_records
     WHERE agent_id = ? AND id = ? AND lifecycle = 'active'`);
   const sources = new Map();
   return edge => {
@@ -150,8 +152,14 @@ export function createRevisionEvidenceFilter({ database, agentId, eligibleSource
       if (eligibleSourceIds && !eligibleSourceIds.has(id)) return false;
       if (!sources.has(id)) {
         const row = source.get(agentId, id);
-        const date = cutoffDate && row && dateKeyInTimeZone(row.known_at || row.occurred_at, timeZone);
-        sources.set(id, Boolean(row && (!cutoffDate || date && date <= cutoffDate)));
+        if (!row) {
+          sources.set(id, false);
+        } else if (!cutoffDate || !sourceCalendarTimeKnown({ metadata: parseJson(row.metadata_json, {}) })) {
+          sources.set(id, true);
+        } else {
+          const date = calendarDateKey(row.known_at || row.occurred_at, timeZone);
+          sources.set(id, Boolean(date && date <= cutoffDate));
+        }
       }
       return sources.get(id);
     });
@@ -201,7 +209,7 @@ function findMemoryRevisions({ database, agentId, roots, readNode, revisionEvide
           || edgeTraversalStrength(edge, 'associative') < minimumStrength) continue;
         // A thread can carry the search forward. A thread step alone supplies
         // no evidence that the newer record revises an older one.
-        if (!edge.revises && knowledgeTime(next) < knowledgeTime(node)) continue;
+        if (!edge.revises && knowledgeTime(node) && knowledgeTime(next) && knowledgeTime(next) < knowledgeTime(node)) continue;
         const alreadyOnPath = path.some(step => step.traversalFromMemoryId === next.id) || next.id === seed.id;
         if (alreadyOnPath) continue;
         const nextPath = [...path, { edgeId: edge.id, relation: edge.relation,
@@ -227,6 +235,7 @@ function findMemoryRevisions({ database, agentId, roots, readNode, revisionEvide
 export function followMemoryChain({
   database,
   agentId,
+  reader = createNodeReader(database, agentId),
   primary,
   seedCandidates = [],
   eligibleMemoryIds = null,
@@ -261,10 +270,6 @@ export function followMemoryChain({
     ORDER BY edge.weight DESC, edge.updated_at DESC${edgeLimit}
   `);
   const outgoing = prepareEdges('from_memory_id'), incoming = prepareEdges('to_memory_id');
-  const nodeQuery = database.prepare(`
-    SELECT * FROM memory_nodes
-    WHERE agent_id = ? AND id = ? AND status <> 'deleted'
-  `);
   const maximumDepth = Math.max(1, Number(options.maximumChainDepth));
   const maximumNodes = Math.max(1, Number(options.maximumConvergenceCandidates));
   const minimumScore = Math.max(0, Number(options.minimumChainPathScore));
@@ -287,15 +292,12 @@ export function followMemoryChain({
     contributions.get(seed.id).set(seed.seedId, seed);
     if (!isProvisionalNode(seed.node) && seed.node.kind !== 'utterance') queue.push(seed);
   }
-  const traversalCache = new Map(), nodeCache = new Map();
+  const traversalCache = new Map(), lookedUp = new Set();
   const readNode = id => {
     if (eligibleMemoryIds && !eligibleMemoryIds.has(id)) return null;
-    if (!nodeCache.has(id)) {
-      const row = nodeQuery.get(agentId, id);
-      nodeCache.set(id, row ? { ...row, confidence: Number(row.confidence),
-        importance: Number(row.importance), metadata: parseJson(row.metadata_json, {}) } : null);
-    }
-    return nodeCache.get(id);
+    lookedUp.add(id);
+    const node = reader.get(id);
+    return node?.status === 'deleted' ? null : node;
   };
   let processedStates = 0;
   while (queue.length && processedStates < maximumWork) {
@@ -306,17 +308,18 @@ export function followMemoryChain({
     let view = traversalCache.get(current.id);
     if (!view) {
       const parameters = useLearnedUtility ? [relationView, agentId, current.id] : [agentId, current.id];
-      const traversable = [
+      const edges = [
         ...outgoing.all(...parameters),
         ...incoming.all(...parameters),
       ].filter((edge) => (relationUtility(edge.relation, relationView) > 0
         && revisionEvidenceAvailable(edge)
         && (!Object.hasOwn(MEMORY_EXPLANATORY_RELATIONS, edge.relation) || ['pending', 'accepted'].includes(edge.relation_review_state)))
-        || (edge.relation === 'supported_by' && edge.from_memory_id === current.id))
+        || (edge.relation === 'supported_by' && edge.from_memory_id === current.id));
+      const neighbor = edge => edge.from_memory_id === current.id ? edge.to_memory_id : edge.from_memory_id;
+      eligibleMemoryIds?.prefetch?.(edges.map(neighbor));
+      const traversable = edges
         .map((edge) => {
-          const neighborId = edge.from_memory_id === current.id
-            ? edge.to_memory_id
-            : edge.from_memory_id;
+          const neighborId = neighbor(edge);
           const node = readNode(neighborId) || (edge.relation === 'supported_by' && anchorIds?.has(current.id)
             ? readAnchorQuotation(neighborId, current.node) : null);
           if (!nodeAllowedForTraversal(node)) return null;
@@ -436,11 +439,12 @@ export function followMemoryChain({
       || right.node.importance - left.node.importance
     ));
   const values = [...selectedSeeds, ...related].sort((left, right) => right.activation - left.activation).slice(0, maximumNodes);
-  const nodeLookupCount = nodeCache.size;
+  const nodeLookupCount = lookedUp.size;
   const roots = [...new Map([...seedValues, ...values].map(value => [value.id, value])).values()];
   const revisions = findMemoryRevisions({ database, agentId, roots, readNode, revisionEvidenceAvailable, maximumWork,
     excludedMemoryIds: new Set(Array.isArray(options.excludedMemoryIds) ? options.excludedMemoryIds : []),
     minimumStrength: minimumContribution });
+  reader.hydrate([...values, ...revisions.values()].map(value => value.node));
 
   return {
     revisions,
@@ -510,12 +514,12 @@ export function selectConvergedSeeds({
       AND (edge.from_memory_id IN (SELECT value FROM seed_ids) OR edge.to_memory_id IN (SELECT value FROM seed_ids))
       AND (edge.relation NOT IN (${explanations.map(() => '?').join(',')})
         OR (proposal.review_state IN ('pending','accepted') AND edge.weight * edge.confidence >= ?))
-  `).all(JSON.stringify(ids), agentId, ...CONVERGENCE_RELATIONS, ...explanations, minimumRelationStrength(options)).filter((edge) => (
-    revisionEvidenceAvailable(edge) && (!eligibleMemoryIds
-      || (eligibleMemoryIds.has(edge.from_memory_id) && eligibleMemoryIds.has(edge.to_memory_id)))
-  ));
+  `).all(JSON.stringify(ids), agentId, ...CONVERGENCE_RELATIONS, ...explanations, minimumRelationStrength(options))
+    .filter(edge => revisionEvidenceAvailable(edge));
+  eligibleMemoryIds?.prefetch?.(edges.flatMap(edge => [edge.from_memory_id, edge.to_memory_id]));
   const neighbors = new Map(ids.map((id) => [id, new Map()]));
   for (const edge of edges) {
+    if (eligibleMemoryIds && (!eligibleMemoryIds.has(edge.from_memory_id) || !eligibleMemoryIds.has(edge.to_memory_id))) continue;
     if (neighbors.has(edge.from_memory_id)) {
       neighbors.get(edge.from_memory_id).set(edge.to_memory_id, edge);
     }

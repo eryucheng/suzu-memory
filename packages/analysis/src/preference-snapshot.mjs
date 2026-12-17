@@ -1,7 +1,7 @@
 import { commonMemoryWorld, evidenceSourceSpaceKind, evidenceSourceSpeakerIdentity, extractedMemoryWorld, isCurrentEvidenceSource,
   memoryWorldScope, memoryWorldsCompatible, preferenceEvidenceContext } from '@suzu-memory/core';
 import { stateAnalysisBudgetError } from "./request-budget.mjs";
-import { analysisEvidenceOutputLanguage, SOURCE_RECORD_OUTPUT_LANGUAGE, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
+import { analysisEvidenceOutputLanguage, SOURCE_RECORD_ORDER, SOURCE_RECORD_OUTPUT_LANGUAGE, STATE_ANALYSIS_TIME_ZONE } from './source-material.mjs';
 import { DEFAULT_MEMORY_TIME_ZONE, DIRECT_INGESTION_MEMORY_KINDS, executionEventSourceView, modelCalendarFields } from "@suzu-memory/core";
 
 export { currentPreferenceBehavior, preferenceEvidenceContext, preferenceObservationProof } from '@suzu-memory/core';
@@ -195,6 +195,7 @@ export function buildPreferenceEvidenceSnapshot({
         const spaceKind = evidenceSourceSpaceKind(source);
         sourceRecords.set(source.id, {
           [SOURCE_RECORD_OUTPUT_LANGUAGE]: analysisEvidenceOutputLanguage(source),
+          [SOURCE_RECORD_ORDER]: source,
           id: source.id,
           sourceKind: source.source_kind,
           ...modelCalendarFields(source, ['occurredAt', 'knownAt', 'recordedAt']),

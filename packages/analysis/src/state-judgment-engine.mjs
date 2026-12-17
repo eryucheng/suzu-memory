@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ROOT_STATE_SCOPE_KEY, executionEventSourceView, isCurrentEvidenceSource, isReportedStateActionAllowedForFamily,
+import { aggregateComparableSourceOrder, compareSourceOrders, ROOT_STATE_SCOPE_KEY, executionEventSourceView,
+  isCurrentEvidenceSource, isReportedStateActionAllowedForFamily,
   isRepeatedReportedStateClosure, readReportedStateDraft, withdrawnReportedPreferenceSources,
   isCurrentDisputeAnchor, memoryWorldsCompatible, preferenceInferenceWasWithdrawn, proposePreferenceState,
   currentEstablishedPreference, reconcilePreferenceEstablishedPromotion,
-  isPreferenceBehaviorObservation, modelCalendarFields, relationshipComparisonVersion } from '@suzu-memory/core';
+  isPreferenceBehaviorObservation, modelCalendarFields, relationshipComparisonVersion,
+  sourceCalendarTimeKnown } from '@suzu-memory/core';
 import { preferenceProofCounts, satisfiesPreferenceProof } from './preference-proof.mjs';
 import { currentPreferenceBehavior, preferenceObservationProof } from './preference-snapshot.mjs';
 import { STATE_FAMILY_POLICY, stateJudgmentLayer, hasKnownRelationshipType } from './state-family-policy.mjs';
@@ -368,15 +370,19 @@ export function formReportedState(repository, request, snapshot, judgment, match
     return result('event-goal-target-not-matched');
   }
   const byMemory = new Map(record.observations.map(item => [item.memory_id, item]));
+  const calendarOrderKey = memoryId => {
+    const observation = byMemory.get(memoryId);
+    return observation?.payload?.sourceTimeKnown === false ? '' : (observation?.observed_at || '');
+  };
   const candidates = judgment.observations.filter(row => byMemory.get(row.memoryId)?.qualification === 'qualified'
     && reportable(family, row, current, match.relationship))
-    .sort((a, b) => byMemory.get(b.memoryId).observed_at.localeCompare(byMemory.get(a.memoryId).observed_at));
+    .sort((a, b) => calendarOrderKey(b.memoryId).localeCompare(calendarOrderKey(a.memoryId)));
   if (!candidates.length) return result(judgment.match.reasonCode === 'model-returned-no-observations'
     ? judgment.match.reasonCode : 'no-qualified-direct-state-evidence');
   const actions = new Map();
   let latest;
   for (const item of candidates) {
-    const time = byMemory.get(item.memoryId).observed_at;
+    const time = calendarOrderKey(item.memoryId);
     if (actions.size && time !== latest) break;
     const action = reportedAction(family, item, match, current ? linkToCurrent(item, judgment, match) : null, scopeKey, snapshot.target);
     if (!action || (eventFollowUp && !['complete', 'cancel'].includes(action))) continue;
@@ -389,6 +395,16 @@ export function formReportedState(repository, request, snapshot, judgment, match
   if (!row) return result('conflicting-state-evidence');
   let action = actions.get(row.memoryId);
   const selected = byMemory.get(row.memoryId);
+  if (current && action === 'supersede' && !sourceCalendarTimeKnown(current) && selected.payload?.sourceTimeKnown === false) {
+    const currentOrder = aggregateComparableSourceOrder(repository.listMemorySources(current.id));
+    const incomingOrder = aggregateComparableSourceOrder(selected.sourceIds.map(id => repository.getSource(id)).filter(Boolean));
+    const currentLink = linkToCurrent(row, judgment, match);
+    const hasExplicitRevision = currentLink?.relation === 'replaces'
+      || ['update', 'clarify', 'widen', 'narrow', 'end', 'complete', 'cancel', 'interrupt', 'correct_attribution'].includes(row.change);
+    if (compareSourceOrders(currentOrder, incomingOrder) === 'conflict' && !hasExplicitRevision) {
+      action = 'dispute';
+    }
+  }
   if (action === 'dispute' && repository.hasReportedDisputeForSources(request.agent_id, current.id, selected.sourceIds)) {
     return result('reported-dispute-already-recorded');
   }

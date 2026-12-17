@@ -1,4 +1,5 @@
 import { entityLabelKey, entityLabelOccurs, entityNameKey } from './entity-identity.mjs';
+import { eventSourceOf, isActorTemporaryForEventSources } from './event-source-contract.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { isCurrentEvidenceSource } from './memory-input.mjs';
 import { expandPersonFacts, personRoleCode, personRoleLabels } from './person-facts.mjs';
@@ -82,13 +83,18 @@ export function listObservedPersonNames(repository, agentId, entities, {
   );
   let linkedMemoriesQuery = null;
   const linkedMemories = () => linkedMemoriesQuery ||= repository.database.prepare(`
-    SELECT DISTINCT memory.id, (memory.kind = 'utterance') AS is_utterance
+    SELECT memory.id, (memory.kind = 'utterance') AS is_utterance,
+      MAX(ref.direct) AS has_direct,
+      json_group_array(CASE WHEN ref.direct = 0 THEN json_array(ref.actor_role, ref.actor_key) END) AS actor_refs
     FROM (
-      SELECT span.memory_id FROM memory_person_spans span WHERE span.agent_id=? AND span.entity_id=?
+      SELECT span.memory_id, 1 AS direct, '' AS actor_role, '' AS actor_key
+      FROM memory_person_spans span WHERE span.agent_id=? AND span.entity_id=?
       UNION
-      SELECT link.memory_id FROM memory_entities link WHERE link.entity_id=?
+      SELECT link.memory_id, 1 AS direct, '' AS actor_role, '' AS actor_key
+      FROM memory_entities link WHERE link.entity_id=?
       UNION
-      SELECT role.memory_id FROM actor_entity_bindings binding
+      SELECT role.memory_id, 0 AS direct, role.actor_role, role.actor_key
+      FROM actor_entity_bindings binding
       JOIN memory_actor_roles role ON role.agent_id=binding.agent_id
         AND role.actor_role=binding.actor_role AND role.actor_key=binding.actor_key
       WHERE binding.agent_id=? AND binding.entity_id=?
@@ -96,6 +102,7 @@ export function listObservedPersonNames(repository, agentId, entities, {
     JOIN memory_nodes memory ON memory.id=ref.memory_id
     WHERE memory.agent_id=? AND memory.status='active' AND memory.layer<>'provisional'
       ${includeUtterances ? '' : "AND memory.kind<>'utterance'"}
+    GROUP BY memory.id
     ORDER BY is_utterance ASC, memory.id ASC
   `);
   return entities.flatMap(entity => {
@@ -133,7 +140,7 @@ export function listObservedPersonNames(repository, agentId, entities, {
     }
     if (requireSourceLiteral && remaining.size && !isHostPersonEntity(repository, agentId, entity)) {
       const allLabelEntries = labels.map(label => ({ key: entityNameKey(label), labelKey: entityLabelKey(label) }));
-      for (const { id: memoryId } of linkedMemories().iterate(agentId, entity.id, entity.id, agentId, entity.id, agentId)) {
+      for (const { id: memoryId, has_direct: hasDirect, actor_refs: actorRefsJson } of linkedMemories().iterate(agentId, entity.id, entity.id, agentId, entity.id, agentId)) {
         const memory = repository.getMemory(memoryId);
         if (!memory || !canWitnessObservedName(repository, memory)
           || world && !personWorldCompatible(world, memory)
@@ -144,6 +151,12 @@ export function listObservedPersonNames(repository, agentId, entities, {
           && (at == null || Date.parse(source.known_at || source.occurred_at || source.recorded_at) <= at)
           && repository.isCurrentReviewSource(agentId, source.id));
         if (!activeSources.length) continue;
+        if (!hasDirect) {
+          const eventSources = [eventSourceOf(memory), ...activeSources.map(eventSourceOf)].filter(Boolean);
+          const actorRefs = JSON.parse(actorRefsJson).filter(Boolean);
+          if (actorRefs.length && actorRefs.every(([actorRole, actorKey]) =>
+            isActorTemporaryForEventSources(eventSources, actorRole, actorKey))) continue;
+        }
         const sourceTextKeys = activeSources.map(source => entityLabelKey(source.content));
         const sourceMatchedKeys = new Set();
         for (const { key, labelKey } of allLabelEntries) {

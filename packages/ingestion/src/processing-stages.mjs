@@ -13,7 +13,8 @@ import {
 } from "@suzu-memory/extraction";
 import { ensureCompanionRelationshipStructure, locateCausalExcerpt, prepareModelRequest,
   currentEventSourceExecution, eventSourceMaterial,
-  assertEventSourceExecutionCurrent, executionEventSourceView } from "@suzu-memory/core";
+  assertEventSourceExecutionCurrent, executionEventSourceView,
+  sourceCalendarTimeKnown, sourceCalendarTimePrecision, UNKNOWN_CALENDAR_TIME } from "@suzu-memory/core";
 import { runImmediateMemoryMaintenance } from "@suzu-memory/maintenance";
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 
@@ -72,16 +73,19 @@ export function companionMessageFromEvent(event, identity, index) {
     : {};
   const eventId = clean(event.id || event.eventId);
   const externalId = clean(event.external_id || event.eventId || event.id);
-  const occurredAt = clean(event.occurred_at || event.occurredAt);
-  const knownAt = clean(event.known_at || event.knownAt || occurredAt);
+  const rawOccurredAt = clean(event.occurred_at || event.occurredAt);
+  const rawKnownAt = clean(event.known_at || event.knownAt || rawOccurredAt);
   const eventType = clean(event.event_type || event.eventType);
   const worldId = clean(event.world_id || event.world?.id);
   const worldFrame = clean(event.world_frame || event.world?.frame);
-  // Some imported corpora have a stable internal order but no truthful source
-  // timestamp. Keep occurredAt for storage/order while never presenting that
-  // synthetic value to the extraction model as an asserted real-world date.
-  const sourceTimeKnown = eventMetadata.sourceTimeKnown !== false
-    && eventMetadata.timelineOrder !== "synthetic-only";
+  // Preserve three-state source calendar provenance (none, date, timestamp)
+  // without exposing synthetic ordering values to extraction as real dates.
+  const sourceTimeKnown = sourceCalendarTimeKnown({ occurred_at: rawOccurredAt, metadata: eventMetadata });
+  const sourceTimePrecision = sourceCalendarTimePrecision({
+    occurred_at: rawOccurredAt, known_at: rawKnownAt, metadata: eventMetadata,
+  });
+  const occurredAt = !sourceTimeKnown || rawOccurredAt === UNKNOWN_CALENDAR_TIME ? null : rawOccurredAt;
+  const knownAt = !sourceTimeKnown || rawKnownAt === UNKNOWN_CALENDAR_TIME ? null : rawKnownAt;
   const productSource = eventMetadata.eventSource;
   return {
     id: eventId,
@@ -90,9 +94,11 @@ export function companionMessageFromEvent(event, identity, index) {
     inputEventIds: [eventId],
     sourceUuid: externalId,
     sourceIndex: index,
-    timestamp: sourceTimeKnown ? occurredAt : "unknown",
+    timestamp: sourceTimeKnown ? (occurredAt || UNKNOWN_CALENDAR_TIME) : UNKNOWN_CALENDAR_TIME,
     occurredAt,
     knownAt,
+    sourceTimeKnown,
+    sourceTimePrecision,
     role: companion ? "assistant" : productSource && actorRole !== 'user' ? actorRole : "user",
     speaker: productSource ? productSource.sender.name || productSource.sender.id : actorKey === identity.companionId
       ? identity.companionName
@@ -108,6 +114,7 @@ export function companionMessageFromEvent(event, identity, index) {
       sourceMetadata: source.metadata && typeof source.metadata === "object" ? source.metadata : {},
       eventMetadata,
       sourceTimeKnown,
+      sourceTimePrecision,
     },
     worldId,
     worldFrame,
@@ -345,8 +352,10 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
   let parsedOutput = inspected.output ? { ...inspected.output, memories: valid } : inspected.output;
   if (validationError) {
     const initialRequestId = generation.requestId;
-    const established = new Map(valid.flatMap(memory => memory.entityMentions || []).map(({ ref, kind, name, aliases, evidence }) =>
-      [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote } }) }]));
+    const established = new Map(valid.flatMap(memory => memory.entityMentions || [])
+      .filter(mention => !mention.temporary)
+      .map(({ ref, kind, name, aliases, evidence }) =>
+        [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote } }) }]));
     let repair = { memories: [], recoveredCount: 0, rejected: [], failures: [], returnedCount: 0, generations: [], state: null };
     const candidates = failures.map(({ candidate, index, error }) => {
       const entities = extractionEntityDeclarationsFor([candidate], reviewEntities, established);

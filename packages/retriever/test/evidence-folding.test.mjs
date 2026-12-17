@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { MemoryRepository, openMemoryDatabase, proposeMemoryRelation } from '@suzu-memory/core';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
@@ -224,6 +225,44 @@ test('same-body facts deduplicate matching person spans after Unicode normalizat
   const result = await search('核对联系人名单', { anchorMemoryIds: ['first'],
     options: { language: 'zh', maximumContextMemories: 2 } });
   assert.deepEqual(result.records.map(record => record.memoryId), ['first']);
+});
+
+test('summary folding without SQL functions rechecks nested evidence on each search', async t => {
+  const { repository, source, add, search } = fixture(t);
+  const fact = 'Northstar calibration passed.';
+  const evidence = source('report', fact);
+  add('reading', fact, [evidence]);
+  const children = Array.from({ length: 257 }, (_, i) => `section-${i}`);
+  function summary(id, content, memberIds) {
+    const owner = `owner-${id}`;
+    add(id, content, [], { kind: 'topic', layer: 'semantic', title: id, metadata: { structureProposalId: owner } });
+    repository.recordStructureProposal({ agentId, kind: 'topic', id: owner, proposalHash: owner,
+      title: id, content, memberIds });
+  }
+  repository.transaction(() => {
+    summary('overview', fact + ' The results were archived.', children);
+    for (const id of children) summary(id, 'Archived reading.', ['reference']);
+  });
+  async function compare() {
+    const recall = () => search('Northstar calibration', { anchorMemoryIds: ['overview'], now: new Date(reportedAt) });
+    const expected = await recall();
+    const register = DatabaseSync.prototype.function;
+    try {
+      DatabaseSync.prototype.function = undefined;
+      const actual = await recall();
+      assert.deepEqual(actual.records, expected.records);
+      assert.deepEqual(actual.candidates, expected.candidates);
+      assert.equal(actual.context, expected.context);
+      return actual.records.map(record => record.memoryId);
+    } finally {
+      DatabaseSync.prototype.function = register;
+    }
+  }
+  assert.ok((await compare()).includes('reading'));
+  add('reference', 'Archived measurement.', [evidence]);
+  assert.deepEqual(await compare(), ['overview']);
+  repository.database.prepare("UPDATE memory_nodes SET status='archived' WHERE id=?").run(children.at(-1));
+  assert.ok((await compare()).includes('reading'));
 });
 
 test('an episode displays each folded event range together with its own source message date', async t => {

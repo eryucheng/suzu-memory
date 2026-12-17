@@ -21,10 +21,12 @@ import {
   decodePersonText,
   isMemoryKindAllowedForStateFamily,
   isStatefulMemoryKind,
-  timestampInTimeZone, sourceCalendarTimeKnown, detectTextLanguage,
+  timestampInTimeZone, formatCalendarTimestamp, calendarWeekdayLabel, isValidCalendarDate,
+  sourceCalendarTimeKnown, sourceCalendarTimePrecision, UNKNOWN_CALENDAR_TIME, detectTextLanguage,
 } from "@suzu-memory/core";
-import { collectExtractionActors, extractionParticipantNameKey, resolveExtractionActor, resolveExtractionSpeaker,
-  scanExtractionWireReferences } from './participant-identity.mjs';
+import { collectCandidateSourceParticipantScope, collectExtractionActors, extractionParticipantNameKey,
+  isTemporaryActorEntityId, resolveExtractionActor, resolveExtractionSpeaker,
+  scanExtractionWireReferences, temporaryActorEntityId } from './participant-identity.mjs';
 import { createExtractionPersonModel, anchorExtractionPerson, extractionPersonText } from './person-model.mjs';
 import { extractedTimeFields, extractionModelCalendarTime, sourcedExtractionTime, resolveExtractionCalendarTime } from './temporal-evidence.mjs';
 import { decodeExtractionEvidence, formatExtractionEvidence, hasAdjacentNamesakeCueForQuote, locateEntityEvidence, resolveEntityEvidence,
@@ -202,8 +204,6 @@ export function assignMemoryRefs(messages = [], start = 1) {
   }));
 }
 
-const weekdayLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
 function formatMessages(messages, {
   includeRefs = false,
   language = "unknown",
@@ -218,16 +218,32 @@ function formatMessages(messages, {
     const source = message.eventSource;
     const participant = resolveExtractionSpeaker(message, participants);
     const context = source ? { spaceId: source.spaceId, spaceKind: source.topology?.spaceKind || source.topology?.kind } : null;
-    const localTimestamp = timestampInTimeZone(message.timestamp, timeZone);
-    const weekday = localTimestamp && sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata ?? message.metadata })
-      ? weekdayLabels[new Date(localTimestamp.slice(0, 10) + 'T12:00:00Z').getUTCDay()] : '';
-    const timestamp = localTimestamp || message.timestamp || '';
-    const header = `${includeRefs ? `[${message.memoryRef}] ` : ""}[${timestamp}${weekday ? ` (${weekday})` : ''}] ${
+    const record = { ...message, metadata: message.sourceMetadata ?? message.metadata };
+    const sourceKnown = sourceCalendarTimeKnown(record);
+    const precision = sourceCalendarTimePrecision(record);
+    let timeHeader = UNKNOWN_CALENDAR_TIME;
+    if (sourceKnown && precision !== 'none' && message.timestamp !== UNKNOWN_CALENDAR_TIME) {
+      if (precision === 'date' || isValidCalendarDate(message.timestamp)) {
+        const dateText = clean(message.timestamp || message.occurredAt);
+        const weekday = calendarWeekdayLabel(dateText);
+        timeHeader = weekday ? `${dateText} (${weekday})` : dateText;
+      } else {
+        const localTimestamp = timestampInTimeZone(message.timestamp, timeZone);
+        const weekday = localTimestamp ? calendarWeekdayLabel(localTimestamp.slice(0, 10)) : '';
+        const timestamp = localTimestamp || message.timestamp || '';
+        timeHeader = `${timestamp}${weekday ? ` (${weekday})` : ''}`;
+      }
+    }
+    const formattedKnownAt = sourceKnown && message.knownAt && message.knownAt !== UNKNOWN_CALENDAR_TIME
+      && message.knownAt !== message.occurredAt && (source || precision === 'date')
+      ? formatCalendarTimestamp(message.knownAt, timeZone) || message.knownAt
+      : '';
+    const header = `${includeRefs ? `[${message.memoryRef}] ` : ""}[${timeHeader}] ${
       message.worldFrame ? `[world=${message.worldFrame}:${message.worldId || "primary"}] ` : ""
     }${language === "mixed" && message.sourceLanguage && message.sourceLanguage !== "unknown"
       ? `[source-language=${message.sourceLanguage}] ` : ""
     }${context ? `[${english ? 'Source' : '来源'} ${JSON.stringify(context)}] ` : ""}${personModel.reference(participant, message) || source?.sender.name || roleLabel(message.role, language)}${
-      source && message.knownAt && message.knownAt !== message.occurredAt ? ` [${english ? 'Known at' : '获知时间'}=${timestampInTimeZone(message.knownAt, timeZone) || message.knownAt}]` : ''
+      formattedKnownAt ? ` [${english ? 'Known at' : '获知时间'}=${formattedKnownAt}]` : ''
     }${english ? ': ' : '：'}`;
     if (evidenceReferences) modelLines.push(header + formatExtractionEvidence(String(message.text), message.memoryRef, evidenceReferences));
     return header + message.text;
@@ -376,7 +392,63 @@ function applyDescriptions(properties, notes, language) {
   }
 }
 
-function initialExtractionModelSchema(language, useDefaultPrompt) {
+const TEMPORARY_PARTICIPANT_SYSTEM_RULE = Object.freeze({
+  zh: '人物表中标为「临时参与者」的角色仅在当前情境一次性出场。事件叙述（title、content）中需要提及该角色时直接写其字面名称，不使用 ⟦P*⟧；仅为持久人物、事件主体或世界对象建立记忆，不将临时参与者用作 subject（即使其主动发言或自报姓名）、actors、target 或 entities 中的实体声明。',
+  en: 'People labeled "Temporary participant" in the people table appear only once in this setting. Mention them by literal name in title or content when relevant without using ⟦P*⟧. Keep memory subjects (even when a temporary participant speaks or states their own name), structured actors, targets, and entities declarations for persistent people or non-temporary targets.',
+});
+
+export function temporaryParticipantSystemRule(language) {
+  return language === 'en' ? TEMPORARY_PARTICIPANT_SYSTEM_RULE.en : TEMPORARY_PARTICIPANT_SYSTEM_RULE.zh;
+}
+
+function alignDefaultSystemPromptForTemporaryParticipants(prompt, language) {
+  if (language === 'en') {
+    return prompt
+      .replace(
+        'Use ⟦P1⟧ in title and content for people in the people table, and P1 in structured person fields.',
+        `Use ⟦P1⟧ in title and content for persistent (non-temporary) people in the people table, and P1 in structured person fields. ${TEMPORARY_PARTICIPANT_SYSTEM_RULE.en}`,
+      )
+      .replace(
+        'Declare a person outside the table once per window with an E reference.',
+        'Declare a persistent person outside the table once per window with an E reference.',
+      )
+      .replace(
+        'Use structured person fields or prose person references for people in the people table.',
+        'Use structured person fields or prose person references for persistent people in the people table.',
+      )
+      .replace(
+        "When a speaker states their own name or alias, put the speaker's reference in subject.",
+        "When a persistent speaker states their own name or alias, put the speaker's reference in subject.",
+      )
+      .replace(
+        'In actors list other directly evidenced participants and their roles, or all participants for a shared subject.',
+        'In actors list other directly evidenced persistent participants and their roles, or all persistent participants for a shared subject.',
+      );
+  }
+  return prompt
+    .replace(
+      'title 和 content 用 ⟦P1⟧ 指称 people 表内人物，人物结构字段用 P1。',
+      `title 和 content 用 ⟦P1⟧ 指称 people 表内持久（非临时）人物，人物结构字段用 P1。${TEMPORARY_PARTICIPANT_SYSTEM_RULE.zh}`,
+    )
+    .replace(
+      '表外人物在同一窗口用 E 编号声明一次',
+      '表外持久人物在同一窗口用 E 编号声明一次',
+    )
+    .replace(
+      'people 中的人物通过结构化人物字段或正文人物引用表达',
+      'people 中的持久人物通过结构化人物字段或正文人物引用表达',
+    )
+    .replace(
+      '说话人自报姓名或别名时，subject 填说话人的编号。',
+      '持久说话人自报姓名或别名时，subject 填说话人的编号。',
+    )
+    .replace(
+      'actors 列出主语之外有直接证据的参与者及其角色，共同主体列出各方。',
+      'actors 列出主语之外有直接证据的持久参与者及其角色，共同主体列出持久各方。',
+    );
+}
+
+function initialExtractionModelSchema(language, useDefaultPrompt, hasTemporary = false) {
   const schema = structuredClone(extractionModelSchema(language));
   const { entities, memories } = schema.properties;
   const entity = entities.items.properties;
@@ -390,13 +462,44 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
   item.required = item.required.map(field => field === 'sourceRefs' ? 'evidence' : field);
   const [calendar, date, unknown] = fields.time.anyOf;
   fields.time.anyOf = [calendar, date, unknown];
-  if (!useDefaultPrompt) return schema;
+  if (!useDefaultPrompt) {
+    if (hasTemporary) {
+      entities.description = description('本批可持续指代的持久人物、地点、组织、物品等（不含临时参与者）；同一对象声明一次，记忆用 E 编号引用。',
+        'Persistent people, places, organizations, objects, and other entities that can be referred to again in this batch (excluding temporary participants). Declare each once and refer to it in memories by its E reference.')[language];
+      entity.evidence.description = description('仅新持久人物（person/agent，不含临时参与者）填写：本窗口内出现该人物姓名或称谓的消息编号及原文；其他实体省略。',
+        'For new persistent people (person/agent, excluding temporary participants) only: the message reference in this window containing their name or form of address and its exact wording; omit for other entities.')[language];
+      applyDescriptions(item.properties, {
+        subject: description('本批持久（非临时）人物用 P。其他持久人物及参与行动的动物、组织用已声明的 E。共同主体、世界或未知主体用 {"scope":"shared"|"world"|"unknown","name":""}。不将临时参与者用作主体；状态填写实际持久主体，共同参与的约定属于事件。',
+          'Use P for persistent (non-temporary) people in this batch and a declared E reference for other persistent people or for animals and organizations taking part in the action. Use {"scope":"shared"|"world"|"unknown","name":""} for a shared, world, or unknown subject. Do not use a temporary participant as subject. Use the actual persistent holder for a state and event for a mutual agreement.'),
+        title: description('简短具体的非空标题，用 ⟦P1⟧ 指称 people 表内持久（非临时）人物；提及临时参与者时直接写字面名称。',
+          'A short, specific non-empty title. Refer to persistent (non-temporary) people in the people table as ⟦P1⟧; mention temporary participants by literal name.'),
+        content: description('概括这条记忆记录的事项或事实，people 中的持久（非临时）人物用 ⟦P1⟧ 指称，提及临时参与者时直接写字面名称。',
+          'Summarize the event or fact recorded in this memory directly. Refer to persistent (non-temporary) people in the people table as ⟦P1⟧, and mention temporary participants by literal name.'),
+        actors: description('主语之外有直接证据的持久（非临时）参与者及其角色；共同主体列出持久各方，无额外持久参与者时可省略。',
+          'List directly evidenced persistent (non-temporary) participants other than the subject and their roles. For a shared subject, list persistent parties. Omit when there are no other persistent participants.'),
+      }, language);
+      const modelRelationship = target.anyOf.find(branch => branch.properties?.counterpart);
+      if (modelRelationship?.properties?.counterpart) {
+        modelRelationship.properties.counterpart.description = description('填写关系中的另一名持久（非临时）参与者，与 subject 指向不同的人。',
+          'Identify the other persistent (non-temporary) participant in the relationship, a different person from subject.')[language];
+      }
+    }
+    return schema;
+  }
 
   delete memories.description;
-  delete entities.description;
+  if (hasTemporary) {
+    entities.description = description('本批可持续指代的持久人物、地点、组织、物品等（不含临时参与者）；同一对象声明一次，记忆用 E 编号引用。',
+      'Persistent people, places, organizations, objects, and other entities that can be referred to again in this batch (excluding temporary participants). Declare each once and refer to it in memories by its E reference.')[language];
+  } else {
+    delete entities.description;
+  }
   applyDescriptions(entity, { aliases: description('原文提供的其他名称。', 'Other names from the source.'),
-    evidence: description('仅新人物（person/agent）填写字面姓名或称谓，其他实体省略。',
-      'For new people (person/agent) only: literal name or form of address from this window; omit for other entities.') }, language);
+    evidence: hasTemporary
+      ? description('仅新持久人物（person/agent，不含临时参与者）填写字面姓名或称谓，其他实体省略。',
+        'For new persistent people (person/agent, excluding temporary participants) only: literal name or form of address from this window; omit for other entities.')
+      : description('仅新人物（person/agent）填写字面姓名或称谓，其他实体省略。',
+        'For new people (person/agent) only: literal name or form of address from this window; omit for other entities.') }, language);
   const modelPerson = fields.actors.items.properties.person;
   modelPerson.title = 'Person';
   modelPerson.anyOf[0].title = 'PersonRef';
@@ -418,17 +521,32 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
     fieldCardinality: description('single=单值（婚恋必用），multi_item=可并存，sequence=经历顺序。',
       'single for one value (required for relationship_status), multi_item for coexisting values, sequence for a chronology.'),
   }, language);
-  modelRelationship.properties.counterpart = { ...modelPerson, description: modelRelationship.properties.counterpart.description };
+  modelRelationship.properties.counterpart = {
+    ...modelPerson,
+    description: hasTemporary
+      ? description('填写关系中的另一名持久（非临时）参与者，与 subject 指向不同的人。',
+        'Identify the other persistent (non-temporary) participant in the relationship, a different person from subject.')[language]
+      : modelRelationship.properties.counterpart.description,
+  };
   applyDescriptions(modelRelationship.properties, {
     dimension: description('人际界限用 boundary，同事等关系用 other。', 'boundary for interpersonal limits, other for coworkers and similar roles.'),
   }, language);
   applyDescriptions(item.properties, {
-    subject: description('人物表用 {"ref":"P1"}，已声明的人、动物或组织用 {"ref":"E1"}，原文名称用 {"name":"…"}，共同/世界/未知主体用 {"scope":"shared"|"world"|"unknown","name":""}。',
-      'Use {"ref":"P1"} for a listed person, {"ref":"E1"} for a declared person, animal or organization, {"name":"…"} for a literal name, or {"scope":"shared"|"world"|"unknown","name":""} for a shared, world, or unknown subject.'),
+    subject: hasTemporary
+      ? description('人物表持久人物用 {"ref":"P1"}，已声明的持久人、动物或组织用 {"ref":"E1"}，原文名称用 {"name":"…"}，共同/世界/未知主体用 {"scope":"shared"|"world"|"unknown","name":""}；临时参与者不作主体。',
+        'Use {"ref":"P1"} for a persistent listed person, {"ref":"E1"} for a declared persistent person, animal or organization, {"name":"…"} for a literal name, or {"scope":"shared"|"world"|"unknown","name":""} for a shared, world, or unknown subject; do not use temporary participants as subject.')
+      : description('人物表用 {"ref":"P1"}，已声明的人、动物或组织用 {"ref":"E1"}，原文名称用 {"name":"…"}，共同/世界/未知主体用 {"scope":"shared"|"world"|"unknown","name":""}。',
+        'Use {"ref":"P1"} for a listed person, {"ref":"E1"} for a declared person, animal or organization, {"name":"…"} for a literal name, or {"scope":"shared"|"world"|"unknown","name":""} for a shared, world, or unknown subject.'),
     evidence: description('先列核心证据，再列其他支持消息。', 'Primary evidence first, then other supporting messages.'),
-    title: description('简短非空标题。', 'A short non-empty title.'),
-    content: description('title 和 content 中用 ⟦P1⟧ 指称人物表中的人。', 'Use ⟦P1⟧ for listed people in title and content.'),
-    actors: description('无额外参与人可省略。', 'Omit when there are no other participants.'),
+    title: hasTemporary
+      ? description('简短非空标题；人物表内持久人物用 ⟦P1⟧，临时参与者写字面名称。', 'A short non-empty title; use ⟦P1⟧ for persistent listed people and literal names for temporary participants.')
+      : description('简短非空标题。', 'A short non-empty title.'),
+    content: hasTemporary
+      ? description('title 和 content 中用 ⟦P1⟧ 指称人物表中的持久（非临时）人物，提及临时参与者时直接写字面名称。', 'Use ⟦P1⟧ for persistent (non-temporary) listed people in title and content, and literal names for temporary participants.')
+      : description('title 和 content 中用 ⟦P1⟧ 指称人物表中的人。', 'Use ⟦P1⟧ for listed people in title and content.'),
+    actors: hasTemporary
+      ? description('列出主语之外的持久（非临时）参与人及其角色；无额外持久参与人可省略。', 'List persistent (non-temporary) participants other than the subject; omit when none.')
+      : description('无额外参与人可省略。', 'Omit when there are no other participants.'),
     reality: description('省略默认 real；作品情节填 fictional，梦境填 dream。', 'Defaults to real when omitted; fictional for story events, dream for dream events.'),
     evidenceMode: description('省略默认 explicit；直接观察填 observed，基于证据推断填 inferred。', 'Defaults to explicit when omitted; observed for direct observation, inferred for reversible inference.'),
     time: description('时间不明可省略或填 null。', 'Omit or use null when the time is unknown.'),
@@ -447,11 +565,14 @@ function initialExtractionModelSchema(language, useDefaultPrompt) {
   }, language);
   return schema;
 }
-const initialModelSchemas = { zh: initialExtractionModelSchema('zh', true), en: initialExtractionModelSchema('en', true) };
-const customPromptModelSchemas = { zh: initialExtractionModelSchema('zh', false), en: initialExtractionModelSchema('en', false) };
+const initialModelSchemas = { zh: initialExtractionModelSchema('zh', true, false), en: initialExtractionModelSchema('en', true, false) };
+const initialTemporaryModelSchemas = { zh: initialExtractionModelSchema('zh', true, true), en: initialExtractionModelSchema('en', true, true) };
+const customPromptModelSchemas = { zh: initialExtractionModelSchema('zh', false, false), en: initialExtractionModelSchema('en', false, false) };
+const customPromptTemporaryModelSchemas = { zh: initialExtractionModelSchema('zh', false, true), en: initialExtractionModelSchema('en', false, true) };
 
-export function extractionRepairDraftProperties(language) {
-  const { entities, memories } = initialModelSchemas[language === 'en' ? 'en' : 'zh'].properties;
+export function extractionRepairDraftProperties(language, { hasTemporary = false } = {}) {
+  const table = hasTemporary ? initialTemporaryModelSchemas : initialModelSchemas;
+  const { entities, memories } = table[language === 'en' ? 'en' : 'zh'].properties;
   const { evidence: _evidence, ...properties } = memories.items.properties;
   const { sourceRefs } = extractionModelSchema(language).properties.memories.items.properties;
   return { entities, sourceRefs, memories: { ...memories, items: { ...memories.items,
@@ -463,14 +584,21 @@ export function extractionRepairDraftProperties(language) {
 export function buildLongTermExtractionRequest({ systemPrompt, ...source }) {
   const built = buildLongTermExtractionInput(source);
   const english = built.promptLanguage === 'en';
+  const hasTemporary = built.participants.some(person => person.temporary);
   const suppliedPrompt = clean(systemPrompt);
+  const defaultPrompt = loadLongTermExtractionSystemPrompt(english ? ENGLISH_PROMPT_PATH : undefined);
+  const resolvedPrompt = suppliedPrompt
+    || (hasTemporary ? alignDefaultSystemPromptForTemporaryParticipants(defaultPrompt, built.promptLanguage) : defaultPrompt);
+  const modelSchemas = suppliedPrompt
+    ? (hasTemporary ? customPromptTemporaryModelSchemas : customPromptModelSchemas)
+    : (hasTemporary ? initialTemporaryModelSchemas : initialModelSchemas);
   return { built, request: {
     input: built.input,
     modelInput: built.modelInput,
-    systemPrompt: suppliedPrompt || loadLongTermExtractionSystemPrompt(english ? ENGLISH_PROMPT_PATH : undefined),
+    systemPrompt: resolvedPrompt,
     promptLanguage: built.promptLanguage,
     schema: LONG_TERM_EXTRACTION_SCHEMA,
-    modelSchema: (suppliedPrompt ? customPromptModelSchemas : initialModelSchemas)[built.promptLanguage],
+    modelSchema: modelSchemas[built.promptLanguage],
     schemaName: 'long-term-memory-extraction-v4',
     timeZone: built.timeZone,
     extractionContext: built,
@@ -557,11 +685,27 @@ export function buildLongTermExtractionInput({
     ? `${windowLanguages.join('；')}。其余窗口沿用直接证据的语言`
     : extractionOutputLanguage(sameLanguage ? language : 'mixed');
   const ownerRef = owner ? personModel.reference(owner) : memoryOwner;
+  const precisions = new Set(allMessages.map(message => {
+    const record = { ...message, metadata: message.sourceMetadata ?? message.metadata };
+    return !sourceCalendarTimeKnown(record) || message.timestamp === UNKNOWN_CALENDAR_TIME
+      ? 'none' : sourceCalendarTimePrecision(record);
+  }));
+  const timeNotes = [
+    english ? `Time zone: ${timeZone}. Message timestamps include the UTC offset. Resolve relative dates from the local date of each message.`
+      : `时间基准时区：${timeZone}。消息时间按该时区显示并带 UTC 偏移；相对日期以对应消息的当地日期为准。`,
+    ...(precisions.has('date') ? [
+      english ? 'Messages stamped YYYY-MM-DD provide a calendar date only (no clock time).'
+        : '仅标 YYYY-MM-DD 的消息只提供公历日期，不含具体时刻。',
+    ] : []),
+    ...(precisions.has('none') ? [
+      english ? 'Messages stamped [unknown] have no calendar anchor: keep unanchored relative timing in content and omit time, while still recording explicit calendar dates or ranges stated in the text in time.'
+        : '标为 [unknown] 的消息无日历基准：未写明公历日期的相对时间留在正文并留空 time，原文明确陈述的公历日期或区间照常写入 time。',
+    ] : []),
+  ];
   const parts = [
     section(`输出语言：${languageInstruction}`, 'Output language: English'),
     english ? `Memory owner: ${ownerRef}` : `记忆拥有者：${ownerRef}`,
-    english ? `Time zone: ${timeZone}. Message timestamps include the UTC offset. Resolve relative dates from the local date of each message.`
-      : `时间基准时区：${timeZone}。消息时间按该时区显示并带 UTC 偏移；相对日期以对应消息的当地日期为准。`,
+    ...timeNotes,
     section('人物表', 'People'),
     JSON.stringify(personModelTable(personModel)),
   ];
@@ -918,7 +1062,7 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
   const messagesByRef = messages ? new Map(messages.map(message => [message.memoryRef, message])) : null;
   const { byRef: entityByRef, errors: entityErrors, reanchors, tableError } = extractionEntityTable(parsed.entities, {
     bindings: entityBindings, inspect: Boolean(failures), english, findMessage: messagesByRef && (ref => messagesByRef.get(ref)),
-    messages, personModel: context.personModel,
+    messages, personModel: context.personModel, participants: context.participants, identity: context,
   });
   const getEntity = ref => {
     const entity = entityByRef.get(ref);
@@ -993,7 +1137,8 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
       const holderName = !subjectValue.ref && !subjectValue.scope && extractionParticipantNameKey(subjectValue.name);
       const otherName = !counterpartValue.ref && !counterpartValue.scope && extractionParticipantNameKey(counterpartValue.name);
       if ((subjectValue.ref && subjectValue.ref === counterpartValue.ref)
-        || (holder?.key && holder.key === other?.key && holder.role === other.role)
+        || (holder?.key && holder.key === other?.key && holder.role === other.role
+          && Boolean(holder.temporary) === Boolean(other.temporary))
         || (holderName && holderName === otherName)) {
         throw new Error(say(`${path}.target.counterpart 需要填写关系中的另一名参与者。`,
           `${path}.target.counterpart must be the other participant.`));
@@ -1151,10 +1296,17 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
 const entityBindingConflict = ({ ref, name }) =>
   new Error(`Entity ${ref} is bound to ${name}; use a new reference for a different entity.`);
 
-function extractionEntityTable(value, { bindings = new Map(), inspect = false, english = false, findMessage, messages, personModel } = {}) {
+function extractionEntityTable(value, { bindings = new Map(), inspect = false, english = false, findMessage, messages, personModel, participants = [], identity = {} } = {}) {
   const byRef = new Map(bindings);
   const errors = new Map(), reanchors = new Map();
   if (value == null && !bindings.size) return { byRef, errors, reanchors };
+  const matchesTemporaryInEvidence = (name, aliases, rawEvidence) => {
+    const citedRef = typeof rawEvidence?.sourceRef === 'string' ? rawEvidence.sourceRef.split('.')[0] : '';
+    const citedMessage = citedRef ? findMessage?.(citedRef) : null;
+    const scopeMessages = citedMessage ? [citedMessage] : (Array.isArray(messages) ? messages : []);
+    const scope = collectCandidateSourceParticipantScope(scopeMessages, { ...identity, participants });
+    return scope.isTemporaryName(name, aliases);
+  };
   const bindingHasWireRefs = entry => Boolean(entry) && (scanExtractionWireReferences(entry.name).length > 0
     || (Array.isArray(entry.aliases) && entry.aliases.some(alias => scanExtractionWireReferences(alias).length > 0)));
   let tableError;
@@ -1175,11 +1327,20 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
             || !Array.isArray(entity.aliases) || entity.aliases.some(alias => typeof alias !== 'string' || !clean(alias))) {
             throw new Error(english ? `${path} is invalid.` : `${path} 无效。`);
           }
-          const { evidence, location } = resolveEntityEvidence(entity.evidence, {
-            isPerson: PERSONAL_ENTITY_KINDS.has(entity.kind), findMessage, messages, english, validateFields: exactFields,
-          });
+          let evidence, location, temporary = false;
+          try {
+            ({ evidence, location } = resolveEntityEvidence(entity.evidence, {
+              isPerson: PERSONAL_ENTITY_KINDS.has(entity.kind), findMessage, messages, english, validateFields: exactFields,
+            }));
+          } catch (error) {
+            if (PERSONAL_ENTITY_KINDS.has(entity.kind) && matchesTemporaryInEvidence(entity.name, entity.aliases, entity.evidence)) {
+              temporary = true;
+            } else {
+              throw error;
+            }
+          }
           refs.add(ref);
-          rawByRef.set(ref, { ref, kind: entity.kind, name: entity.name, aliases: entity.aliases, evidence, location, path });
+          rawByRef.set(ref, { ref, kind: entity.kind, name: entity.name, aliases: entity.aliases, evidence, location, path, temporary });
         } catch (error) {
           if (!inspect) throw error;
           errors.set(ref, error);
@@ -1227,7 +1388,11 @@ function extractionEntityTable(value, { bindings = new Map(), inspect = false, e
     const known = rawKnown ? decodeBound(rawKnown, ref, visiting) : null;
     visiting.delete(ref);
     if (!known) {
-      byRef.set(ref, { ref, kind: raw.kind, name, aliases, ...(raw.evidence && { evidence: raw.evidence }) });
+      byRef.set(ref, {
+        ref, kind: raw.kind, name, aliases,
+        ...(raw.evidence && { evidence: raw.evidence }),
+        ...(raw.temporary && { temporary: true }),
+      });
     } else {
       if (known !== rawKnown) byRef.set(ref, known);
       if (known.kind !== raw.kind) throw new Error(`Entity ${ref} has type ${known.kind}; use a new reference for a different type.`);
@@ -1326,9 +1491,21 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef, reanch
   const identityScope = context.entityScope || extractionEntityScope(context.messages);
   const english = context.promptLanguage === 'en';
   const findMessage = ref => messagesByRef?.get(ref);
-  function normalizeMention(declaration, candidate, sources, people) {
+  function normalizeMention(declaration, candidate, sources, people, sourceScope) {
     if (!messagesByRef) return declaration;
     if (PERSONAL_ENTITY_KINDS.has(declaration.kind)) {
+      const evidenceMessage = declaration.evidence?.sourceRef
+        ? findMessage(String(declaration.evidence.sourceRef).split('.')[0])
+        : null;
+      const mentionSources = evidenceMessage && !sources.includes(evidenceMessage)
+        ? [...sources, evidenceMessage]
+        : sources;
+      const mentionScope = mentionSources === sources
+        ? sourceScope
+        : collectCandidateSourceParticipantScope(mentionSources, { ...context, agentId: context.agentId });
+      if (declaration.temporary || mentionScope.isTemporaryName(declaration.name, declaration.aliases)) {
+        return { ...declaration, temporary: true };
+      }
       const options = { candidate, sources, findMessage, personModel: context.personModel, agentId: context.agentId,
         declarations: people, entityTable: declarations, windowMessages: context.messages };
       const confirmed = anchorExtractionPerson(declaration, options);
@@ -1363,18 +1540,34 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef, reanch
       const actorKinds = actor ? ACTOR_ENTITY_KINDS : PERSONAL_ENTITY_KINDS;
       const name = decodeName(entity.name, `entities.${person.ref}.name`);
       const resolvedEntity = name === entity.name ? entity : { ...entity, name };
-      return { role: actorKinds.has(entity.kind) ? 'other' : 'world', key: '', name, status: 'entity', entity: resolvedEntity };
+      return {
+        role: actorKinds.has(entity.kind) ? 'other' : 'world',
+        key: '',
+        name,
+        status: 'entity',
+        entity: resolvedEntity,
+        ...(entity.temporary ? { temporary: true } : {}),
+      };
     }
     const name = typeof person.name === 'string' ? decodeName(person.name, 'person.name') : person.name;
-    return resolveExtractionActor({ ref: person.ref, name }, context);
+    const actorContext = decodeOptions.scopedParticipants
+      ? { ...context, participants: decodeOptions.scopedParticipants }
+      : context;
+    return resolveExtractionActor({ ref: person.ref, name }, actorContext);
   }
   return (candidate, evidence, codec, referencedEntityRefs = extractionEntityReferences(candidate)) => {
     const model = context.personModel;
+    const sourceScope = collectCandidateSourceParticipantScope(evidence, { ...context, agentId: context.agentId });
     const referenced = referencedEntityRefs.map(ref => declarations.get(ref)).filter(Boolean);
     const people = referenced.filter(entity => PERSONAL_ENTITY_KINDS.has(entity.kind));
-    const mentions = referenced.map(declaration => normalizeMention(declaration, candidate, evidence, people));
+    const mentions = referenced.map(declaration => normalizeMention(declaration, candidate, evidence, people, sourceScope));
     const mentionByRef = new Map(mentions.map(entity => [entity.ref, entity]));
-    const decodeOptions = { codec, personModel: model, declarationFor: ref => mentionByRef.get(ref) || declarations.get(ref) };
+    const decodeOptions = {
+      codec,
+      personModel: model,
+      declarationFor: ref => mentionByRef.get(ref) || declarations.get(ref),
+      ...(sourceScope.hasEventSource ? { scopedParticipants: sourceScope.participants } : {}),
+    };
     const title = extractionPersonText(candidate.title, codec, mentions);
     const content = extractionPersonText(candidate.content, codec, mentions);
     const { kind, stateFamily } = CATEGORIES[candidate.category];
@@ -1390,6 +1583,7 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef, reanch
         : stateFamily === 'relationship' ? 'counterpart' : 'trigger';
       const other = identity(prefix === 'counterpart' ? target.counterpart : target, prefix === 'counterpart', decodeOptions);
       stateTarget = { [`${prefix}Role`]: other.role, [`${prefix}Name`]: other.name, [`${prefix}Key`]: other.key, [`${prefix}IdentityStatus`]: other.status,
+        ...(other.temporary ? { [`${prefix}Temporary`]: true } : {}),
         ...(other.entity ? { [`${prefix}EntityRef`]: other.entity.ref } : {}),
         ...(stateFamily === 'relationship' ? { relationshipDimension: target.dimension, ...(target.roleCode && { roleCode: target.roleCode }) } : {}),
         ...(other.entityId && { [prefix + 'EntityId']: other.entityId, [prefix + 'Kind']: other.role === 'agent' ? 'agent' : 'person' }) };
@@ -1397,18 +1591,38 @@ function extractionMemoryNormalizer(context, declarations, messagesByRef, reanch
     const canonicalKey = clean(candidate.key);
     const key = (codec || mentions.length)
       ? extractionPersonText(canonicalKey, codec, mentions, { matchMentions: false }) : { text: canonicalKey, personSpans: [] };
+    let temporarySamePerson = false;
+    const resolveSamePersonRef = ref => {
+      if (ref?.startsWith('E')) {
+        const mention = mentions.find(entity => entity.ref === ref);
+        if (mention?.temporary) {
+          temporarySamePerson = true;
+          return temporaryActorEntityId(context.agentId || 'agent', 'other', ref);
+        }
+        return mention?.entityId;
+      }
+      const entityId = codec?.decodeEntity(ref);
+      if (isTemporaryActorEntityId(entityId)) temporarySamePerson = true;
+      return entityId;
+    };
     const relationshipJudgment = stateFamily === 'relationship' && target?.judgment
-      ? normalizeExtractionRelationshipJudgment(target, model?.relationshipComparisons(evidence[0]?.archiveWindowId),
-        ref => mentions.find(entity => entity.ref === ref)?.entityId || codec?.decodeEntity(ref),
-        input => extractionPersonText(input, codec, mentions)) : null;
+      ? (() => {
+        const normalized = normalizeExtractionRelationshipJudgment(target, model?.relationshipComparisons(evidence[0]?.archiveWindowId),
+          resolveSamePersonRef,
+          input => extractionPersonText(input, codec, mentions));
+        return normalized && temporarySamePerson ? { ...normalized, temporarySamePerson: true } : normalized;
+      })()
+      : null;
     return { kind, title: title.text, content: content.text,
       ...((title.personSpans.length || content.personSpans.length) && { personSpans: { title: title.personSpans, content: content.personSpans } }),
       ...(holder.entityId && { subjectEntityId: holder.entityId }),
+      ...(holder.temporary && { subjectTemporary: true }),
       ...(codec?.sourcePeople?.size && { sourcePeople: [...codec.sourcePeople.values()] }),
       subjectRole: holder.role, subjectName: holder.name, subjectKey: holder.key, subjectIdentityStatus: holder.status,
       ...(holder.entity ? { subjectEntityRef: holder.entity.ref } : {}),
       actorRoles: candidate.actors.map(actor => { const person = identity(actor.person, true, decodeOptions);
         return { role: actor.role, actorRole: person.role, actorKey: person.key, actorName: person.name, identityStatus: person.status,
+          ...(person.temporary ? { temporary: true } : {}),
           ...(person.entity ? { entityRef: person.entity.ref } : {}), ...(person.entityId && { entityId: person.entityId }), confidence: actor.confidence }; }),
       ...(mentions.length ? { entityScope: identityScope, entityMentions: mentions } : {}),
       canonicalKey: key.personSpans.length ? stateDraftKey(stateFamily, key.personSpans.map(span => span.entity_id).join(' ') + ' ' + key.text, candidate) : key.text,

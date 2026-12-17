@@ -1,4 +1,5 @@
 import { memoryWorldScope } from './ontology.mjs';
+import { isValidCalendarDate, sourceCalendarTimeKnown } from './calendar-time.mjs';
 import { recordMemoryDispute, refreshMemoryDisputes } from './memory-disputes.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { memoryTextFields, storedPersonText } from './person-storage.mjs';
@@ -65,6 +66,13 @@ function normalizedTimestamp(value, issues = null, field = "timestamp") {
   if (Number.isFinite(date.getTime())) return date.toISOString();
   if (issues) issues.push(`invalid-${field}`);
   return null;
+}
+
+function normalizedCalendarTime(value, issues = null, field = "timestamp") {
+  const text = clean(value);
+  if (!text || text === 'unknown') return null;
+  if (isValidCalendarDate(text)) return text;
+  return normalizedTimestamp(text, issues, field);
 }
 
 function normalizedContentKey(value) {
@@ -162,9 +170,9 @@ export function normalizeMemoryCandidate(input = {}, {
   const eventDate = normalizedDate(input.eventDate, normalizationIssues, "event-date");
   const eventStart = normalizedTimestamp(input.eventStart, normalizationIssues, "event-start");
   const eventEnd = normalizedTimestamp(input.eventEnd, normalizationIssues, "event-end");
-  const knownAt = normalizedTimestamp(input.knownAt, normalizationIssues, "known-at");
-  const validFrom = normalizedTimestamp(input.validFrom, normalizationIssues, "valid-from");
-  const validTo = normalizedTimestamp(input.validTo, normalizationIssues, "valid-to");
+  const knownAt = normalizedCalendarTime(input.knownAt, normalizationIssues, "known-at");
+  const validFrom = normalizedCalendarTime(input.validFrom, normalizationIssues, "valid-from");
+  const validTo = normalizedCalendarTime(input.validTo, normalizationIssues, "valid-to");
   const normalizedRecordedAt = normalizedTimestamp(recordedAt, normalizationIssues, "recorded-at")
     || new Date().toISOString();
   const actorRoles = ensureStateHolderRole(normalizeActorRoles(input.actorRoles), {
@@ -230,9 +238,11 @@ export function normalizeMemoryCandidate(input = {}, {
       : {},
   };
   if (isStatefulMemoryKind(kind) && !candidate.validFrom) {
-    candidate.validFrom = ["fact", "relationship"].includes(kind)
-      ? candidate.eventStart || candidate.knownAt || candidate.recordedAt
-      : candidate.knownAt || candidate.recordedAt;
+    candidate.validFrom = !sourceCalendarTimeKnown(candidate)
+      ? null
+      : ["fact", "relationship"].includes(kind)
+        ? candidate.eventStart || candidate.knownAt || candidate.recordedAt
+        : candidate.knownAt || candidate.recordedAt;
   }
   return candidate;
 }
@@ -402,6 +412,7 @@ const CHANGE_RELATIONS = Object.freeze({
 const CLOSES_PREVIOUS_VALIDITY = new Set(["update", "complete", "cancel"]);
 
 function knowledgeOrderTime(memory) {
+  if (!sourceCalendarTimeKnown(memory)) return '';
   return clean(memory.known_at ?? memory.knownAt)
     || clean(memory.recorded_at ?? memory.recordedAt);
 }
