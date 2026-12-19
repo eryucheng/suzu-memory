@@ -272,7 +272,7 @@ function normalizeInputBatch(row) {
   };
 }
 
-function normalizeIngestionDecision(row) {
+export function normalizeIngestionDecision(row) {
   if (!row) return null;
   return {
     ...row,
@@ -1052,12 +1052,22 @@ export const inputEventMethods = {
       ...batch,
       leaseExpired: !batch.lease_expires_at || batch.lease_expires_at <= timestamp,
     }));
+    const expiredBatchCount = Number(this.database.prepare(`
+      SELECT COUNT(*) AS count FROM memory_input_batches
+      WHERE agent_id = ? AND status = 'processing'
+        AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+    `).get(normalizedAgentId, timestamp).count || 0);
     const failedBatches = this.database.prepare(`
       SELECT * FROM memory_input_batches
       WHERE agent_id = ? AND status = 'failed'
       ORDER BY updated_at DESC, id DESC
       LIMIT ?
     `).all(normalizedAgentId, maximum).map(normalizeInputBatch);
+    const activeBatchesTotal = batchCounts.processing || 0;
+    const failedBatchesTotal = batchCounts.failed || 0;
+    const blockedTruncated = blockedEvents.length < blockedTotal;
+    const activeBatchesTruncated = activeBatches.length < activeBatchesTotal;
+    const failedBatchesTruncated = failedBatches.length < failedBatchesTotal;
     return {
       inspectedAt: timestamp,
       eventCounts: {
@@ -1076,17 +1086,25 @@ export const inputEventMethods = {
         retracted: lifecycleCounts.retracted || 0,
       },
       batchCounts: {
-        processing: batchCounts.processing || 0,
+        processing: activeBatchesTotal,
         completed: batchCounts.completed || 0,
-        failed: batchCounts.failed || 0,
+        failed: failedBatchesTotal,
       },
       blockedEvents: {
         total: blockedTotal,
+        hasMore: blockedTruncated,
+        truncated: blockedTruncated,
         items: blockedEvents,
       },
       activeBatches,
-      expiredBatchCount: activeBatches.filter((batch) => batch.leaseExpired).length,
+      activeBatchesTotal,
+      activeBatchesHasMore: activeBatchesTruncated,
+      activeBatchesTruncated,
+      expiredBatchCount,
       failedBatches,
+      failedBatchesTotal,
+      failedBatchesHasMore: failedBatchesTruncated,
+      failedBatchesTruncated,
     };
   },
 
@@ -1475,7 +1493,7 @@ export const inputEventMethods = {
         const prior = plainObject(metadata.suzuMemoryProcessing);
         const priorAttempts = Math.max(0, Math.trunc(Number(prior.attemptCount) || 0));
         const attemptCount = Math.min(maximum, priorAttempts + increment);
-        const failureHistory = Array.isArray(prior.failureHistory) ? prior.failureHistory.slice(-4) : [];
+        const failureHistory = Array.isArray(prior.failureHistory) ? [...prior.failureHistory] : [];
         failureHistory.push({ ...diagnostic, attempt: attemptCount });
         const nextMetadata = {
           ...metadata,
@@ -1633,7 +1651,7 @@ export const inputEventMethods = {
           attemptCount: _attemptCount, maximumAttempts: _maximumAttempts,
           lastFailure: _lastFailure, failureHistory: _failureHistory, ...retryableProcessing
         } = processing;
-        const humanRetries = Array.isArray(processing.humanRetries) ? processing.humanRetries.slice(-9) : [];
+        const humanRetries = Array.isArray(processing.humanRetries) ? [...processing.humanRetries] : [];
         humanRetries.push({
           taskId: normalizedTaskId, retriedAt: retriedIso,
           reviewedBy: clean(reviewedBy) || 'human', reason: clean(reason),
@@ -1929,12 +1947,13 @@ export const ingestionDecisionMethods = {
     return this.getIngestionDecision(normalizedAgentId, normalizedDecisionId);
   },
 
-  listPendingProvisionalMemories(agentId, { limit = 500, memoryIds = null, idsOnly = false } = {}) {
+  listPendingProvisionalMemories(agentId, { limit = 500, offset = 0, memoryIds = null, idsOnly = false } = {}) {
     const normalizedAgentId = clean(agentId);
     if (!normalizedAgentId) {
       throw new Error("listPendingProvisionalMemories requires agentId.");
     }
-    const maximum = Math.min(5_000, Math.max(1, Math.trunc(Number(limit) || 500)));
+    const sqlLimit = limit === Infinity ? -1 : Math.max(1, Math.trunc(Number(limit) || 500));
+    const skip = Math.max(0, Math.trunc(Number(offset) || 0));
     const selected = memoryIds == null ? null : [...new Set(memoryIds.map(clean).filter(Boolean))];
     if (selected?.length === 0) return [];
     const memories = selected ? 'json_each(?) AS selected CROSS JOIN memory_nodes AS memory ON memory.id = selected.value'
@@ -1950,35 +1969,37 @@ export const ingestionDecisionMethods = {
             WHERE link.memory_id = memory.id AND NOT (${currentReviewSource})
           )
       )
-      SELECT ${projection},
-             decision.id AS provisional_decision_id,
-             decision.reason_codes_json AS provisional_reason_codes_json,
-             decision.created_at AS provisional_created_at
-      FROM eligible AS memory
-      ${join} memory_ingestion_decisions AS decision
-        ON decision.provisional_memory_id = memory.id
-       AND memory.agent_id = decision.agent_id
-      WHERE decision.agent_id = ?
-        AND decision.decision = 'review'
-        AND decision.review_state = 'pending'
-      UNION ALL
-      SELECT ${projection}, proposal.id AS provisional_decision_id,
-             '[]' AS provisional_reason_codes_json, proposal.created_at AS provisional_created_at
-      FROM eligible AS memory
-      ${join} memory_reported_state_proposals AS proposal ON proposal.agent_id = memory.agent_id
-        AND json_extract(memory.metadata_json, '$.reportedStateProposalId') = proposal.id
-      WHERE proposal.agent_id = ? AND proposal.review_state = 'pending'
-      UNION ALL
-      SELECT ${projection}, proposal.id AS provisional_decision_id,
-             '[]' AS provisional_reason_codes_json, proposal.created_at AS provisional_created_at
-      FROM eligible AS memory
-      ${join} memory_preference_state_proposals AS proposal ON proposal.agent_id = memory.agent_id
-        AND json_extract(memory.metadata_json, '$.preferenceProposalId') = proposal.id
-      WHERE proposal.agent_id = ? AND proposal.review_state = 'pending'
-      ORDER BY provisional_created_at DESC, provisional_decision_id ASC
-      LIMIT ?
+      SELECT * FROM (
+        SELECT ${projection},
+               decision.id AS provisional_decision_id,
+               decision.reason_codes_json AS provisional_reason_codes_json,
+               decision.created_at AS provisional_created_at
+        FROM eligible AS memory
+        ${join} memory_ingestion_decisions AS decision
+          ON decision.provisional_memory_id = memory.id
+         AND memory.agent_id = decision.agent_id
+        WHERE decision.agent_id = ?
+          AND decision.decision = 'review'
+          AND decision.review_state = 'pending'
+        UNION ALL
+        SELECT ${projection}, proposal.id AS provisional_decision_id,
+               '[]' AS provisional_reason_codes_json, proposal.created_at AS provisional_created_at
+        FROM eligible AS memory
+        ${join} memory_reported_state_proposals AS proposal ON proposal.agent_id = memory.agent_id
+          AND json_extract(memory.metadata_json, '$.reportedStateProposalId') = proposal.id
+        WHERE proposal.agent_id = ? AND proposal.review_state = 'pending'
+        UNION ALL
+        SELECT ${projection}, proposal.id AS provisional_decision_id,
+               '[]' AS provisional_reason_codes_json, proposal.created_at AS provisional_created_at
+        FROM eligible AS memory
+        ${join} memory_preference_state_proposals AS proposal ON proposal.agent_id = memory.agent_id
+          AND json_extract(memory.metadata_json, '$.preferenceProposalId') = proposal.id
+        WHERE proposal.agent_id = ? AND proposal.review_state = 'pending'
+      )
+      ORDER BY provisional_created_at DESC, provisional_decision_id ASC, id ASC
+      LIMIT ? OFFSET ?
     `).all(...(selected ? [JSON.stringify(selected)] : []), normalizedAgentId,
-      normalizedAgentId, normalizedAgentId, normalizedAgentId, maximum).map((row) => idsOnly ? row.id : ({
+      normalizedAgentId, normalizedAgentId, normalizedAgentId, sqlLimit, skip).map((row) => idsOnly ? row.id : ({
       ...normalizeNode(row),
       provisionalDecisionId: clean(row.provisional_decision_id),
       provisionalReasonCodes: parseJson(row.provisional_reason_codes_json, []),

@@ -45,6 +45,7 @@ export async function handleHighLevelProposalRoute({
       types: url.searchParams.has("type") ? list(url.searchParams.get("type")) : undefined,
       reviewStates: url.searchParams.has("state") ? list(url.searchParams.get("state")) : ["pending"],
       limit: integer(url.searchParams.get("limit"), 100, 500),
+      offset: integer(url.searchParams.get("offset"), 0, Number.MAX_SAFE_INTEGER),
     }));
     return true;
   }
@@ -53,6 +54,7 @@ export async function handleHighLevelProposalRoute({
       types: url.searchParams.has("type") ? list(url.searchParams.get("type")) : undefined,
       reviewStates: url.searchParams.has("state") ? list(url.searchParams.get("state")) : ["pending"],
       limit: integer(url.searchParams.get("limit"), 100, 500),
+      offset: integer(url.searchParams.get("offset"), 0, Number.MAX_SAFE_INTEGER),
       now: url.searchParams.get("now") || undefined,
     }));
     return true;

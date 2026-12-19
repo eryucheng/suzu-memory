@@ -346,11 +346,11 @@ test('ontology action table aligns goal/relationship correct_attribution and sel
   assert.equal(isReportedStateActionAllowedForFamily('retire', 'self_concept'), true);
 });
 
-test('state-evidence-memory excerpts verbatim text for oversized single sentence and preserves many observations', t => {
+test('state-evidence-memory preserves full verbatim text for oversized single sentence and many observations', t => {
   const repository = setup(t);
   const occurredAt = '2026-09-10T10:00:00.000Z';
   const pad = '这段超长单句没有任何句号分隔符只是持续记录了大量日常背景细节与讨论安排'.repeat(10);
-  const singleSentence = `${pad}林岚明确提到她最喜欢的茶是桂花乌龙茶以及常去青岚茶室${pad}`;
+  const singleSentence = `${pad}林岚明确提到她最喜欢的茶是桂花乌龙茶以及常去青岚茶室${pad}但是如果晚上超过八点就不喝茶改为只喝温水`;
   assert.ok(singleSentence.length > 400);
 
   const source = repository.upsertSource({
@@ -398,22 +398,21 @@ test('state-evidence-memory excerpts verbatim text for oversized single sentence
     });
   };
 
-  // Single oversized sentence with keyword + scope must excerpt original text, never forge "value（scope）"
+  // Single oversized sentence keeps full verbatim text (including trailing exception past 240 chars) and never forges "value（scope）"
   const obs1 = makeObs(0, 'habit', 'linlan:tea', '桂花乌龙茶', '桂花乌龙茶', '平时喝茶');
   const node1 = materializeStateEvidenceMemory(repository, obs1)?.memory;
   assert.ok(node1);
   assert.doesNotMatch(node1.content, /桂花乌龙茶（平时喝茶）/u);
-  assert.match(node1.content, /桂花乌龙茶/u);
-  assert.match(node1.content, /林岚明确提到/u);
-  assert.ok(node1.content.length <= 240 + 'Mio：'.length);
+  assert.equal(node1.content, `Mio：${singleSentence}`);
+  assert.match(node1.content, /但是如果晚上超过八点就不喝茶改为只喝温水/u);
 
-  // Single oversized sentence even with paraphrased value must still excerpt verbatim text, never forge summary
+  // Single oversized sentence even with paraphrased value still preserves full verbatim text
   const obs2 = makeObs(1, 'habit', 'linlan:drink', '饮茶习惯', '坚持每日品茗', '午后');
   repository.withdrawStateEvidenceObservation({ agentId, observationId: obs1.id });
   const node2 = materializeStateEvidenceMemory(repository, obs2)?.memory;
   assert.ok(node2);
   assert.doesNotMatch(node2.content, /坚持每日品茗（午后）/u);
-  assert.match(node2.content, /林岚/u);
+  assert.equal(node2.content, `Mio：${singleSentence}`);
 
   // Many (>10) distinct evidence sentences in one long message are all retained without silent drop
   const manySentences = Array.from({ length: 12 }, (_, i) => `第${i + 1}条独立记录提到林岚关注专题标签代号K${String(i + 1).padStart(2, '0')}的详细安排。`).join('');
@@ -464,9 +463,13 @@ test('state-evidence-memory excerpts verbatim text for oversized single sentence
     lastNode = materializeStateEvidenceMemory(repository, obs)?.memory;
   }
   assert.ok(lastNode);
+  assert.equal(lastNode.content, `Mio：${manySentences}`);
+  assert.ok(lastNode.title.length > 80, `expected untruncated multi-object title > 80 chars, got ${lastNode.title.length}`);
+  assert.ok(!lastNode.title.endsWith('…'));
   for (let i = 0; i < 12; i++) {
     const tag = `代号K${String(i + 1).padStart(2, '0')}`;
     assert.ok(lastNode.content.includes(tag), `expected ${tag} in materialized content: ${lastNode.content}`);
+    assert.ok(lastNode.title.includes(tag), `expected ${tag} in materialized title: ${lastNode.title}`);
   }
 });
 

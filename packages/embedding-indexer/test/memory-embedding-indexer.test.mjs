@@ -15,6 +15,9 @@ import {
   buildMemoryEmbeddingDocument,
   generateMemoryRetrievalContexts,
   memoryEmbeddingContentHash,
+  parseMemoryRetrievalContextCritique,
+  parseMemoryRetrievalContextProposal,
+  prepareMemoryEmbeddingDocument,
   syncMemoryEmbeddings,
 } from "../src/index.mjs";
 
@@ -1183,4 +1186,144 @@ test('one failed scalar request leaves every duplicate retryable', async t => {
   assert.deepEqual(failed.failures.flatMap(row => row.memoryIds).sort(), memoryIds);
   assert.equal((await syncMemoryEmbeddings(options)).added, 3);
   assert.equal(requests, 2);
+});
+
+test('utterance retrieval context preserves full >2000-char adjacent exchanges by default and trims only on complete message boundaries under a real budget', async t => {
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+  const agentId = 'agent-test';
+  const emoji = '🧭';
+  const prevFar = `程砚远前文：${'青港北极星记录'.repeat(110)}${emoji}远前尾`;
+  const prevNear = `程砚近前文：${'核桃散步路线'.repeat(90)}${emoji}近前尾`;
+  const current = '铃音，我们这周继续推进北极星整理吗？';
+  const nextNear = `铃音近回应：${'可以先把青港材料归档'.repeat(75)}${emoji}近后尾`;
+  const nextFar = `程岚远后文：${'下周再核对北极星清单'.repeat(110)}${emoji}远后尾`;
+  const nodes = [
+    ['utt-prev-far', 'user', '程砚', prevFar, '2026-08-06T09:00:00.000Z'],
+    ['utt-prev-near', 'user', '程砚', prevNear, '2026-08-06T09:05:00.000Z'],
+    ['utt-origin', 'user', '程砚', current, '2026-08-06T09:06:00.000Z'],
+    ['utt-next-near', 'agent', '铃音', nextNear, '2026-08-06T09:07:00.000Z'],
+    ['utt-next-far', 'other', '程岚', nextFar, '2026-08-06T09:15:00.000Z'],
+  ];
+  for (const [id, subjectRole, speaker, content, eventStart] of nodes) {
+    repository.upsertMemory({
+      id, agentId, kind: 'utterance', layer: 'evidence', content, subjectRole, subjectKey: speaker,
+      eventStart, metadata: { speaker },
+    });
+  }
+  for (const [fromMemoryId, toMemoryId] of [
+    ['utt-prev-far', 'utt-origin'],
+    ['utt-prev-near', 'utt-origin'],
+    ['utt-origin', 'utt-next-near'],
+    ['utt-origin', 'utt-next-far'],
+  ]) {
+    repository.upsertEdge({
+      agentId, fromMemoryId, toMemoryId, relation: 'followed_by', direction: 'directed', weight: 1, confidence: 1,
+    });
+  }
+
+  const origin = repository.getMemory('utt-origin');
+  const fullDoc = prepareMemoryEmbeddingDocument(repository, origin);
+  assert.ok(fullDoc.retrievalContext.contextText.length > 2_000, 'Default utterance context must exceed 2000 chars without slicing.');
+  assert.equal(fullDoc.text.isWellFormed(), true);
+  for (const text of [prevFar, prevNear, nextNear, nextFar]) {
+    assert.ok(fullDoc.retrievalContext.contextText.includes(text), 'Full utterance context must retain every complete adjacent message.');
+  }
+  assert.deepEqual(
+    new Set(fullDoc.retrievalContext.sourceMemoryIds),
+    new Set(['utt-prev-far', 'utt-prev-near', 'utt-origin', 'utt-next-near', 'utt-next-far']),
+  );
+
+  const nearBudget = (`程砚：${prevNear}\n铃音：${nextNear}`).length + 10;
+  const budgeted = prepareMemoryEmbeddingDocument(repository, origin, { maximumContextChars: nearBudget });
+  assert.equal(budgeted.text.isWellFormed(), true);
+  assert.equal(budgeted.retrievalContext.contextText, `程砚：${prevNear}\n铃音：${nextNear}`);
+  assert.deepEqual(
+    new Set(budgeted.retrievalContext.sourceMemoryIds),
+    new Set(['utt-prev-near', 'utt-origin', 'utt-next-near']),
+  );
+
+  // Provider-declared maxInputChars trims to complete adjacent messages and passes persistence hash recheck.
+  const baseLength = buildMemoryEmbeddingDocument(origin).length + '\n检索上下文：'.length;
+  const singleNearMaxInputChars = baseLength + (`程砚：${prevNear}`).length + 20;
+  const provider = fakeProvider();
+  provider.maxInputChars = singleNearMaxInputChars;
+  const synced = await syncMemoryEmbeddings({
+    repository, agentId, embeddingProvider: provider, memoryIds: ['utt-origin'],
+  });
+  assert.equal(synced.status, 'ready');
+  assert.equal(synced.added, 1);
+  assert.equal(synced.failed, 0);
+  const embedded = provider.calls[0][0];
+  assert.ok(embedded.length <= singleNearMaxInputChars);
+  assert.equal(embedded.isWellFormed(), true);
+  assert.ok(embedded.includes(prevNear));
+  assert.ok(!embedded.includes(nextNear));
+  assert.ok(!embedded.includes(prevFar));
+  const storedRow = repository.listEmbeddings(agentId, provider.model, { memoryIds: ['utt-origin'] })[0];
+  assert.deepEqual(new Set(JSON.parse(storedRow.source_memory_ids_json)), new Set(['utt-prev-near', 'utt-origin']));
+
+  // When every adjacent message individually exceeds the context budget, omit neighbors cleanly instead of splitting UTF-16 pairs.
+  const tinyDoc = prepareMemoryEmbeddingDocument(repository, origin, { maximumContextChars: 40 });
+  assert.equal(tinyDoc.retrievalContext.contextText, '');
+  assert.deepEqual(tinyDoc.retrievalContext.sourceMemoryIds, ['utt-origin']);
+});
+
+test('retrieval context proposal and critique reject >12 queryTerms or issues explicitly instead of slicing', async t => {
+  const twelveTerms = Array.from({ length: 12 }, (_, index) => `青港检索词${index + 1}`);
+  const thirteenTerms = [...twelveTerms, '青港检索词13'];
+  assert.equal(parseMemoryRetrievalContextProposal({
+    context: '这条记忆记录程砚在青港整理北极星项目的背景。',
+    queryTerms: twelveTerms,
+  }).queryTerms.length, 12);
+  assert.throws(() => parseMemoryRetrievalContextProposal({
+    context: '这条记忆记录程砚在青港整理北极星项目的背景。',
+    queryTerms: thirteenTerms,
+  }), /不能超过 12 条/u);
+
+  const twelveIssues = Array.from({ length: 12 }, (_, index) => `问题${index + 1}：缺少依据`);
+  const thirteenIssues = [...twelveIssues, '问题13：主体不一致'];
+  assert.equal(parseMemoryRetrievalContextCritique({
+    approved: false,
+    issues: twelveIssues,
+  }).issues.length, 12);
+  assert.throws(() => parseMemoryRetrievalContextCritique({
+    approved: false,
+    issues: thirteenIssues,
+  }), /不能超过 12 条/u);
+
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+  const proposalOverflow = await generateMemoryRetrievalContexts({
+    repository,
+    agentId: 'agent-test',
+    memoryIds: ['museum-event'],
+    proposer: async () => ({
+      model: 'fake-context-model',
+      output: { context: '这条记忆记录程砚参观青港展馆的经过。', queryTerms: thirteenTerms },
+    }),
+    critic: async () => ({ model: 'fake-critic-model', output: { approved: true, issues: [] } }),
+  });
+  assert.equal(proposalOverflow.status, 'error');
+  assert.equal(proposalOverflow.failed, 1);
+  assert.match(proposalOverflow.results[0].error, /不能超过 12 条/u);
+  assert.equal(repository.getCurrentMemoryRetrievalContext('museum-event'), null);
+
+  const criticOverflow = await generateMemoryRetrievalContexts({
+    repository,
+    agentId: 'agent-test',
+    memoryIds: ['museum-event'],
+    proposer: async () => ({
+      model: 'fake-context-model',
+      output: { context: '这条记忆记录程砚参观青港展馆的经过。', queryTerms: ['青港展馆'] },
+    }),
+    critic: async () => ({
+      model: 'fake-critic-model',
+      output: { approved: false, issues: thirteenIssues },
+    }),
+  });
+  assert.equal(criticOverflow.status, 'error');
+  assert.equal(criticOverflow.failed, 1);
+  assert.match(criticOverflow.results[0].error, /不能超过 12 条/u);
+  assert.equal(repository.getCurrentMemoryRetrievalContext('museum-event'), null);
 });

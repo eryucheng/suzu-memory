@@ -25,9 +25,28 @@ export const APPLIED_RELATION_JOIN = `LEFT JOIN memory_relation_proposals AS pro
     JOIN source_records source ON source.id = evidence.source_id
     WHERE evidence.proposal_id = proposal.id AND source.lifecycle <> 'active')`;
 
+function resolveRelationLimit(options) {
+  const raw = options?.maximumExplanatoryRelations;
+  if (raw == null || raw === Infinity) return Infinity;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new RangeError('maximumExplanatoryRelations must be a non-negative integer.');
+  }
+  return raw;
+}
+
+function attachOmittedRelations(relations, omittedByMemoryId, omittedCount) {
+  return Object.defineProperties(relations, {
+    omittedByMemoryId: { value: omittedByMemoryId },
+    omittedCount: { value: omittedCount },
+  });
+}
+
 /** A record's explanation stays stable when other returned records or graph paths change. */
-export function readRelationContext({ database, agentId, nodes, eligibleMemoryIds, options }) {
-  if (!nodes.length) return [];
+export function readRelationContext({ database, agentId, nodes, eligibleMemoryIds, options = {} }) {
+  const limit = resolveRelationLimit(options);
+  const omittedByMemoryId = new Map();
+  let omittedCount = 0;
+  if (!nodes.length) return attachOmittedRelations([], omittedByMemoryId, 0);
   const types = Object.keys(MEMORY_EXPLANATORY_RELATIONS);
   const query = database.prepare(`SELECT edge.*, json_extract(proposal.metadata_json, '$.personSpans') AS person_spans
     FROM memory_edges edge
@@ -35,19 +54,23 @@ export function readRelationContext({ database, agentId, nodes, eligibleMemoryId
     WHERE edge.agent_id = ? AND edge.to_memory_id = ? AND edge.relation IN (${types.map(() => '?').join(',')})
       AND proposal.review_state IN ('pending', 'accepted') AND edge.weight * edge.confidence >= ?
     ORDER BY edge.weight * edge.confidence DESC, edge.id`);
-  const limit = Math.max(1, Math.min(2, Math.trunc(Number(options.maximumActivationWork) || 100)));
   const minimum = minimumRelationStrength(options);
   const visible = id => {
     const args = [agentId, id, ...types, minimum];
     const edges = [];
+    let omitted = 0;
     for (const edge of query.iterate?.(...args) ?? query.all(...args)) {
       if (!eligibleMemoryIds.has(edge.from_memory_id)) continue;
-      edges.push(edge);
-      if (edges.length === limit) break;
+      if (edges.length < limit) edges.push(edge);
+      else omitted++;
+    }
+    if (omitted > 0) {
+      omittedByMemoryId.set(id, omitted);
+      omittedCount += omitted;
     }
     return edges;
   };
-  return nodes.filter(node => eligibleMemoryIds.has(node.id)).flatMap(node => visible(node.id)
+  const relations = nodes.filter(node => eligibleMemoryIds.has(node.id)).flatMap(node => visible(node.id)
     .map(edge => {
       const metadata = JSON.parse(edge.metadata_json);
       const spans = JSON.parse(edge.person_spans);
@@ -59,4 +82,5 @@ export function readRelationContext({ database, agentId, nodes, eligibleMemoryId
         scope: scope.text, personSpans: { rationale: rationaleValue.personSpans, scope: scope.personSpans },
         evidenceSourceIds: metadata.evidenceSourceIds };
     }));
+  return attachOmittedRelations(relations, omittedByMemoryId, omittedCount);
 }

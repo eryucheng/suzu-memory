@@ -262,11 +262,16 @@ export function selectRetrievalContext({ database, repository, reader, structure
     revisions: discovered.revisions, disputes, nodeById, allowsSource,
     maximum, stateView, options });
   const relationsByTarget = new Map();
+  const omittedRelationsByTarget = new Map();
   function relationsFor(nodes) {
     const unread = nodes.filter(node => !relationsByTarget.has(node.id));
     for (const node of unread) relationsByTarget.set(node.id, []);
-    for (const relation of readRelationContext({ database, agentId, nodes: unread, eligibleMemoryIds, options })) {
+    const read = readRelationContext({ database, agentId, nodes: unread, eligibleMemoryIds, options });
+    for (const relation of read) {
       relationsByTarget.get(relation.toMemoryId).push(relation);
+    }
+    for (const [memoryId, count] of read.omittedByMemoryId || []) {
+      if (count > 0) omittedRelationsByTarget.set(memoryId, count);
     }
     return nodes.flatMap(node => relationsByTarget.get(node.id));
   }
@@ -319,8 +324,15 @@ export function selectRetrievalContext({ database, repository, reader, structure
       neighborBoostedIds, eligibleMemoryIds, excludedMemoryIds: excluded,
     })
     : undefined;
+  const relations = relationsFor(material);
+  const omittedRelationsByMemoryId = new Map();
+  for (const node of material) {
+    const omitted = omittedRelationsByTarget.get(node.id);
+    if (omitted > 0) omittedRelationsByMemoryId.set(node.id, omitted);
+  }
   return { nodes, paths: discovered.paths.filter(path => selected.has(path.memoryId)),
-    relations: relationsFor(material),
+    relations,
+    ...(omittedRelationsByMemoryId.size && { omittedRelationsByMemoryId }),
     revisionEvidenceAvailable,
     scopedExceptionIds, episodeParentByChildId, utteranceContextNeighborsById,
     activation: discovered.activation, selection: audit, seeds,

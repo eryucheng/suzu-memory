@@ -7,6 +7,7 @@ import {
   materializeStateEvidenceMemory,
   openMemoryDatabase,
 } from "../src/index.mjs";
+import { stateEvidenceMayRestore } from "../src/state-evidence-memory.mjs";
 
 function setup() {
   const database = openMemoryDatabase(":memory:");
@@ -388,12 +389,13 @@ function recordLetterObservation(repository, { source, utterance }, {
   });
 }
 
-test("state-evidence deduplicates by source_id, bounds long-letter copies, and tracks observation lifecycle", t => {
+test("state-evidence deduplicates by source_id, preserves full verbatim long-letter text, and tracks observation lifecycle", t => {
   const { database, repository } = setup();
   t.after(() => database.close());
   const agentId = "agent-test";
   const filler = "这是一段很长的家书背景寒暄内容，讲述最近天气、花园里的桂花、邻里琐事和日常买菜安排。".repeat(20);
-  const longLetter = `${filler}另外林岚说她退休前是测绘工程师。她还提到每周二晚上固定去合唱团排练。排练的时候她必须随身带便携制氧机。${filler}`;
+  const trailingClause = "不过她最后特别补充说，雨雪天绝对不去合唱团排练，也不再接测绘顾问的活。";
+  const longLetter = `${filler}另外林岚说她退休前是测绘工程师。她还提到每周二晚上固定去合唱团排练。排练的时候她必须随身带便携制氧机。${filler}${trailingClause}`;
   assert.ok(longLetter.length > 900);
   const occurredAt = "2026-09-05T10:00:00.000Z";
   const letter = createLongLetter(repository, {
@@ -418,22 +420,19 @@ test("state-evidence deduplicates by source_id, bounds long-letter copies, and t
   assert.equal(activeEvidence.length, 1);
   const [node] = activeEvidence;
   assert.deepEqual(node.metadata.stateEvidence.observationIds, observations.map(obs => obs.id));
-  assert.ok(node.content.length <= 240 + "Mio：".length, `content too long: ${node.content.length}`);
-  assert.ok(!node.content.includes(longLetter));
+  assert.equal(node.content, `Mio：${longLetter}`);
+  assert.ok(node.content.includes(trailingClause));
   assert.match(node.content, /测绘工程师/u);
   assert.match(node.content, /合唱团排练/u);
   assert.match(node.content, /便携制氧机/u);
 
-  // Withdrawing 1 of 3 observations keeps the deduplicated node active and purges stale title/content/FTS.
+  // Withdrawing 1 of 3 observations keeps the deduplicated node active, removes withdrawn label from title, and retains full verbatim content.
   repository.withdrawStateEvidenceObservation({ agentId, observationId: observations[0].id });
   const afterWithdrawOne = repository.getMemory(node.id);
   assert.equal(afterWithdrawOne.status, "active");
   assert.deepEqual(afterWithdrawOne.metadata.stateEvidence.observationIds, [observations[1].id, observations[2].id]);
   assert.ok(!afterWithdrawOne.title.includes("测绘工程师"), `stale title: ${afterWithdrawOne.title}`);
-  assert.ok(!afterWithdrawOne.content.includes("测绘工程师"), `stale content: ${afterWithdrawOne.content}`);
-  assert.match(afterWithdrawOne.content, /合唱团排练/u);
-  assert.match(afterWithdrawOne.content, /便携制氧机/u);
-  assert.ok(!repository.search(agentId, "测绘工程师").some(hit => hit.id === node.id));
+  assert.equal(afterWithdrawOne.content, `Mio：${longLetter}`);
   assert.ok(repository.search(agentId, "合唱团排练").some(hit => hit.id === node.id));
   assert.ok(repository.search(agentId, "便携制氧机").some(hit => hit.id === node.id));
 
@@ -483,12 +482,10 @@ test("state-evidence isolates multiple subjects in one long letter and preserves
   assert.equal(qingNode.subject_key, "entity:luqing");
   assert.deepEqual(repository.listMemoryEntities(hanNode.id).map(e => e.id), [laoHan.id]);
   assert.deepEqual(repository.listMemoryEntities(qingNode.id).map(e => e.id), [luQing.id]);
-  assert.ok(hanNode.content.length <= 240 + "Mio：".length);
-  assert.ok(qingNode.content.length <= 240 + "Mio：".length);
-  assert.match(hanNode.content, /普洱/u);
-  assert.doesNotMatch(hanNode.content, /加班/u);
-  assert.match(qingNode.content, /加班/u);
-  assert.doesNotMatch(qingNode.content, /普洱/u);
+  assert.equal(hanNode.content, `Mio：${longLetter}`);
+  assert.equal(qingNode.content, `Mio：${longLetter}`);
+  assert.match(hanNode.title, /老韩/u);
+  assert.match(qingNode.title, /陆青/u);
 
   // Withdrawing subject A archives only subject A; subject B remains intact.
   repository.withdrawStateEvidenceObservation({ agentId, observationId: observations[0].id });
@@ -499,7 +496,7 @@ test("state-evidence isolates multiple subjects in one long letter and preserves
   assert.equal(qingAfter.content, qingNode.content);
 });
 
-test("state-evidence paraphrased fallback never resurrects withdrawn subject sentence and bounds dual long sentences", t => {
+test("state-evidence preserves full verbatim content and untruncated multi-object titles across long sentences", t => {
   const { database, repository } = setup();
   t.after(() => database.close());
   const agentId = "agent-test";
@@ -524,39 +521,44 @@ test("state-evidence paraphrased fallback never resurrects withdrawn subject sen
   repository.withdrawStateEvidenceObservation({ agentId, observationId: obs0.id });
   const after = repository.getMemory(merged.memory.id);
   assert.equal(after.status, "active");
-  assert.match(after.content, /固定参加声乐活动/u);
-  assert.ok(!after.content.includes("测绘工程师"), `withdrawn sentence resurrected: ${after.content}`);
+  assert.equal(after.content, `Mio：${paraLetter.source.content}`);
   assert.ok(!after.title.includes("测绘工程师"), `withdrawn title persisted: ${after.title}`);
-  assert.ok(!repository.search(agentId, "测绘工程师").some(hit => hit.id === after.id));
 
-  // Dual long sentences (> 150 chars each) stay within 240 chars and retain both anchor keywords.
+  // Multiple long quoted objects preserve full title (> 80 chars) and full verbatim text (> 240 chars).
   const pad = "补充记录了很多现场细节与沿途所见以及时间地点安排说明内容".repeat(5);
-  const sentenceA = `前半段${pad}主线关键词星海天文馆观测计划${pad}结束。`;
-  const sentenceB = `后半段${pad}次线关键词青岚植物园标本整理${pad}结束。`;
-  assert.ok(sentenceA.length > 150 && sentenceB.length > 150);
+  const objectA = "青港北极星天文观测与星图整理长期专项计划第一阶段";
+  const objectB = "青港北极星海岸植物标本采样与风干归档专项计划第二阶段";
+  const objectC = "青港北极星潮汐记录与港口灯塔巡检备忘专项计划第三阶段";
+  const fullDualContent = `${filler}前半段${pad}${objectA}${pad}结束。后半段${pad}${objectB}${pad}${objectC}，但冬季封航期间不安排出海。${filler}`;
   const dualLetter = createLongLetter(repository, {
     agentId, externalId: "dual-long-sentence-1", utteranceId: "utterance-dual-long", occurredAt,
-    content: `${filler}${sentenceA}${sentenceB}${filler}`,
+    content: fullDualContent,
   });
   const dualObs = [
-    { index: 0, key: "linlan:astro", label: "星海天文馆", value: "星海天文馆观测计划" },
-    { index: 1, key: "linlan:botany", label: "青岚植物园", value: "青岚植物园标本整理" },
+    { index: 0, key: "linlan:astro", label: objectA, value: objectA },
+    { index: 1, key: "linlan:botany", label: objectB, value: objectB },
+    { index: 2, key: "linlan:tide", label: objectC, value: objectC },
   ].map(item => recordLetterObservation(repository, dualLetter, {
     agentId, batchId: "dual-long-batch", groupId: "dual-long-group", prefix: "dual", family: "habit", ...item,
   }));
-  materializeStateEvidenceMemory(repository, dualObs[0]);
-  const dualNode = materializeStateEvidenceMemory(repository, dualObs[1]).memory;
-  assert.ok(dualNode.content.length <= 240 + "Mio：".length, `dual content too long: ${dualNode.content.length}`);
-  assert.match(dualNode.content, /星海天文馆观测计划/u);
-  assert.match(dualNode.content, /青岚植物园标本整理/u);
+  for (const obs of dualObs) materializeStateEvidenceMemory(repository, obs);
+  const dualNode = materializeStateEvidenceMemory(repository, dualObs[2]).memory;
+  assert.equal(dualNode.content, `Mio：${fullDualContent}`);
+  assert.ok(dualNode.content.includes("但冬季封航期间不安排出海"));
+  assert.ok(dualNode.title.length > 80, `expected untruncated title > 80 chars, got ${dualNode.title.length}`);
+  assert.ok(!dualNode.title.endsWith("…"));
+  assert.ok(dualNode.title.includes(objectA));
+  assert.ok(dualNode.title.includes(objectB));
+  assert.ok(dualNode.title.includes(objectC));
 });
 
-test("preference-evidence bounds long-letter content to excerpt instead of copying full text", t => {
+test("preference-evidence preserves full long-letter verbatim text including trailing negation and exceptions", t => {
   const { database, repository } = setup();
   t.after(() => database.close());
   const agentId = "agent-test";
-  const filler = "这封长信先聊了最近天气转凉、阳台上绿植长势和邻居家装修进度等闲话。".repeat(20);
-  const longLetter = `${filler}林岚跟我提过她最喜欢喝桂花乌龙茶。${filler}`;
+  const filler = "这封长信先聊了最近青港天气转凉、阳台上绿植长势和邻居家装修进度等闲话。".repeat(20);
+  const exceptionClause = "不过她只喝无糖的桂花乌龙茶，绝对不喝加奶精的奶茶版本。";
+  const longLetter = `${filler}程岚跟我提过她最喜欢喝桂花乌龙茶。${filler}${exceptionClause}`;
   assert.ok(longLetter.length > 900);
   const letter = createLongLetter(repository, {
     agentId, externalId: "pref-long-letter-1", utteranceId: "utterance-pref-long",
@@ -564,12 +566,74 @@ test("preference-evidence bounds long-letter content to excerpt instead of copyi
   });
   const obs = recordLetterObservation(repository, letter, {
     agentId, batchId: "pref-long-batch", groupId: "pref-long-group", prefix: "pref-long", index: 0,
-    family: "preference", key: "linlan:pref:osmanthus-oolong", label: "桂花乌龙茶", value: "桂花乌龙茶",
+    subjectKey: "entity:chenglan", subjectName: "程岚",
+    family: "preference", key: "chenglan:pref:osmanthus-oolong", label: "桂花乌龙茶", value: "桂花乌龙茶",
   });
   const prefNode = materializeStateEvidenceMemory(repository, obs)?.memory;
   assert.ok(prefNode);
   assert.ok(prefNode.id.startsWith("preference-evidence-"));
-  assert.ok(prefNode.content.length <= 240 + "Mio：".length, `pref content too long: ${prefNode.content.length}`);
-  assert.ok(!prefNode.content.includes(longLetter));
-  assert.match(prefNode.content, /桂花乌龙茶/u);
+  assert.equal(prefNode.content, `Mio：${longLetter}`);
+  assert.ok(prefNode.content.includes(exceptionClause));
+});
+
+test("legacy excerpted state-evidence and preference-evidence nodes remain readable, version-matched, restorable, and invalidatable", t => {
+  const { database, repository } = setup();
+  t.after(() => database.close());
+  const agentId = "agent-test";
+  const occurredAt = "2026-09-09T10:00:00.000Z";
+  const filler = "程砚在青港北极星项目周报里记录了大量场地布置和物资采购明细。".repeat(12);
+  const longText = `${filler}程岚说她平时喜欢去青港书局看书，但在雨天只待在家里不外出。${filler}`;
+  const letter = createLongLetter(repository, {
+    agentId, externalId: "legacy-letter-1", utteranceId: "utterance-legacy-1",
+    occurredAt, content: longText,
+  });
+  const stateObs = recordLetterObservation(repository, letter, {
+    agentId, batchId: "legacy-batch", groupId: "legacy-group", prefix: "legacy-state", index: 0,
+    subjectKey: "entity:chenglan", subjectName: "程岚",
+    family: "habit", key: "chenglan:reading", label: "青港书局", value: "青港书局看书",
+  });
+  const prefObs = recordLetterObservation(repository, letter, {
+    agentId, batchId: "legacy-batch", groupId: "legacy-group", prefix: "legacy-pref", index: 1,
+    subjectKey: "entity:chenglan", subjectName: "程岚",
+    family: "preference", key: "chenglan:pref:bookstore", label: "青港书局", value: "青港书局",
+  });
+  const freshState = materializeStateEvidenceMemory(repository, stateObs).memory;
+  const freshPref = materializeStateEvidenceMemory(repository, prefObs).memory;
+
+  // Simulate legacy DB rows that had 240-char excerpted content and 80-char truncated titles.
+  const legacyExcerpt = "Mio：…程岚说她平时喜欢去青港书局看书…";
+  const legacyTitle = "关于程岚的转述 · 青港书局…";
+  database.prepare("UPDATE memory_nodes SET title = ?, content = ? WHERE id IN (?, ?)")
+    .run(legacyTitle, legacyExcerpt, freshState.id, freshPref.id);
+
+  const oldState = repository.getMemory(freshState.id);
+  const oldPref = repository.getMemory(freshPref.id);
+  assert.equal(oldState.content, legacyExcerpt);
+  assert.equal(oldPref.content, legacyExcerpt);
+  assert.equal(stateEvidenceMayRestore(repository, oldState), true);
+  assert.equal(stateEvidenceMayRestore(repository, oldPref), true);
+
+  // Re-materializing same observation recognizes matching version and keeps existing active node cleanly.
+  assert.equal(materializeStateEvidenceMemory(repository, stateObs).memory.id, oldState.id);
+  assert.equal(materializeStateEvidenceMemory(repository, prefObs).memory.id, oldPref.id);
+
+  // Utterance delete & restore cycle works on legacy nodes.
+  repository.setMemoryDeleted({ agentId, memoryId: letter.utterance.id, deleted: true });
+  assert.equal(repository.getMemory(oldState.id).status, "archived");
+  assert.equal(repository.getMemory(oldPref.id).status, "archived");
+  repository.setMemoryDeleted({ agentId, memoryId: letter.utterance.id, deleted: false });
+  assert.equal(repository.getMemory(oldState.id).status, "active");
+  assert.equal(repository.getMemory(oldPref.id).status, "active");
+
+  // Withdrawing the observation archives the legacy state node; editing the source invalidates the legacy preference node.
+  repository.withdrawStateEvidenceObservation({ agentId, observationId: stateObs.id });
+  assert.equal(repository.getMemory(oldState.id).status, "archived");
+  assert.equal(stateEvidenceMayRestore(repository, oldState), false);
+
+  repository.upsertSource({
+    agentId, sourceKind: "conversation", externalId: "legacy-letter-1", occurredAt, speaker: "Mio",
+    content: "青港书局周报已更正。", metadata: { speakerIdentity: { actorRole: "other", actorKey: "mio" } },
+  });
+  assert.equal(repository.getMemory(oldPref.id).status, "archived");
+  assert.equal(stateEvidenceMayRestore(repository, oldPref), false);
 });

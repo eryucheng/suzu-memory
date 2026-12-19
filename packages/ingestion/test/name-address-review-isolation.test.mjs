@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
-import { NAME_ADDRESS_REVIEW_SCHEMA_NAME, buildLongTermExtractionInput, mapExtractionDraft } from '@suzu-memory/extraction';
+import { MemoryRepository, modelRequestTokenBudget, openMemoryDatabase, prepareModelRequest } from '@suzu-memory/core';
+import { NAME_ADDRESS_REVIEW_SCHEMA_NAME, buildLongTermExtractionInput, inspectDecodedLongTermExtraction, decodeLongTermExtractionOutput, mapExtractionDraft } from '@suzu-memory/extraction';
 import { assertMemoryTaskRequest, validateMemoryExtractionOutput } from '@suzu-memory/service';
 import { appendCompanionEvents, processPendingCompanionEvents } from '../src/index.mjs';
 import { repairExtractionCandidates } from '../src/extraction-repair.mjs';
+import { reviewExtractionBatchPeople } from '../src/name-address-review.mjs';
 
 const AGENT_ID = 'companion-name-review-iso';
 const IDENTITY = Object.freeze({ spaceId: AGENT_ID, companionId: AGENT_ID, companionName: '小铃', primaryUserId: 'user-1', primaryUserName: '林致' });
@@ -602,7 +603,7 @@ test('fix omitting name reuses rawName when updating aliases or quote, and fails
   assert.equal(people.some(e => e.canonical_name === '方宁'), false);
 });
 
-test('buildContextSummary slices astral code points cleanly and legacy reviewedEntityRefs in saved repair state is ignored', async t => {
+test('buildContextSummary preserves full >240-code-point astral summary and legacy reviewedEntityRefs in saved repair state is ignored', async t => {
   const db = openMemoryDatabase(':memory:');
   const repo = new MemoryRepository(db);
   t.after(() => db.close());
@@ -638,8 +639,8 @@ test('buildContextSummary slices astral code points cleanly and legacy reviewedE
 
   assert.equal(res.status, 'processed');
   assert.equal(capturedSummary.isWellFormed(), true);
-  assert.equal(Array.from(capturedSummary).length, 240);
-  assert.ok(capturedSummary.endsWith('...'));
+  assert.equal(Array.from(capturedSummary).length, 250);
+  assert.equal(capturedSummary, astralContent);
 
   const built = buildLongTermExtractionInput({
     identity: { ...IDENTITY, agentId: AGENT_ID },
@@ -665,4 +666,222 @@ test('buildContextSummary slices astral code points cleanly and legacy reviewedE
   });
   assert.ok(legacyRes.state);
   assert.equal(Object.hasOwn(legacyRes.state, 'reviewedEntityRefs'), false);
+});
+
+test('name-address review sends full >240-char summary and >20-turn window within token budget, and explicitly annotates omitted intervals when single-item token budget requires trimming', async t => {
+  const rosterIdentity = Object.freeze({
+    spaceId: 'companion-roster-review',
+    companionId: 'companion-roster-review',
+    companionName: '铃音',
+    primaryUserId: 'chengyan',
+    primaryUserName: '程砚',
+  });
+  const makeRosterEvent = (id, text, minute) => ({
+    eventId: id,
+    eventType: 'conversation.turn',
+    occurredAt: `2026-09-12T09:${String(minute).padStart(2, '0')}:00.000Z`,
+    knownAt: `2026-09-12T09:${String(minute).padStart(2, '0')}:00.000Z`,
+    recordedAt: `2026-09-12T09:${String(minute).padStart(2, '0')}:00.000Z`,
+    actor: { id: rosterIdentity.primaryUserId, role: 'user', name: rosterIdentity.primaryUserName },
+    content: { text },
+    source: { kind: 'chat', locator: `chat://${id}` },
+  });
+
+  const previousContextEvents = [
+    makeRosterEvent('ctx-1', '昨天在青港码头开会时，同事顾言把北极星接口方案讲了一遍。', 1),
+    makeRosterEvent('ctx-2', '沈柚也顺路过来听了一段讨论。', 2),
+    makeRosterEvent('ctx-3', '程岚提醒大家把会议纪要发给秦川备份。', 3),
+  ];
+  const coreEvents = [];
+  for (let i = 1; i <= 22; i++) {
+    const text = i === 2
+      ? '大家平时都叫顾言老顾，他负责青港这边的北极星联调排期。'
+      : i === 22
+        ? '这位同事刚才把最终联调清单发到群里了。'
+        : `第 ${i} 轮讨论：围绕北极星在青港节点的部署步骤、日志采样频率、重试窗口与巡检记录继续核对细节。`;
+    coreEvents.push(makeRosterEvent(`turn-${i}`, text, 10 + i));
+  }
+  const longSummaryContent = `${'程砚记录了北极星在青港节点的完整联调回顾：'.repeat(13)}最后确认由顾言负责跟进验收。`;
+  assert.ok(Array.from(longSummaryContent).length > 240);
+
+  // Part 1: Within real token budget -> all 25 turns (3 earlier context + 22 core) and >240-char contextSummary delivered intact
+  const dbFull = openMemoryDatabase(':memory:');
+  const repoFull = new MemoryRepository(dbFull);
+  t.after(() => dbFull.close());
+  appendCompanionEvents({ repository: repoFull, agentId: rosterIdentity.companionId, identity: rosterIdentity, events: coreEvents });
+
+  let fullReviewPayload = null;
+  const fullRes = await processPendingCompanionEvents({
+    repository: repoFull,
+    agentId: rosterIdentity.companionId,
+    identity: rosterIdentity,
+    previousContextEvents,
+    generator: async request => {
+      assertMemoryTaskRequest(request);
+      if (request.schemaName === 'long-term-memory-extraction-v4') {
+        return {
+          model: 'extract-model',
+          output: {
+            entities: [{ ref: 'E1', kind: 'person', name: '顾言', aliases: ['老顾'], evidence: { sourceRef: 'M0022', quote: '这位同事' } }],
+            memories: [eventMemory({ title: '顾言发联调清单', content: longSummaryContent, subject: { ref: 'E1' }, entityRefs: ['E1'], evidence: ['M0022'] })],
+          },
+        };
+      }
+      assert.equal(request.schemaName, NAME_ADDRESS_REVIEW_SCHEMA_NAME);
+      fullReviewPayload = JSON.parse(request.input);
+      return { model: 'review-model', output: { items: [{ itemId: 'r1', decision: 'confirm' }] } };
+    },
+  });
+
+  assert.equal(fullRes.status, 'processed');
+  assert.ok(fullReviewPayload);
+  assert.equal(fullReviewPayload.items[0].contextSummary, longSummaryContent);
+  assert.equal(fullReviewPayload.sourceMessages.length, 25);
+  assert.equal(fullReviewPayload.sourceMessages.some(entry => entry.omitted), false);
+  assert.equal(fullReviewPayload.items[0].relatedSourceRefs.length, 25);
+  assert.ok(fullReviewPayload.items[0].relatedSourceRefs.includes('C0001'));
+  assert.ok(fullReviewPayload.items[0].relatedSourceRefs.includes('M0011'));
+  assert.ok(fullReviewPayload.items[0].relatedSourceRefs.includes('M0022'));
+
+  // Part 2: Tight single-item real token budget -> trims by real token budget and explicitly marks omitted intervals & counts
+  const verboseBuilt = buildLongTermExtractionInput({
+    identity: { ...rosterIdentity, agentId: rosterIdentity.companionId },
+    previousContextMessages: previousContextEvents.map(ev => ({
+      id: ev.eventId, role: 'user', speaker: rosterIdentity.primaryUserName, text: ev.content.text, timestamp: ev.occurredAt,
+    })),
+    messages: coreEvents.map((ev, index) => ({
+      id: ev.eventId,
+      role: 'user',
+      speaker: rosterIdentity.primaryUserName,
+      timestamp: ev.occurredAt,
+      text: index === 1 || index === 21
+        ? ev.content.text
+        : `${ev.content.text} ${'北极星青港联调环境配置核查与验收清单记录。'.repeat(6)}`,
+    })),
+  });
+  const decodedVerbose = decodeLongTermExtractionOutput({
+    entities: [{ ref: 'E1', kind: 'person', name: '顾言', aliases: ['老顾'], evidence: { sourceRef: 'M0022', quote: '这位同事' } }],
+    memories: [eventMemory({ title: '顾言发联调清单', content: longSummaryContent, subject: { ref: 'E1' }, entityRefs: ['E1'], evidence: ['M0022'] })],
+  }, verboseBuilt);
+  const inspectedVerbose = inspectDecodedLongTermExtraction(decodedVerbose, verboseBuilt);
+  assert.equal(inspectedVerbose.failures.length, 0);
+
+  let trimmedReviewRequest = null;
+  let trimmedReviewPayload = null;
+  const reviewBudgetLimit = 2200;
+  const trimGenerator = async request => {
+    assertMemoryTaskRequest(request);
+    assert.equal(request.schemaName, NAME_ADDRESS_REVIEW_SCHEMA_NAME);
+    trimmedReviewRequest = request;
+    trimmedReviewPayload = JSON.parse(request.input);
+    return { model: 'review-model', output: { items: [{ itemId: 'r1', decision: 'confirm' }] } };
+  };
+  Object.defineProperty(trimGenerator, 'contextTokenLimit', { value: reviewBudgetLimit, enumerable: true });
+
+  const trimRes = await reviewExtractionBatchPeople({
+    groups: [{
+      memories: inspectedVerbose.output.memories,
+      drafts: inspectedVerbose.validDrafts,
+      indices: inspectedVerbose.validIndices,
+      rawEntities: inspectedVerbose.entities,
+      timeContext: verboseBuilt,
+    }],
+    messages: verboseBuilt.messages,
+    archiveWindows: verboseBuilt.archiveWindows,
+    participants: verboseBuilt.participants,
+    personModel: verboseBuilt.personModel,
+    language: 'zh',
+    generator: trimGenerator,
+  });
+
+  assert.equal(trimRes.reviewed, true);
+  assert.equal(trimRes.decisions.confirm, 1);
+  assert.ok(trimmedReviewRequest && trimmedReviewPayload);
+  const measured = prepareModelRequest(trimmedReviewRequest, modelRequestTokenBudget(trimGenerator), 256);
+  assert.equal(measured.budgetFailure, '');
+  assert.equal(measured.budgetOverflow, '');
+  assert.ok(measured.totalTokens <= reviewBudgetLimit);
+
+  const keptMessages = trimmedReviewPayload.sourceMessages.filter(entry => !entry.omitted);
+  const omissionMarkers = trimmedReviewPayload.sourceMessages.filter(entry => entry.omitted);
+  assert.ok(omissionMarkers.length >= 1, 'Expected explicit omission markers in trimmed sourceMessages');
+  assert.ok(keptMessages.length < 25, 'Expected trimming under tight token budget');
+  assert.deepEqual(trimmedReviewPayload.items[0].relatedSourceRefs, keptMessages.map(entry => entry.ref));
+  assert.ok(keptMessages.some(entry => entry.ref === 'M0022'), 'Must retain primary anchor evidence M0022');
+  assert.ok(keptMessages.some(entry => entry.ref === 'M0002'), 'Must prioritize message M0002 mentioning 顾言/老顾');
+  const omittedTotal = omissionMarkers.reduce((sum, entry) => sum + entry.omittedCount, 0);
+  assert.equal(omittedTotal + keptMessages.length, 25);
+  for (const marker of omissionMarkers) {
+    assert.equal(Object.hasOwn(marker, 'ref'), false, 'Omission markers must not expose a citable ref field');
+    assert.ok(Number.isInteger(marker.omittedCount) && marker.omittedCount >= 1);
+    assert.ok(typeof marker.omittedRange === 'string' && marker.omittedRange.length > 0);
+    assert.match(marker.note, /已省略/u);
+    assert.ok(marker.note.includes(marker.omittedRange));
+    assert.ok(marker.note.includes(String(marker.omittedCount)));
+  }
+
+  // Part 3: English language symmetry for omission markers
+  const enIdentity = Object.freeze({
+    spaceId: 'companion-en-review',
+    companionId: 'companion-en-review',
+    companionName: 'Suzu',
+    primaryUserId: 'owen',
+    primaryUserName: 'Owen',
+  });
+  const enMessages = [];
+  for (let i = 1; i <= 22; i++) {
+    const text = i === 2
+      ? 'Miles owns the Northstar deployment schedule.'
+      : i === 22
+        ? 'That colleague just shared the final Northstar checklist.'
+        : `Turn ${i}: Owen and Tessa reviewed Northstar service logs, retry timing, and deployment validation notes. `.repeat(4);
+    enMessages.push({
+      id: `en-turn-${i}`,
+      role: 'user',
+      speaker: enIdentity.primaryUserName,
+      timestamp: `2026-09-12T10:${String(i).padStart(2, '0')}:00.000Z`,
+      text,
+    });
+  }
+  const enBuilt = buildLongTermExtractionInput({
+    identity: { ...enIdentity, agentId: enIdentity.companionId },
+    messages: enMessages,
+  });
+  const decodedEn = decodeLongTermExtractionOutput({
+    entities: [{ ref: 'E1', kind: 'person', name: 'Miles', aliases: [], evidence: { sourceRef: 'M0022', quote: 'That colleague' } }],
+    memories: [eventMemory({ title: 'Miles shared checklist', content: 'Miles shared the Northstar checklist.', subject: { ref: 'E1' }, entityRefs: ['E1'], evidence: ['M0022'] })],
+  }, enBuilt);
+  const inspectedEn = inspectDecodedLongTermExtraction(decodedEn, enBuilt);
+  assert.equal(inspectedEn.failures.length, 0);
+
+  let enReviewPayload = null;
+  const enGenerator = async request => {
+    assert.equal(request.schemaName, NAME_ADDRESS_REVIEW_SCHEMA_NAME);
+    enReviewPayload = JSON.parse(request.input);
+    return { model: 'review-model', output: { items: [{ itemId: 'r1', decision: 'confirm' }] } };
+  };
+  Object.defineProperty(enGenerator, 'contextTokenLimit', { value: 2200, enumerable: true });
+
+  const enRes = await reviewExtractionBatchPeople({
+    groups: [{
+      memories: inspectedEn.output.memories,
+      drafts: inspectedEn.validDrafts,
+      indices: inspectedEn.validIndices,
+      rawEntities: inspectedEn.entities,
+      timeContext: enBuilt,
+    }],
+    messages: enBuilt.messages,
+    archiveWindows: enBuilt.archiveWindows,
+    participants: enBuilt.participants,
+    personModel: enBuilt.personModel,
+    language: 'en',
+    generator: enGenerator,
+  });
+  assert.equal(enRes.reviewed, true);
+  const enMarkers = enReviewPayload.sourceMessages.filter(entry => entry.omitted);
+  assert.ok(enMarkers.length >= 1);
+  for (const marker of enMarkers) {
+    assert.match(marker.note, /Omitted \d+ messages?/u);
+    assert.doesNotMatch(marker.note, /\p{Script=Han}/u);
+  }
 });

@@ -651,17 +651,29 @@ export function inspectMaintenance({ repository, agentId, limit = 100, structure
       THEN 'incomplete' ELSE status END AS outcome, COUNT(*) AS count
     FROM memory_consolidation_runs WHERE agent_id = ? GROUP BY outcome
   `).all(normalizedAgentId).map(row => [row.outcome, row.count]));
+  const failedTaskCount = Object.entries(taskCounts)
+    .filter(([key]) => key.endsWith(":failed"))
+    .reduce((sum, [, count]) => sum + Number(count || 0), 0);
+  const tasksTotal = runnableTaskCount + failedTaskCount;
+  const tasksTruncated = tasks.length < tasksTotal;
+  const stateRequestTotal = Object.values(stateRequestCounts).reduce((sum, count) => sum + count, 0);
+  const stateRequestsTruncated = stateRequests.length < stateRequestTotal;
   return {
     status: "ready",
     taskCounts,
     structureQueue,
     runnableTaskCount,
+    tasksTotal,
+    tasksHasMore: tasksTruncated,
+    tasksTruncated,
     tasks,
     pendingStateAnalysisRequests: stateRequestCounts.pending,
     stateAnalysisRequests: {
       ...stateRequestCounts,
       completed: Number(stateTotals.completed || 0),
-      total: Object.values(stateRequestCounts).reduce((sum, count) => sum + count, 0),
+      total: stateRequestTotal,
+      hasMore: stateRequestsTruncated,
+      truncated: stateRequestsTruncated,
       items: stateRequests,
     },
     consolidationRuns: {

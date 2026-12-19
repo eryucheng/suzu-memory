@@ -4,7 +4,7 @@ import { selectRetrievalContext } from './context-selection.mjs';
 import { applyRawEvidencePolicy, compareCandidateRank, fuseCandidateLanes, hasExplicitScoreMultiplier,
   isPotentialNeighborBoostedUtterance, isRawEvidenceMemory } from './candidate-selection.mjs';
 export { fuseCandidateLanes } from './candidate-selection.mjs';
-import { deliveredSources, formatRecallCandidate, closedStateLabel, renderRecallOutput, createRecallPersonProjection } from './context-renderer.mjs';
+import { boundedText, deliveredSources, renderRecallCandidate, closedStateLabel, renderRecallOutput, createRecallPersonProjection } from './context-renderer.mjs';
 import { aggregateComparableSourceOrder, createStateReadView, isProvisionalMemory as isProvisionalNode, reportedStateEvidenceAvailable,
   readStructureAvailability, REAL_WORLD_COMPATIBLE_FRAMES, UTTERANCE_EMBEDDING_MINIMUM_WEIGHT,
   readRetrievalCacheStamp, resolveSearchReferenceTime, eventSourceCalendarDate,
@@ -139,7 +139,7 @@ function retrievalTracePayload({
 
 function loadPendingProvisionalNodes(repository, agentId) {
   if (typeof repository.listPendingProvisionalMemories !== "function") return [];
-  return repository.listPendingProvisionalMemories(agentId, { limit: 5_000 })
+  return repository.listPendingProvisionalMemories(agentId, { limit: Infinity })
     .map((node) => ({
       ...node,
       confidence: Number(node.confidence),
@@ -410,7 +410,7 @@ export async function retrieveMemories({
   const { retrievalQuery, temporal, calendarQuery, calendarWindow, calendarOverview, dueReminderWindow } = createRetrievalQueryPlan({
     query: normalizedQuery, time, now: executionTime, timeZone: options.timeZone, strictCalendar: options.strictCalendar });
   const requestedAnchors = [...new Set((Array.isArray(anchorMemoryIds) ? anchorMemoryIds : [])
-    .map(clean).filter(Boolean))].slice(0, 3);
+    .map(clean).filter(Boolean))];
   const resolvedDatabasePath = databasePath === ':memory:' ? databasePath : path.resolve(databasePath);
   const database = openMemoryDatabase(resolvedDatabasePath, { readOnly: true });
   let sourceView = null, transaction = false;
@@ -692,6 +692,42 @@ export async function retrieveMemories({
       if (id && displayed.has(id)) return [{ ...relation, displayMemoryId: id }];
       return displayed.has(relation.toMemoryId) ? [relation] : [];
     });
+    const omittedExplanatoryRelations = {};
+    for (const [memoryId, count] of chain.omittedRelationsByMemoryId || []) {
+      const recipientId = foldedTo.get(memoryId);
+      if (displayed.has(memoryId) || (recipientId && displayed.has(recipientId))) {
+        omittedExplanatoryRelations[memoryId] = count;
+      }
+    }
+    const hasOmittedExplanatoryRelations = Object.keys(omittedExplanatoryRelations).length > 0;
+    const candidateContextMaximum = Math.max(1, Math.trunc(Number(options.maximumContextChars) || 1));
+    const candidateContexts = options.includeCandidateContext ? returnedCandidates.map(candidate => {
+      const header = options.language === 'en'
+        ? `Memory status: ${candidate.node.status}; Reality: ${candidate.node.reality || 'unknown'}; Time status: ${candidate.node.temporal_state || 'unknown'}.\n`
+        : `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n`;
+      if (header.length > candidateContextMaximum) {
+        return {
+          recallContext: boundedText(header, candidateContextMaximum),
+          recallContextTruncated: true,
+        };
+      }
+      const rendered = renderRecallCandidate(candidate.node, {
+        ...options, ...personOptions, ...recallPresentation,
+        maximumContextChars: Math.max(0, candidateContextMaximum - header.length),
+        showRecallDate: laterReports.has(candidate.node.id),
+      });
+      return {
+        recallContext: header + rendered.text,
+        recallContextTruncated: rendered.truncated,
+      };
+    }) : null;
+    const outputBudget = candidateContexts
+      ? {
+          ...output.outputBudget,
+          candidateContextTruncationApplied: candidateContexts.some(item => item.recallContextTruncated),
+          truncatedCandidateCount: candidateContexts.filter(item => item.recallContextTruncated).length,
+        }
+      : output.outputBudget;
     const recordsWithSources = records => records.map(({ document, ...record }) => {
       const evidenceSources = record.evidenceSources ?? deliveredSources({ ...record, document });
       return Object.defineProperty({ ...record, evidenceSources,
@@ -729,10 +765,11 @@ export async function retrieveMemories({
       vectorStatus: vector.status, metadata: {
         temporal, seedRouting, queryRoutes, displayedMemoryIds: displayedIds, evidenceMemoryIds, provisionalMemoryIds: provisionalIds,
         explanatoryRelations: relations,
+        ...(hasOmittedExplanatoryRelations ? { omittedExplanatoryRelations } : {}),
         recalledMemoryIds: displayedIds.filter(id => !provisionalIds.includes(id)),
         focusMemoryId: primary?.id || '', continuationMemoryId: selectedNodes.at(-1)?.id || '',
         continuationAnchorIds: anchors.map(candidate => candidate.node.id),
-        contextSelection, activationField: chain.activation, outputBudget: output.outputBudget,
+        contextSelection, activationField: chain.activation, outputBudget,
         plasticity: { ...appliedPlasticityAudit(plasticityPolicy), loadedMemoryStateCount: accessibility.size,
           adjustedCandidateCount: candidates.filter(candidate => candidate.accessibility).length,
           adjustedEdgeTraversalCount: chain.activation?.plasticity?.adjustedEdgeTraversalCount || 0 },
@@ -745,7 +782,7 @@ export async function retrieveMemories({
           adjustedCandidateCount: candidates.filter(candidate => candidate.affectiveBias).length }),
       } });
     const result = { status, query: normalizedQuery, temporal, searchedMemories: eligibleMemoryIds.size, retrievalMode,
-      candidates: returnedCandidates.map(candidate => ({ memoryId: candidate.node.id,
+      candidates: returnedCandidates.map((candidate, index) => ({ memoryId: candidate.node.id,
         matchedMemoryId: candidate.node.id, kind: candidate.node.kind,
         title: visibleField(candidate.node, 'title'), content: visibleField(candidate.node, 'content'),
         score: candidate.score, lexicalScore: candidate.lexical?.score || 0,
@@ -763,18 +800,16 @@ export async function retrieveMemories({
         naturalDecay: candidate.naturalDecay ? { ...candidate.naturalDecay, bypassed: Boolean(candidate.naturalDecay.bypassed) } : null,
         affectiveBias: candidate.affectiveBias || null, provisional: Boolean(candidate.provisional),
         ...(candidate.neighborBoostedUtterance ? { neighborBoostedUtterance: true } : {}),
-        ...(options.includeCandidateContext ? { recallContext: (options.language === 'en'
-          ? `Memory status: ${candidate.node.status}; Reality: ${candidate.node.reality || 'unknown'}; Time status: ${candidate.node.temporal_state || 'unknown'}.\n`
-          : `记忆状态：${candidate.node.status}；现实范围：${candidate.node.reality || 'unknown'}；时间性质：${candidate.node.temporal_state || 'unknown'}。\n`) + formatRecallCandidate(candidate.node,
-          { ...options, ...personOptions, ...recallPresentation, maximumContextChars: 1000,
-            showRecallDate: laterReports.has(candidate.node.id) }),
+        ...(candidateContexts ? {
+          ...candidateContexts[index],
           ...(recallSources.sourceOrderByMemoryId.get(candidate.node.id)
             ? { sourceOrder: recallSources.sourceOrderByMemoryId.get(candidate.node.id) } : {}),
           ...(recallRelationLinks.revisionLinksByMemoryId.get(candidate.node.id)?.length
             ? { revisionLinks: recallRelationLinks.revisionLinksByMemoryId.get(candidate.node.id) } : {}),
           ...(recallRelationLinks.provenanceLinksByMemoryId.get(candidate.node.id)?.length
             ? { provenanceLinks: recallRelationLinks.provenanceLinksByMemoryId.get(candidate.node.id) } : {}),
-          ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id, laterReports.get(candidate.node.id)?.id].filter(Boolean)) } : {}) } : {}),
+          ...(sourceView ? { eventSources: sourceView.sourcesFor([candidate.node.id, laterReports.get(candidate.node.id)?.id].filter(Boolean)) } : {}),
+        } : {}),
       })),
       records,
       fragments: primary ? [{ memoryId: primary.id, memoryIds: displayedIds, memoryType: primary.kind,
@@ -782,12 +817,13 @@ export async function retrieveMemories({
         evidenceIds: selectedNodes.filter(node => node.kind === 'utterance').map(node => node.id),
         ...(sourceView ? { eventSources: sourceView.sourcesFor(evidenceMemoryIds) } : {}) }] : [],
       context: output.context, personAt, speakerEntityId, language: options.language, guidance: options.guidance,
-      outputBudget: output.outputBudget, matchedEntities: entities.matches,
+      outputBudget, matchedEntities: entities.matches,
       disclosureLevel: !primary ? 'none' : primary.kind === 'utterance' ? 'evidence'
         : selectedNodes.length > 1 ? 'related-memories' : 'conclusion', vector,
       bm25: { status: bm25.status, audit: bm25.audit }, trace, seedRouting, queryRoutes,
       graph: { seedId: chain.seeds.candidates[0]?.node.id || primaryCandidate?.node.id || '', nodeIds: selectedMemoryIds,
         relations,
+        ...(hasOmittedExplanatoryRelations ? { omittedExplanatoryRelations } : {}),
         edgeIds: [...new Set(paths.flatMap(path => path.edges.map(edge => edge.edgeId)))],
         selectedMemoryIds, paths, activationField: chain.activation, contextSelection,
         evidenceMemoryIds: selectedNodes.filter(node => node.kind === 'utterance').map(node => node.id),

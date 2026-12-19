@@ -3,6 +3,7 @@ import {
   assertEventSourceExecutionCurrent,
   entityLabelKey,
   entityLabelOccurs,
+  fitModelRequestContext,
   modelRequestFailureKind,
   modelRequestTokenBudget,
   personRoleCode,
@@ -356,7 +357,7 @@ function combinedUsage(receipts) {
 
 function buildBatchReviewRequest({ stage, language, items, sourceMessages, people, sourceMaterial }) {
   const referenced = new Set(items.flatMap(item => Array.isArray(item.relatedSourceRefs) ? item.relatedSourceRefs : []));
-  const scopedSources = sourceMessages.filter(source => referenced.has(source.ref));
+  const scopedSources = sourceMessages.filter(source => source?.omitted || referenced.has(source.ref));
   const hasPeople = people && Object.keys(people).length > 0;
   return {
     schemaName: NAME_ADDRESS_REVIEW_SCHEMA_NAME,
@@ -375,6 +376,203 @@ function buildBatchReviewRequest({ stage, language, items, sourceMessages, peopl
   };
 }
 
+function formatBudgetTrimmedSummary(text, maxCodePoints, { language = 'zh' } = {}) {
+  const chars = Array.from(clean(text));
+  if (chars.length <= maxCodePoints) return chars.join('');
+  const english = language === 'en';
+  const total = chars.length;
+  const markerFor = omitted => english
+    ? ` ... (original length ${total} chars, truncated: omitted ${omitted} middle chars) ... `
+    : `…（原长 ${total} 字，已截断，省略中间 ${omitted} 字）…`;
+  const maxMarkerLen = Array.from(markerFor(total)).length;
+  if (maxCodePoints <= maxMarkerLen) {
+    return english
+      ? `[omitted ${total} chars to fit token budget]`
+      : `（因超出 token 预算，已省略原长 ${total} 字摘要）`;
+  }
+  const budgetChars = maxCodePoints - maxMarkerLen;
+  const headLen = Math.ceil(budgetChars * 0.6);
+  const tailLen = budgetChars - headLen;
+  const omitted = total - headLen - tailLen;
+  return `${chars.slice(0, headLen).join('')}${markerFor(omitted)}${tailLen > 0 ? chars.slice(total - tailLen).join('') : ''}`;
+}
+
+function fitSingleItemReviewRequest({
+  stage,
+  language,
+  item,
+  sourceMessages,
+  people,
+  sourceMaterial,
+  anchorSourceRefs,
+  budget,
+  estimatedOutputTokens,
+}) {
+  const fullRequest = buildBatchReviewRequest({ stage, language, items: [item], sourceMessages, people, sourceMaterial });
+  const fullPacket = prepareModelRequest(fullRequest, budget, estimatedOutputTokens);
+  if (!fullPacket.budgetFailure && !fullPacket.budgetOverflow) {
+    return fullPacket.request;
+  }
+
+  const referenced = new Set(Array.isArray(item.relatedSourceRefs) ? item.relatedSourceRefs : []);
+  const scopedSources = sourceMessages.filter(source => referenced.has(source.ref));
+
+  const buildTrimmedSourcesAndRefs = selectedSet => {
+    const trimmedSources = [];
+    const keptRefs = [];
+    let gapStart = -1;
+    const flushGap = gapEnd => {
+      if (gapStart < 0) return;
+      const count = gapEnd - gapStart + 1;
+      const startRef = scopedSources[gapStart].ref;
+      const endRef = scopedSources[gapEnd].ref;
+      const omittedRange = count === 1 ? startRef : `${startRef}..${endRef}`;
+      trimmedSources.push({
+        omitted: true,
+        omittedCount: count,
+        omittedRange,
+        note: language === 'en'
+          ? `Omitted ${count} ${count === 1 ? 'message' : 'messages'} (${omittedRange}) to fit the token budget.`
+          : `因超出 token 预算，已省略 ${omittedRange} 共 ${count} 条消息。`,
+      });
+      gapStart = -1;
+    };
+    for (let i = 0; i < scopedSources.length; i++) {
+      if (selectedSet.has(i)) {
+        flushGap(i - 1);
+        trimmedSources.push(scopedSources[i]);
+        keptRefs.push(scopedSources[i].ref);
+      } else if (gapStart < 0) {
+        gapStart = i;
+      }
+    }
+    flushGap(scopedSources.length - 1);
+    return { trimmedSources, keptRefs };
+  };
+
+  const buildPacketForItem = (candidateItem, selectedSet) => {
+    const { trimmedSources, keptRefs } = buildTrimmedSourcesAndRefs(selectedSet);
+    const trimmedItem = { ...candidateItem, relatedSourceRefs: keptRefs };
+    const req = buildBatchReviewRequest({
+      stage, language, items: [trimmedItem], sourceMessages: trimmedSources, people, sourceMaterial,
+    });
+    return prepareModelRequest(req, budget, estimatedOutputTokens);
+  };
+
+  const fitSummaryForSelection = selectedSet => {
+    if (typeof item.contextSummary !== 'string' || !clean(item.contextSummary)) return null;
+    const summaryChars = Array.from(clean(item.contextSummary));
+    const emptySummaryPacket = buildPacketForItem(
+      { ...item, contextSummary: formatBudgetTrimmedSummary(item.contextSummary, 0, { language }) },
+      selectedSet,
+    );
+    if (emptySummaryPacket.budgetFailure || emptySummaryPacket.budgetOverflow) return null;
+    let low = 0;
+    let high = summaryChars.length - 1;
+    let bestPacket = emptySummaryPacket;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const trial = buildPacketForItem(
+        { ...item, contextSummary: formatBudgetTrimmedSummary(item.contextSummary, mid, { language }) },
+        selectedSet,
+      );
+      if (!trial.budgetFailure && !trial.budgetOverflow) {
+        low = mid;
+        bestPacket = trial;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return bestPacket;
+  };
+
+  if (!scopedSources.length) {
+    return fitSummaryForSelection(new Set())?.request || fullPacket.request;
+  }
+
+  const primaryEvidenceRef = clean(item.evidence?.sourceRef).split('.')[0];
+  const anchorRefs = new Set();
+  if (primaryEvidenceRef) anchorRefs.add(primaryEvidenceRef);
+  if (anchorSourceRefs) {
+    for (const ref of anchorSourceRefs) {
+      const base = clean(ref).split('.')[0];
+      if (base) anchorRefs.add(base);
+    }
+  }
+
+  let primaryIndex = primaryEvidenceRef
+    ? scopedSources.findIndex(source => source.ref === primaryEvidenceRef)
+    : -1;
+  if (primaryIndex < 0 && anchorRefs.size) {
+    primaryIndex = scopedSources.findIndex(source => anchorRefs.has(source.ref));
+  }
+  if (primaryIndex < 0) {
+    primaryIndex = stage === 'state_identity' ? 0 : scopedSources.length - 1;
+  }
+
+  const anchorIndices = [];
+  for (let i = 0; i < scopedSources.length; i++) {
+    if (i === primaryIndex || anchorRefs.has(scopedSources[i].ref)) anchorIndices.push(i);
+  }
+  const anchorIndexSet = new Set(anchorIndices);
+  const otherAnchorIndices = anchorIndices.filter(i => i !== primaryIndex);
+
+  const labels = (stage === 'state_identity'
+    ? [item.value]
+    : [item.name, ...(Array.isArray(item.aliases) ? item.aliases : [])]
+  ).filter(Boolean).map(entityLabelKey).filter(Boolean);
+
+  const minAnchorDistance = index => {
+    let bestDist = Infinity;
+    let beforeAnchor = false;
+    for (const anchor of anchorIndices) {
+      const dist = Math.abs(index - anchor);
+      if (dist < bestDist || (dist === bestDist && index < anchor && !beforeAnchor)) {
+        bestDist = dist;
+        beforeAnchor = index < anchor;
+      }
+    }
+    return { bestDist, beforeAnchor };
+  };
+
+  const compareByProximity = (left, right) => {
+    const l = minAnchorDistance(left);
+    const r = minAnchorDistance(right);
+    if (l.bestDist !== r.bestDist) return l.bestDist - r.bestDist;
+    if (l.beforeAnchor !== r.beforeAnchor) return l.beforeAnchor ? -1 : 1;
+    return right - left;
+  };
+
+  const labelMatchIndices = [];
+  const contextIndices = [];
+  for (let i = 0; i < scopedSources.length; i++) {
+    if (anchorIndexSet.has(i)) continue;
+    const textKey = entityLabelKey(scopedSources[i].content);
+    if (labels.some(labelKey => entityLabelOccurs(textKey, labelKey))) {
+      labelMatchIndices.push(i);
+    } else {
+      contextIndices.push(i);
+    }
+  }
+  otherAnchorIndices.sort(compareByProximity);
+  labelMatchIndices.sort(compareByProximity);
+  contextIndices.sort(compareByProximity);
+
+  const requiredIndices = [primaryIndex];
+  const optionalIndices = [...otherAnchorIndices, ...labelMatchIndices, ...contextIndices];
+
+  const { packet } = fitModelRequestContext(
+    requiredIndices,
+    optionalIndices,
+    (reqIdx, chosenIdx) => buildPacketForItem(item, new Set([...reqIdx, ...chosenIdx])),
+  );
+  if (!packet.budgetFailure && !packet.budgetOverflow) {
+    return packet.request;
+  }
+
+  return fitSummaryForSelection(new Set(requiredIndices))?.request || packet.request;
+}
+
 export async function runNameAddressBatchReview({
   stage,
   language = 'zh',
@@ -382,6 +580,7 @@ export async function runNameAddressBatchReview({
   sourceMessages = [],
   people = null,
   sourceMaterial = null,
+  anchorSourceRefsByItemId = null,
   generator,
   onReceipt,
 }) {
@@ -401,16 +600,30 @@ export async function runNameAddressBatchReview({
   const errorsByItemId = new Map();
 
   async function executeChunk(chunkItems, { allowItemRetry = true } = {}) {
-    const request = buildBatchReviewRequest({ stage, language, items: chunkItems, sourceMessages, people, sourceMaterial });
+    const estimatedOutputTokens = Math.min(budget.maximumReservedOutputTokens, Math.max(256, chunkItems.length * 128));
+    let request;
     if (chunkItems.length > 1) {
-      const estimatedOutputTokens = Math.min(budget.maximumReservedOutputTokens, Math.max(256, chunkItems.length * 128));
-      const packet = prepareModelRequest(request, budget, estimatedOutputTokens);
+      const candidateRequest = buildBatchReviewRequest({ stage, language, items: chunkItems, sourceMessages, people, sourceMaterial });
+      const packet = prepareModelRequest(candidateRequest, budget, estimatedOutputTokens);
       if (packet.budgetFailure || packet.budgetOverflow) {
         const [left, right] = splitModelRequestItems(chunkItems);
         await executeChunk(left, { allowItemRetry });
         await executeChunk(right, { allowItemRetry });
         return;
       }
+      request = packet.request;
+    } else {
+      request = fitSingleItemReviewRequest({
+        stage,
+        language,
+        item: chunkItems[0],
+        sourceMessages,
+        people,
+        sourceMaterial,
+        anchorSourceRefs: anchorSourceRefsByItemId?.get(chunkItems[0].itemId),
+        budget,
+        estimatedOutputTokens,
+      });
     }
 
     let receipt;

@@ -35,6 +35,7 @@ const recallWording = {
       completes: ref => `已被 ${ref} 完成`, cancels: ref => `已被 ${ref} 取消` },
     establishedFrom: ref => `建立依据：${ref}`,
     basisFor: ref => `作为 ${ref} 的建立依据`,
+    omittedRelations: count => `另有 ${count} 条解释关系因条数上限未展示。`,
   },
   en: {
     colon: ': ', separator: '; ', to: ' to ', unknownTime: 'Time unknown', speaker: { agent: 'Agent', other: 'User' },
@@ -62,6 +63,7 @@ const recallWording = {
       completes: ref => `completed by ${ref}`, cancels: ref => `cancelled by ${ref}` },
     establishedFrom: ref => `Established from: ${ref}`,
     basisFor: ref => `Basis for: ${ref}`,
+    omittedRelations: count => `${count} additional explanatory ${count === 1 ? 'relation' : 'relations'} omitted by limit.`,
   },
 };
 const wording = language => language === 'en' ? recallWording.en : recallWording.zh;
@@ -681,8 +683,6 @@ export function fitRecallRecords(sections, maximum, project = literalProjection,
   return { ...fitted, requiredTextChars: Math.max(required, fitted.text.length + 1), sectionTruncationApplied: true };
 }
 
-const UTTERANCE_CONTEXT_NEIGHBORS_MAX_CHARS = 2_000;
-
 function boundedPersonText(value, maximum) {
   const normalized = normalizePersonText(value);
   const limit = Math.max(1, Math.trunc(Number(maximum) || 1));
@@ -703,17 +703,10 @@ function formatUtteranceNeighbors(utteranceNeighbors, options, { precedingContex
     ...beforeNodes.map(neighbor => ({ node: neighbor, label: precedingContext })),
     ...afterNodes.map(neighbor => ({ node: neighbor, label: followingContext })),
   ];
-  let parts = items.map(({ node, label }) => {
+  const parts = items.map(({ node, label }) => {
     const raw = joinPersonText([label + colon, fullBody(node, options)]);
     return messageLimit !== null ? boundedPersonText(raw, messageLimit) : raw;
   });
-  const separatorChars = Math.max(0, parts.length - 1);
-  const totalChars = parts.reduce((sum, part) => sum + part.text.length, 0) + separatorChars;
-  if (totalChars > UTTERANCE_CONTEXT_NEIGHBORS_MAX_CHARS) {
-    const available = Math.max(parts.length, UTTERANCE_CONTEXT_NEIGHBORS_MAX_CHARS - separatorChars);
-    const limits = allocateTextLengths(parts.map(part => part.text.length), available);
-    parts = parts.map((part, index) => boundedPersonText(part, limits[index]));
-  }
   const beforeCount = beforeNodes.length;
   const neighbors = parts.map((text, index) => ({ text, node: items[index].node,
     source: { kind: 'neighbor', memoryId: items[index].node.id } }));
@@ -816,14 +809,32 @@ function recallRecord(node, primary, explanations, options, headers = [], uttera
 const fullBody = (node, options) => formatPrimary(node, [], { ...options, typed: true,
   personText: options.personText || ((node, field) => normalizePersonText(node[field])) });
 
-export function formatRecallCandidate(node, options) {
+export function renderRecallCandidate(node, options) {
   const record = recallRecord(node, fullBody(node, options), [], { ...options, recordOffsets: undefined });
   const label = recallRecordLabel(node.id, options.language);
-  const fitted = fitRecallRecords([record], label.length + options.maximumContextChars, options.projectPage, options.language);
-  return fitted.text.slice(label.length);
+  const available = Math.max(0, Math.trunc(Number(options.maximumContextChars) || 0));
+  const fitted = fitRecallRecords([record], label.length + available, options.projectPage, options.language);
+  const text = fitted.text.startsWith(label) ? fitted.text.slice(label.length) : fitted.text;
+  const truncated = Boolean(fitted.sectionTruncationApplied);
+  const requiredTextChars = fitted.requiredTextChars != null
+    ? Math.max(0, fitted.requiredTextChars - label.length)
+    : record.sourceTextLength;
+  return {
+    text,
+    truncated,
+    sectionTruncationApplied: truncated,
+    availableTextChars: available,
+    requiredTextChars,
+    finalTextChars: text.length,
+    nextOffset: fitted.records[0] ? fitted.records[0].nextOffset : (record.sourceTextLength > 0 ? 0 : null),
+  };
 }
 
-export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, episodeParentByChildId,
+export function formatRecallCandidate(node, options) {
+  return renderRecallCandidate(node, options).text;
+}
+
+export function renderRecallOutput({ nodes, relations = [], omittedRelationsByMemoryId, scopedExceptionIds, episodeParentByChildId,
   utteranceContextNeighborsById, folded, unfoldedNodes, unfoldedEpisodeParentByChildId,
   unfoldedUtteranceContextNeighborsById }, options) {
   const copy = wording(options.language);
@@ -847,6 +858,8 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, 
       const calendar = eventCalendarLabel(origin, options, copy);
       const sourceDate = options.sourceDatesByMemoryId?.get(origin.id);
       const notes = (explanations.get(origin.id) || []).map(formatExplanation);
+      const omitted = omittedRelationsByMemoryId?.get(origin.id) || 0;
+      if (omitted > 0) notes.push(normalizePersonText(copy.omittedRelations(omitted)));
       const differentWorld = personWorldKey(node) !== personWorldKey(origin);
       const reality = realityLabel(origin, copy);
       if (!calendar && !sourceDate && !notes.length && !(differentWorld && reality)) continue;
@@ -868,7 +881,12 @@ export function renderRecallOutput({ nodes, relations = [], scopedExceptionIds, 
     const primary = fullBody(node, { ...options, scopedException: scopedExceptionIds?.has(node.id) });
     const notes = (explanations.get(node.id) || []).map(relation => ({ text: formatExplanation(relation),
       source: explanationSource(relation) }));
-    return recallRecord(node, primary, notes, options, header, utteranceNeighbors);
+    const omitted = omittedRelationsByMemoryId?.get(node.id) || 0;
+    if (omitted > 0) {
+      notes.push({ text: normalizePersonText(copy.omittedRelations(omitted)), source: { kind: 'primary', memoryId: node.id } });
+    }
+    const record = recallRecord(node, primary, notes, options, header, utteranceNeighbors);
+    return omitted > 0 ? { ...record, omittedExplanatoryRelationCount: omitted } : record;
   };
   const skipGrouping = Object.keys(options.recordOffsets || {}).length > 0;
   const unfoldedGrouped = unfoldedNodes

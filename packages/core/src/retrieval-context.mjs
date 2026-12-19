@@ -107,19 +107,61 @@ export function memoryEmbeddingContentHash(memory, options = {}) {
   return embeddingTextHash(buildMemoryEmbeddingDocument(memory, options));
 }
 
+function positiveCharBudget(value) {
+  if (value === undefined || value === null || value === '' || value === Infinity) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+}
+
+function tightenCharBudget(...values) {
+  const finite = values.map(positiveCharBudget).filter((value) => value !== null);
+  return finite.length ? Math.min(...finite) : null;
+}
+
+function utteranceTimestamp(node) {
+  const parsed = Date.parse(node.event_start || node.recorded_at || "");
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+function formatUtteranceLine(node) {
+  const speaker = clean(node.metadata?.speaker)
+    || (node.subject_role === "agent" ? "Agent" : "User");
+  return `${speaker}：${clean(node.content)}`;
+}
+
 function prepareEmbeddingDocument(repository, memory, {
   sourceView = executionEventSourceView(repository, memory.agent_id),
   includeStateFields = true,
   includeParticipantNames = true,
+  maximumInputChars = null,
+  maxInputChars = null,
+  maximumContextChars = null,
+  maxContextChars = null,
 } = {}, includeUtteranceOrigin = false) {
-  let retrievalContext = memory.kind === "utterance"
-    ? utteranceRetrievalContext(repository, memory.agent_id, memory, sourceView, includeUtteranceOrigin)
-    : repository.getCurrentMemoryRetrievalContext?.(memory.id) || null;
-  if (sourceView && retrievalContext?.sourceMemoryIds?.some(id => !sourceView.memoryIds.has(id))) retrievalContext = null;
   const participantText = includeParticipantNames && !includeUtteranceOrigin && projectIndexedParticipantText(repository, memory);
   const material = participantText ? { ...memory, ...participantText } : memory;
-  const text = buildMemoryEmbeddingDocument(material, { retrievalContext, includeStateFields,
-    ...(includeUtteranceOrigin && { language: 'zh' }) });
+  const language = includeUtteranceOrigin ? 'zh' : undefined;
+  let contextBudget = tightenCharBudget(maximumContextChars, maxContextChars);
+  const inputBudget = tightenCharBudget(maximumInputChars, maxInputChars);
+  if (memory.kind === "utterance" && inputBudget !== null && hasMemoryEmbeddingContent(material)) {
+    const baseText = buildMemoryEmbeddingDocument(material, {
+      retrievalContext: null,
+      includeStateFields,
+      ...(language && { language }),
+    });
+    const english = (language ?? detectTextLanguage(displayValue(material.title) + '\n' + displayValue(material.content))) === 'en';
+    const contextHeaderLength = 1 + (english ? 'Retrieval context: ' : '检索上下文：').length;
+    contextBudget = tightenCharBudget(contextBudget, Math.max(0, inputBudget - baseText.length - contextHeaderLength));
+  }
+  let retrievalContext = memory.kind === "utterance"
+    ? utteranceRetrievalContext(repository, memory.agent_id, memory, sourceView, includeUtteranceOrigin, contextBudget)
+    : repository.getCurrentMemoryRetrievalContext?.(memory.id) || null;
+  if (sourceView && retrievalContext?.sourceMemoryIds?.some(id => !sourceView.memoryIds.has(id))) retrievalContext = null;
+  const text = buildMemoryEmbeddingDocument(material, {
+    retrievalContext,
+    includeStateFields,
+    ...(language && { language }),
+  });
   return { text, contentHash: embeddingTextHash(text), retrievalContext };
 }
 
@@ -131,7 +173,7 @@ export function prepareSchema59MemoryEmbeddingDocument(repository, memory, optio
   return prepareEmbeddingDocument(repository, memory, { ...options, includeStateFields: false }, true);
 }
 
-function utteranceRetrievalContext(repository, agentId, memory, sourceView, includeUtteranceOrigin) {
+function utteranceRetrievalContext(repository, agentId, memory, sourceView, includeUtteranceOrigin, contextBudget = null) {
   if (memory.kind !== "utterance" || typeof repository.expand !== "function") return null;
   const expanded = repository.expand(agentId, [memory.id], {
     maxDepth: 1,
@@ -149,14 +191,47 @@ function utteranceRetrievalContext(repository, agentId, memory, sourceView, incl
       || left.id.localeCompare(right.id)
     ));
   if (!utterances.length) return null;
+  const candidates = utterances
+    .map((node, index) => ({ node, index, line: formatUtteranceLine(node) }))
+    .filter(({ node }) => includeUtteranceOrigin || node.id !== memory.id);
+  let selected = candidates;
+  if (contextBudget !== null) {
+    const originIndex = utterances.findIndex((node) => node.id === memory.id);
+    const originTime = utteranceTimestamp(memory);
+    const prioritized = [...candidates].sort((left, right) => {
+      if (originIndex >= 0) {
+        const indexDistanceDiff = Math.abs(left.index - originIndex) - Math.abs(right.index - originIndex);
+        if (indexDistanceDiff !== 0) return indexDistanceDiff;
+      }
+      if (Number.isFinite(originTime)) {
+        const leftTime = utteranceTimestamp(left.node);
+        const rightTime = utteranceTimestamp(right.node);
+        const leftDelta = Number.isFinite(leftTime) ? Math.abs(leftTime - originTime) : Infinity;
+        const rightDelta = Number.isFinite(rightTime) ? Math.abs(rightTime - originTime) : Infinity;
+        if (leftDelta !== rightDelta) return leftDelta - rightDelta;
+      }
+      if (originIndex >= 0) {
+        const leftSide = left.index === originIndex ? -1 : (left.index < originIndex ? 0 : 1);
+        const rightSide = right.index === originIndex ? -1 : (right.index < originIndex ? 0 : 1);
+        if (leftSide !== rightSide) return leftSide - rightSide;
+      }
+      return left.index - right.index;
+    });
+    const kept = [];
+    let usedChars = 0;
+    for (const item of prioritized) {
+      const addition = (kept.length ? 1 : 0) + item.line.length;
+      if (usedChars + addition > contextBudget) continue;
+      kept.push(item);
+      usedChars += addition;
+    }
+    kept.sort((left, right) => left.index - right.index);
+    selected = kept;
+  }
   return {
-    contextText: utterances.filter(node => includeUtteranceOrigin || node.id !== memory.id).map((node) => {
-      const speaker = clean(node.metadata?.speaker)
-        || (node.subject_role === "agent" ? "Agent" : "User");
-      return `${speaker}：${clean(node.content)}`;
-    }).join("\n").slice(0, 2_000),
+    contextText: selected.map((item) => item.line).join("\n"),
     queryTerms: [],
-    sourceMemoryIds: [...new Set([...utterances.map(node => node.id), memory.id])],
+    sourceMemoryIds: [...new Set([...selected.map((item) => item.node.id), memory.id])],
   };
 }
 

@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
   MemoryRepository,
   UTTERANCE_EMBEDDING_MINIMUM_WEIGHT,
+  materializeStateEvidenceMemory,
   openMemoryDatabase,
 } from '@suzu-memory/core';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
@@ -774,20 +775,24 @@ test('neighbor completion deduplicates already-selected records, shared neighbor
   assert.equal(dedupResult.context.split('拍兰花照片').length - 1, 1);
   assert.doesNotMatch(dedupResult.context, /下月初再来温室逛逛/u);
 
-  // 2. Budget control: oversized neighbors are capped at 2000 chars total and obey maximumMessageChars & maximumContextChars
+  // 2. Budget control: oversized neighbors (>2000 chars) are not pre-clipped; roomy budget keeps full text,
+  // narrow budget defers to fitRecallRecords with sectionTruncationApplied + nextOffset pagination,
+  // and explicit maximumMessageChars still bounds each line.
   const budget = createFixture(t);
-  const longBefore = '前置背景描述' + '甲'.repeat(1_800);
-  const longAfter = '后续补充说明' + '乙'.repeat(1_800);
+  const beforeTail = '青港北极星前置收尾确认。';
+  const afterTail = '青港北极星后续收尾例外：周日不排期。';
+  const longBefore = '前置背景描述' + '甲'.repeat(1_800) + beforeTail;
+  const longAfter = '后续补充说明' + '乙'.repeat(1_800) + afterTail;
   budget.addMemory('b-prev', longBefore, {
-    kind: 'utterance', subjectRole: 'user', metadata: { speaker: '林夏' },
+    kind: 'utterance', subjectRole: 'user', metadata: { speaker: '程砚' },
     eventStart: '2026-10-09T09:00:00Z', recordedAt: '2026-10-09T09:00:00Z',
   });
   budget.addMemory('b-center', '好的，那就按这个节奏推进吧。', {
-    kind: 'utterance', subjectRole: 'user', metadata: { speaker: '林夏' },
+    kind: 'utterance', subjectRole: 'user', metadata: { speaker: '程砚' },
     eventStart: '2026-10-09T09:01:00Z', recordedAt: '2026-10-09T09:01:00Z',
   });
   budget.addMemory('b-next', longAfter, {
-    kind: 'utterance', subjectRole: 'user', metadata: { speaker: '林夏' },
+    kind: 'utterance', subjectRole: 'user', metadata: { speaker: '程砚' },
     eventStart: '2026-10-09T09:02:00Z', recordedAt: '2026-10-09T09:02:00Z',
   });
   budget.linkFollowedBy('b-prev', 'b-center', 0.9);
@@ -796,17 +801,43 @@ test('neighbor completion deduplicates already-selected records, shared neighbor
   budget.indexVector('b-center', 0.95);
   budget.indexVector('b-next', 0.1);
 
-  const capped = await budget.recall('项目 排期 规划', {
+  const roomy = await budget.recall('项目 排期 规划', {
     maximumContextMemories: 1,
-    maximumContextChars: 4_000,
+    maximumContextChars: 5_000,
   });
-  assert.equal(capped.records.length, 1);
-  assert.deepEqual(capped.records[0].contextNeighborMemoryIds, ['b-prev', 'b-next']);
-  // Combined document stays well below raw 3600+ chars because attached neighbors are capped at 2000 chars
-  assert.ok(capped.records[0].text.length < 2_200, `expected neighbor budget cap, got ${capped.records[0].text.length}`);
-  assert.match(capped.records[0].text, /前置背景描述/u);
-  assert.match(capped.records[0].text, /好的，那就按这个节奏推进吧。/u);
-  assert.match(capped.records[0].text, /后续补充说明/u);
+  assert.equal(roomy.records.length, 1);
+  assert.deepEqual(roomy.records[0].contextNeighborMemoryIds, ['b-prev', 'b-next']);
+  assert.equal(roomy.outputBudget.sectionTruncationApplied, false);
+  assert.equal(roomy.records[0].nextOffset, null);
+  assert.ok(roomy.records[0].text.length > 3_600, `expected untruncated neighbors > 3600 chars, got ${roomy.records[0].text.length}`);
+  assert.ok(roomy.records[0].text.includes(longBefore));
+  assert.ok(roomy.records[0].text.includes('好的，那就按这个节奏推进吧。'));
+  assert.ok(roomy.records[0].text.includes(longAfter));
+
+  // Narrow budget triggers outer fitRecallRecords pagination and recovers full text across pages
+  const pages = [];
+  let recordOffsets;
+  for (let step = 0; step < 6; step++) {
+    const page = await budget.recall('项目 排期 规划', {
+      maximumContextMemories: 1,
+      maximumContextChars: 1_500,
+      ...(recordOffsets ? { recordOffsets } : {}),
+    });
+    assert.ok(page.context.length <= 1_500);
+    const rec = page.records[0];
+    if (step === 0) {
+      assert.equal(page.outputBudget.sectionTruncationApplied, true);
+      assert.ok(rec.nextOffset > 0);
+    }
+    pages.push(rec.text.replace(/^记忆编号：b-center\n/u, '').replace(/…$/u, ''));
+    if (rec.nextOffset === null) break;
+    recordOffsets = { [rec.memoryId]: { offset: rec.nextOffset, textVersion: rec.textVersion } };
+  }
+  const stitched = pages.join('');
+  assert.ok(pages.length >= 3);
+  assert.ok(stitched.includes(longBefore));
+  assert.ok(stitched.includes('好的，那就按这个节奏推进吧。'));
+  assert.ok(stitched.includes(longAfter));
 
   const msgCapped = await budget.recall('项目 排期 规划', {
     maximumContextMemories: 1,
@@ -824,9 +855,98 @@ test('neighbor completion deduplicates already-selected records, shared neighbor
     maximumContextChars: 180,
   });
   assert.ok(tightContext.context.length <= 180);
+  assert.equal(tightContext.outputBudget.sectionTruncationApplied, true);
+  assert.ok(tightContext.records[0].nextOffset > 0);
 
   // 3. resolveRecallSlotQuota hard caps remain unchanged
   assert.deepEqual(resolveRecallSlotQuota(5), { maximum: 5, distilledFloor: 3, rawCap: 2 });
   assert.deepEqual(resolveRecallSlotQuota(8), { maximum: 8, distilledFloor: 6, rawCap: 2 });
   assert.deepEqual(resolveRecallSlotQuota(10), { maximum: 10, distilledFloor: 7, rawCap: 3 });
+});
+
+test('long materialized state-evidence preserves verbatim quote for exact dedup and quotation pointers across pages', async t => {
+  const { databasePath, repository } = createFixture(t);
+  const occurredAt = '2026-10-10T09:00:00Z';
+  const filler = '沈柚在青港北极星活动筹备会上详细记录了灯光、海报与路线安排。'.repeat(12);
+  const trailing = '但程岚特别强调，周末有大风预警就绝对不安排海边夜跑。';
+  const fullQuote = `${filler}程岚说她平时晚上习惯在青港海滨步道慢跑。${trailing}`;
+  assert.ok(fullQuote.length > 350);
+
+  const source = repository.upsertSource({
+    agentId: AGENT_ID, sourceKind: 'conversation', externalId: 'long-witness-quote',
+    occurredAt, speaker: '沈柚', content: fullQuote,
+    metadata: { speakerIdentity: { actorRole: 'other', actorKey: 'shenyou' } },
+  });
+  const turn = repository.upsertMemory({
+    id: 'utt-long-witness', agentId: AGENT_ID, kind: 'utterance', layer: 'evidence',
+    content: fullQuote, subjectRole: 'other', subjectKey: 'shenyou',
+    reality: 'real', evidenceMode: 'imported', temporalState: 'historical',
+    eventStart: occurredAt, knownAt: occurredAt, metadata: { speaker: '沈柚' },
+    actorRoles: [{ role: 'speaker', actorRole: 'other', actorKey: 'shenyou', isPrimary: true, confidence: 1 }],
+  });
+  repository.linkSource(turn.id, source.id, 'verbatim', { authority: 'verbatim_record', sourceTrust: 1, evidenceStrength: 1 });
+
+  const req = repository.recordStateAnalysisRequest({
+    agentId: AGENT_ID, batchId: 'long-witness-batch', candidateIndex: 0,
+    stateFamily: 'habit', subjectRole: 'other', subjectKey: 'entity:chenglan',
+    canonicalKey: 'chenglan:jogging', targetLabel: '海滨慢跑', targetSpec: {},
+    representationLayer: 'reported', evidenceMode: 'explicit',
+    memoryIds: [turn.id], sourceIds: [source.id], metadata: { subjectName: '程岚' },
+  });
+  const run = repository.recordStateAnalysisRun({
+    id: 'run-long-witness', agentId: AGENT_ID, batchId: 'long-witness-batch', stateFamily: 'habit',
+    analyzerRole: 'state-judgment', subjectRole: 'other', subjectKey: 'entity:chenglan',
+    canonicalKey: 'chenglan:jogging', provider: 'test', model: 'test', promptVersion: 'v1', schemaVersion: 'v1',
+    inputHash: 'hash-long-witness', status: 'completed', memoryIds: [turn.id], sourceIds: [source.id],
+    output: {}, metadata: { stateAnalysisRequestId: req.id },
+  });
+  const obs = repository.recordStateEvidenceObservation({
+    id: 'obs-long-witness', agentId: AGENT_ID, batchId: 'long-witness-batch', stateFamily: 'habit',
+    subjectRole: 'other', subjectKey: 'entity:chenglan', canonicalKey: 'chenglan:jogging',
+    memoryId: turn.id, evidenceGroupId: 'grp-long-witness', signal: 'evidence',
+    claimedDirection: 'support', effectiveDirection: 'support', qualification: 'qualified',
+    confidence: 0.9, origin: 'llm', payloadSchemaVersion: 'state-judgment-v1',
+    payload: {
+      analysisRequest: { id: req.id },
+      stateJudgment: {
+        verdict: 'evidence', basis: 'report', direct: false, subjectMatch: 'same',
+        targetMatch: 'exact', stance: 'affirm', time: 'current', value: '青港海滨步道慢跑', sourceIds: [source.id],
+      },
+    },
+    sourceIds: [source.id], analysisRunIds: [run.id],
+  });
+  const witness = materializeStateEvidenceMemory(repository, obs)?.memory;
+  assert.ok(witness);
+  assert.equal(witness.content, `沈柚：${fullQuote}`);
+
+  // Exact verbatim match lets ranked-context deduplicate utterance and witness when querying directly,
+  // and lets search-session cite the already-delivered quote via pointer instead of repeating >350 chars.
+  const direct = await retrieveMemories({
+    databasePath, agentId: AGENT_ID, query: '程岚 青港海滨步道慢跑',
+    options: { execution: 'inline', maximumContextMemories: 5, maximumContextChars: 12_000 },
+  });
+  assert.deepEqual(direct.records.map(r => r.memoryId), [witness.id]);
+  assert.ok(direct.context.includes(trailing));
+
+  const session = createMemorySearchSession({
+    maximumContextChars: 2_000,
+    maximumSearches: Infinity,
+    memory: {
+      search(query, { options }) {
+        const nodes = query === '原话' ? [turn] : [witness];
+        return {
+          status: 'ready',
+          ...renderRecallOutput({
+            nodes: nodes.filter(node => !options.excludedMemoryIds.includes(node.id)),
+          }, options),
+        };
+      },
+    },
+  });
+  t.after(() => session.close());
+  const first = await session.execute({ query: '原话' });
+  assert.ok(first.text.includes(fullQuote));
+  const second = await session.execute({ query: '转述' });
+  assert.match(second.text, /↪ m1/u);
+  assert.ok(!second.text.includes(trailing));
 });

@@ -121,7 +121,7 @@ export function readStateComparison(repository, request, draft, embeddingProvide
   const pending = new Set();
   for (let offset = 0; offset < provisionalIds.length; offset += 200) {
     for (const id of repository.listPendingProvisionalMemories(request.agent_id, {
-      memoryIds: provisionalIds.slice(offset, offset + 200), idsOnly: true, limit: 5000,
+      memoryIds: provisionalIds.slice(offset, offset + 200), idsOnly: true, limit: Infinity,
     })) pending.add(id);
   }
   const candidates = eligible.filter(item => !item.needsReview || pending.has(item.id));
@@ -224,7 +224,7 @@ export async function prepareStateMemoryCandidates({ repository, request, embedd
     const formalKeys = new Set(candidates.filter(item => item.root && item.current).map(item => item.canonicalKey));
     const observations = repository.listStateEvidenceObservations(request.agent_id, { stateFamily: 'preference',
       subjectRole: request.subject_role, subjectKey: request.subject_key, world: memoryWorldScope(draft),
-      qualifications: ['qualified'], activeMemory: true, limit: 1000 });
+      qualifications: ['qualified'], activeMemory: true, limit: Infinity });
     const slots = new Map();
     for (const observation of observations) {
       const key = observation.canonical_key;

@@ -5,10 +5,29 @@ import {
   normalizeTimeWindow,
 } from './repository-shared.mjs';
 
+function paginateRetrievalStats(values, {
+  limit,
+  defaultLimit,
+  offset = 0,
+  requireComplete = false,
+  label,
+}) {
+  const skip = Math.max(0, Math.trunc(Number(offset) || 0));
+  const maximum = limit === Infinity ? Infinity : Math.max(1, Math.trunc(Number(limit) || defaultLimit));
+  if (requireComplete && skip > 0 && values.length > 0) {
+    throw new Error(`${label} cannot be complete when offset (${skip}) skips results.`);
+  }
+  if (requireComplete && Number.isFinite(maximum) && values.length > maximum) {
+    throw new Error(`${label} exceed the complete-result limit of ${maximum}.`);
+  }
+  return Number.isFinite(maximum) ? values.slice(skip, skip + maximum) : values.slice(skip);
+}
+
 export const retrievalStatsMethods = {
   listMemoryRetrievalStats(agentId, {
     memoryIds = [],
     limit = 200,
+    offset = 0,
     requireComplete = false,
     windowStart = "",
     windowEnd = "",
@@ -112,22 +131,26 @@ export const retrievalStatsMethods = {
         item.lastFeedbackAt = row.last_feedback_at || null;
       }
     }
-    const maximum = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 200)));
     const values = [...stats.values()]
       .sort((left, right) => (
         String(right.lastSelectedAt || "").localeCompare(String(left.lastSelectedAt || ""))
         || right.selectedCount - left.selectedCount
         || left.memoryId.localeCompare(right.memoryId)
       ));
-    if (requireComplete && values.length > maximum) {
-      throw new Error(`Memory retrieval stats exceed the complete-result limit of ${maximum}.`);
-    }
-    return values.slice(0, maximum);
+    return paginateRetrievalStats(values, {
+      limit,
+      defaultLimit: 200,
+      offset,
+      requireComplete,
+      label: "Memory retrieval stats",
+    });
   },
 
   listEdgeRetrievalStats(agentId, {
     edgeIds = [],
     limit = 200,
+    offset = 0,
+    requireComplete = false,
     windowStart = "",
     windowEnd = "",
   } = {}) {
@@ -235,19 +258,26 @@ export const retrievalStatsMethods = {
         item.lastFeedbackAt = row.last_feedback_at || null;
       }
     }
-    return [...stats.values()]
+    const values = [...stats.values()]
       .sort((left, right) => (
         String(right.lastTraversedAt || "").localeCompare(String(left.lastTraversedAt || ""))
         || right.traversedCount - left.traversedCount
         || left.edgeId.localeCompare(right.edgeId)
-      ))
-      .slice(0, Math.min(500, Math.max(1, Math.trunc(Number(limit) || 200))));
+      ));
+    return paginateRetrievalStats(values, {
+      limit,
+      defaultLimit: 200,
+      offset,
+      requireComplete,
+      label: "Edge retrieval stats",
+    });
   },
 
   listEdgeRetrievalStatsByView(agentId, {
     edgeIds = [],
     intentViews = [],
     limit = 500,
+    offset = 0,
     requireComplete = false,
     windowStart = "",
     windowEnd = "",
@@ -356,7 +386,6 @@ export const retrievalStatsMethods = {
         item.lastFeedbackAt = row.last_feedback_at || null;
       }
     }
-    const maximum = Math.min(2000, Math.max(1, Math.trunc(Number(limit) || 500)));
     const values = [...stats.values()]
       .sort((left, right) => (
         String(right.lastTraversedAt || "").localeCompare(String(left.lastTraversedAt || ""))
@@ -364,9 +393,12 @@ export const retrievalStatsMethods = {
         || left.edgeId.localeCompare(right.edgeId)
         || left.intentView.localeCompare(right.intentView)
       ));
-    if (requireComplete && values.length > maximum) {
-      throw new Error(`Edge retrieval stats exceed the complete-result limit of ${maximum}.`);
-    }
-    return values.slice(0, maximum);
+    return paginateRetrievalStats(values, {
+      limit,
+      defaultLimit: 500,
+      offset,
+      requireComplete,
+      label: "Edge retrieval stats",
+    });
   },
 };

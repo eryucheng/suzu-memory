@@ -15,6 +15,37 @@ function clean(value) {
   return String(value ?? "").trim();
 }
 
+function positiveBudget(value) {
+  if (value === undefined || value === null || value === '' || value === Infinity) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+}
+
+function resolveEmbeddingDocumentOptions({
+  embeddingProvider,
+  maximumInputChars,
+  maxInputChars,
+  maximumContextChars,
+  maxContextChars,
+}) {
+  const options = {};
+  const inputLimits = [
+    maximumInputChars,
+    maxInputChars,
+    embeddingProvider?.maximumInputChars,
+    embeddingProvider?.maxInputChars,
+  ].map(positiveBudget).filter((value) => value !== null);
+  const contextLimits = [
+    maximumContextChars,
+    maxContextChars,
+    embeddingProvider?.maximumContextChars,
+    embeddingProvider?.maxContextChars,
+  ].map(positiveBudget).filter((value) => value !== null);
+  if (inputLimits.length) options.maximumInputChars = Math.min(...inputLimits);
+  if (contextLimits.length) options.maximumContextChars = Math.min(...contextLimits);
+  return options;
+}
+
 function rethrowExecutionFailure(error) {
   assertEventSourceExecutionCurrent();
   if (['AbortError', 'TimeoutError'].includes(error?.name) || String(error?.code || '').startsWith('EVENT_SOURCE_')) throw error;
@@ -41,7 +72,7 @@ function listIndexableMemories(repository, agentId, memoryIds) {
   const searchable = listSearchableMemories(repository, agentId, memoryIds);
   const active = searchable.filter(memory => memory.status === 'active');
   const provisional = typeof repository.listPendingProvisionalMemories === "function"
-    ? repository.listPendingProvisionalMemories(agentId, { limit: 5_000, memoryIds })
+    ? repository.listPendingProvisionalMemories(agentId, { limit: Infinity, memoryIds })
     : [];
   return {
     active,
@@ -110,7 +141,7 @@ async function recordUsage({
   return errors;
 }
 
-function storePreparedEmbeddings({ repository, agentId, model, items, vectors, sourceView, assertMemoryCurrent }) {
+function storePreparedEmbeddings({ repository, agentId, model, items, vectors, sourceView, documentOptions = {}, assertMemoryCurrent }) {
   if (!items.length) return { stored: [], skipped: [], failures: [] };
   return repository.transaction(() => {
     const stored = [], skipped = [], failures = [];
@@ -121,7 +152,7 @@ function storePreparedEmbeddings({ repository, agentId, model, items, vectors, s
       let document;
       try {
         assertMemoryCurrent?.(current.id);
-        document = prepareMemoryEmbeddingDocument(repository, current, { sourceView });
+        document = prepareMemoryEmbeddingDocument(repository, current, { sourceView, ...documentOptions });
         if (current.agent_id !== agentId || (sourceView && !sourceView.allows(current)) || document.contentHash !== item.contentHash) {
           throw Object.assign(new Error('Embedding source changed before persistence.'), { code: 'MEMORY_EMBEDDING_SOURCE_CHANGED' });
         }
@@ -144,6 +175,10 @@ export async function syncMemoryEmbeddings({
   embeddingProvider,
   model = embeddingProvider?.model,
   dimensions = embeddingProvider?.dimensions || 0,
+  maximumInputChars,
+  maxInputChars,
+  maximumContextChars,
+  maxContextChars,
   ledgerPath = "",
   batchSize = DEFAULT_BATCH_SIZE,
   concurrency = DEFAULT_CONCURRENCY,
@@ -189,6 +224,13 @@ export async function syncMemoryEmbeddings({
   const existing = new Set(force || !eligible.length ? [] : repository.listEmbeddings(normalizedAgentId, normalizedModel, {
     includeArchived: true, memoryIds: eligible.map(memory => memory.id), dimensions: normalizedDimensions, sourceView,
   }).map(row => row.memory_id));
+  const documentOptions = resolveEmbeddingDocumentOptions({
+    embeddingProvider,
+    maximumInputChars,
+    maxInputChars,
+    maximumContextChars,
+    maxContextChars,
+  });
   const prepared = [], preparationFailures = [];
   let reused = 0;
   for (const memory of eligible) {
@@ -196,7 +238,7 @@ export async function syncMemoryEmbeddings({
     try {
       assertMemoryCurrent?.(memory.id);
       if (existing.has(memory.id)) { reused++; continue; }
-      prepared.push({ memory, ...prepareMemoryEmbeddingDocument(repository, memory, { sourceView }) });
+      prepared.push({ memory, ...prepareMemoryEmbeddingDocument(repository, memory, { sourceView, ...documentOptions }) });
     } catch (error) {
       rethrowExecutionFailure(error);
       if (!continueOnError) throw error;
@@ -218,7 +260,7 @@ export async function syncMemoryEmbeddings({
     Math.max(0, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : prepared.length),
   );
   const copies = dryRun ? { stored: copied.map(item => item.memory.id), skipped: [], failures: [] }
-    : storePreparedEmbeddings({ repository, agentId: normalizedAgentId, model: normalizedModel, sourceView,
+    : storePreparedEmbeddings({ repository, agentId: normalizedAgentId, model: normalizedModel, sourceView, documentOptions,
       items: copied, vectors: copied.map(item => byContent.get(item.contentHash).vector), assertMemoryCurrent });
   const failures = [...preparationFailures, ...copies.failures];
   const report = {
@@ -296,7 +338,7 @@ export async function syncMemoryEmbeddings({
       }
     }
     const written = storePreparedEmbeddings({ repository, agentId: normalizedAgentId,
-      model: normalizedModel, items, vectors, sourceView, assertMemoryCurrent });
+      model: normalizedModel, items, vectors, sourceView, documentOptions, assertMemoryCurrent });
     report.added += written.stored.length;
     report.skipped += written.skipped.length;
     report.failed += vectorFailures.length + written.failures.length;

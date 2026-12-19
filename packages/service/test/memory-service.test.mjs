@@ -1992,3 +1992,243 @@ test("P2: retryLongTermExtractionFailure aborts immediately on AbortError, INPUT
     assert.equal(retried.status, "retried");
   }
 });
+
+test("listHighLevelProposals and reviewConsoleOverview report real SQL totals, offset pagination, and truncation flags", () => {
+  const service = closeAfterTests(createMemoryService({
+    dataRoot: temporaryDirectory(),
+    agentId: "agent-proposal-pagination",
+  }));
+  service.initialize();
+
+  const expectedReviewTotal = 7;
+  const expectedPendingMaintenance = 4;
+  const expectedActiveBatches = 4;
+  const expectedExpiredBatches = 3;
+
+  service.withRepository((repository, database) => {
+    const source = repository.upsertSource({
+      agentId: service.agentId,
+      sourceKind: "conversation",
+      externalId: "chengyan-console-source",
+      occurredAt: "2026-08-10T08:00:00.000Z",
+      speaker: "程砚",
+      content: "程砚和顾言在青港讨论北极星计划，核桃在旁边晒太阳。",
+    });
+    const memA = repository.upsertMemory({
+      id: "mem-console-a",
+      agentId: service.agentId,
+      kind: "event",
+      layer: "episodic",
+      content: "程砚和顾言在青港开会。",
+      subjectRole: "user",
+      subjectKey: "user",
+      reality: "real",
+      evidenceMode: "explicit",
+      temporalState: "historical",
+    });
+    const memB = repository.upsertMemory({
+      id: "mem-console-b",
+      agentId: service.agentId,
+      kind: "event",
+      layer: "episodic",
+      content: "程砚给核桃准备晚餐。",
+      subjectRole: "user",
+      subjectKey: "user",
+      reality: "real",
+      evidenceMode: "explicit",
+      temporalState: "historical",
+    });
+    repository.linkSource(memA.id, source.id, "evidence", { authority: "subject_firsthand" });
+    repository.linkSource(memB.id, source.id, "evidence", { authority: "subject_firsthand" });
+
+    // 2 actionable structure proposals + 1 suspended pending structure proposal (must be excluded from count).
+    for (let index = 0; index < 3; index += 1) {
+      const timestamp = `2026-08-10T09:0${index}:00.000Z`;
+      const proposal = proposeMemoryStructure(repository, {
+        agentId: service.agentId,
+        kind: "episode",
+        title: `北极星整理 ${index}`,
+        content: `程砚整理北极星记录第 ${index} 条。`,
+        subjectRole: "user",
+        subjectKey: "user",
+        memberIds: [memA.id, memB.id],
+        confidence: 0.9,
+      });
+      database.prepare("UPDATE memory_structure_proposals SET created_at = ?, updated_at = ? WHERE id = ?")
+        .run(timestamp, timestamp, proposal.id);
+      if (index === 2) {
+        database.prepare("UPDATE memory_structure_proposals SET metadata_json = ? WHERE id = ?")
+          .run(JSON.stringify({ evidenceSuspended: true }), proposal.id);
+      }
+    }
+
+    // 2 pending ingestion decisions.
+    for (let index = 0; index < 2; index += 1) {
+      const timestamp = `2026-08-10T09:1${index}:00.000Z`;
+      const decision = repository.recordIngestionDecision({
+        agentId: service.agentId,
+        batchId: "batch-console-ingest",
+        candidateIndex: index,
+        decision: "review",
+        resultStatus: "review",
+        reasonCodes: ["needs-confirmation"],
+        candidate: { kind: "fact", title: `程岚近况 ${index}`, content: `程岚在青港备考第 ${index} 阶段。` },
+        sourceIds: [source.id],
+      });
+      database.prepare("UPDATE memory_ingestion_decisions SET created_at = ?, updated_at = ? WHERE id = ?")
+        .run(timestamp, timestamp, decision.id);
+    }
+
+    // 1 pending event-continuity-review task (must count under event-continuity, NOT under maintenance-failure).
+    const continuity = repository.recordExhaustedMaintenanceFailure({
+      agentId: service.agentId,
+      lane: "semantic",
+      taskType: "event-continuity-review",
+      payload: { memoryId: memA.id, candidateIds: [memB.id] },
+      result: { rationale: "需确认是否为同一事件。" },
+      errorMessage: "event continuity confirmation",
+      failedAt: "2026-08-10T09:30:00.000Z",
+    });
+    assert.ok(continuity.id);
+
+    // 1 pending maintenance-failure task + 1 pending failed consolidation run (older than newer not-required runs).
+    repository.recordExhaustedMaintenanceFailure({
+      agentId: service.agentId,
+      lane: "semantic",
+      taskType: "long-term-extraction",
+      payload: { batchId: "batch-failed-1", eventIds: ["ev-failed-1"] },
+      result: { status: "manual-review-required" },
+      errorMessage: "上游模型超时",
+      failedAt: "2026-08-10T09:20:00.000Z",
+    });
+
+    const failedRun = repository.recordConsolidationRun({
+      id: "consolidation-failed-1",
+      agentId: service.agentId,
+      policyVersion: "consolidation-v1",
+      triggerIds: [memA.id],
+      candidateIds: [memB.id],
+      inputHash: "failed-run-hash-1",
+    });
+    database.prepare(`
+      UPDATE memory_consolidation_runs
+      SET status = 'failed', review_state = 'pending', error_message = '整理超时',
+          created_at = '2026-08-10T08:50:00.000Z', updated_at = '2026-08-10T08:50:00.000Z'
+      WHERE id = ?
+    `).run(failedRun.id);
+
+    // Newer completed consolidation runs with review_state='not-required' must NOT hide the older failed run.
+    for (let index = 0; index < 3; index += 1) {
+      const completedRun = repository.recordConsolidationRun({
+        id: `consolidation-completed-${index}`,
+        agentId: service.agentId,
+        policyVersion: "consolidation-v1",
+        triggerIds: [memA.id],
+        candidateIds: [],
+        inputHash: `completed-run-hash-${index}`,
+      });
+      const timestamp = `2026-08-10T09:4${index}:00.000Z`;
+      database.prepare(`
+        UPDATE memory_consolidation_runs
+        SET status = 'completed', review_state = 'not-required', created_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(timestamp, timestamp, completedRun.id);
+    }
+
+    // 4 pending maintenance tasks (exceeds overview limit=2).
+    for (let index = 0; index < expectedPendingMaintenance; index += 1) {
+      repository.enqueueMaintenanceTask({
+        agentId: service.agentId,
+        lane: "semantic",
+        taskType: "retrieval-context",
+        payload: { memoryIds: [memA.id], index },
+      });
+    }
+
+    // 4 processing input batches (3 expired + 1 active, exceeds overview limit=2).
+    for (let index = 0; index < expectedActiveBatches; index += 1) {
+      const leaseExpiresAt = index < expectedExpiredBatches
+        ? "2026-08-10T09:50:00.000Z"
+        : "2026-08-10T11:00:00.000Z";
+      const createdAt = `2026-08-10T09:0${index}:00.000Z`;
+      database.prepare(`
+        INSERT INTO memory_input_batches (
+          id, agent_id, status, input_hash, event_count, event_ids_json,
+          output_json, error_message, created_at, completed_at,
+          lease_owner, lease_expires_at, updated_at, input_character_count
+        ) VALUES (?, ?, 'processing', ?, 1, '[]', '{}', '', ?, NULL, 'worker-1', ?, ?, 10)
+      `).run(`batch-active-${index}`, service.agentId, String(index).padStart(64, "a"), createdAt, leaseExpiresAt, createdAt);
+    }
+  });
+
+  // Paginate through all high-level proposals with limit=2.
+  const collected = [];
+  for (let offset = 0; ; offset += 2) {
+    const page = service.listHighLevelProposals({ limit: 2, offset });
+    assert.equal(page.total, expectedReviewTotal);
+    assert.equal(page.limit, 2);
+    assert.equal(page.offset, offset);
+    const expectMore = offset + page.items.length < expectedReviewTotal;
+    assert.equal(page.hasMore, expectMore);
+    assert.equal(page.truncated, expectMore);
+    collected.push(...page.items);
+    if (!page.hasMore) break;
+  }
+  assert.equal(collected.length, expectedReviewTotal);
+  assert.equal(new Set(collected.map((item) => `${item.type}:${item.id}`)).size, expectedReviewTotal);
+  for (let index = 1; index < collected.length; index += 1) {
+    const prev = collected[index - 1];
+    const curr = collected[index];
+    assert.ok(
+      prev.createdAt > curr.createdAt || (prev.createdAt === curr.createdAt && prev.id >= curr.id),
+      "Paginated high-level proposals must stay globally sorted by createdAt DESC, id DESC",
+    );
+  }
+
+  // Maintenance-failure filter with limit=1 must count both maintenance task and older failed consolidation run.
+  const mfPage1 = service.listHighLevelProposals({ types: ["maintenance-failure"], limit: 1, offset: 0 });
+  const mfPage2 = service.listHighLevelProposals({ types: ["maintenance-failure"], limit: 1, offset: 1 });
+  assert.equal(mfPage1.total, 2);
+  assert.equal(mfPage1.hasMore, true);
+  assert.equal(mfPage1.truncated, true);
+  assert.equal(mfPage2.total, 2);
+  assert.equal(mfPage2.hasMore, false);
+  assert.equal(mfPage2.truncated, false);
+  assert.equal(mfPage2.items[0].proposal.maintenanceFailureKind, "consolidation");
+
+  // Unsupported state for a proposal type returns empty with zero total.
+  const unsupported = service.listHighLevelProposals({ types: ["structure"], reviewStates: ["revoked"] });
+  assert.deepEqual(unsupported, { total: 0, limit: 100, offset: 0, hasMore: false, truncated: false, items: [] });
+
+  // reviewConsoleOverview with small limit=2 must report real totals across reviews, maintenance, and pipeline.
+  const actualPendingMaintenance = service.withRepository((_, database) => Number(database.prepare(
+    "SELECT COUNT(*) AS count FROM memory_maintenance_tasks WHERE agent_id = ? AND status = 'pending'",
+  ).get(service.agentId).count), { readOnly: true });
+  assert.ok(actualPendingMaintenance >= expectedPendingMaintenance);
+  const overview = service.reviewConsoleOverview({
+    limit: 2,
+    offset: 2,
+    now: "2026-08-10T10:00:00.000Z",
+  });
+  assert.equal(overview.counts.reviews, expectedReviewTotal);
+  assert.equal(overview.counts.pendingMaintenance, actualPendingMaintenance);
+  assert.equal(overview.counts.failedMaintenance, 3); // 2 failed maintenance tasks + 1 failed consolidation run
+  assert.equal(overview.counts.activeBatches, expectedActiveBatches);
+  assert.equal(overview.counts.expiredBatches, expectedExpiredBatches);
+  assert.equal(overview.reviews.total, expectedReviewTotal);
+  assert.equal(overview.reviews.limit, 2);
+  assert.equal(overview.reviews.offset, 2);
+  assert.equal(overview.reviews.hasMore, true);
+  assert.equal(overview.reviews.truncated, true);
+  assert.equal(overview.reviews.items.length, 2);
+  assert.deepEqual(
+    overview.reviews.items.map((item) => item.id),
+    collected.slice(2, 4).map((item) => item.id),
+  );
+  assert.equal(overview.pipeline.activeBatches.length, 2);
+  assert.equal(overview.pipeline.activeBatchesTotal, expectedActiveBatches);
+  assert.equal(overview.pipeline.activeBatchesTruncated, true);
+  assert.equal(overview.maintenance.tasks.length, 2);
+  assert.equal(overview.maintenance.tasksTotal, actualPendingMaintenance + 2);
+  assert.equal(overview.maintenance.tasksTruncated, true);
+});

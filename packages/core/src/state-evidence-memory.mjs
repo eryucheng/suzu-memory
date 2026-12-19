@@ -9,7 +9,6 @@ import { memoryTextLanguage } from './text-language.mjs';
 
 const PREFERENCE_PROVENANCE = 'preference-evidence-v1';
 const STATE_PROVENANCE = 'state-evidence-v1';
-const MAX_STATE_EVIDENCE_VERBATIM_CHARS = 240;
 const STATEMENTS = new Set(['likes', 'prefers', 'dislikes', 'avoids']);
 const ACTIONS = new Set(['choice', 'acceptance', 'avoidance']);
 export const PREFERENCE_SCOPE_KINDS = Object.freeze(['exact_object', 'subcategory', 'category', 'context_only']);
@@ -100,245 +99,10 @@ function readEvidence(repository, observation, kind = evidenceKind(observation))
   return { kind, request, detail, sources, version, sourceVersion };
 }
 
-function truncateEvidenceText(text, maxChars) {
-  const trimmed = clean(text);
-  if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function extractSubterms(terms) {
-  const subterms = new Set();
-  for (const term of terms) {
-    for (const match of term.matchAll(/[\p{Script=Latin}\p{N}]{2,}/gu)) {
-      subterms.add(match[0].toLowerCase());
-    }
-    for (const match of term.matchAll(/\p{Script=Han}{2,}/gu)) {
-      const segment = match[0];
-      for (let i = 0; i <= segment.length - 2; i++) {
-        subterms.add(segment.slice(i, i + 2));
-      }
-    }
-  }
-  return [...subterms];
-}
-
-function longestCommonSubstring(sentence, term) {
-  const left = sentence.toLowerCase();
-  const right = term.toLowerCase();
-  if (!left || !right) return '';
-  const prev = new Uint16Array(right.length + 1);
-  let bestLen = 0;
-  let bestEnd = 0;
-  for (let i = 1; i <= left.length; i++) {
-    const code = left.charCodeAt(i - 1);
-    for (let j = right.length; j >= 1; j--) {
-      if (code === right.charCodeAt(j - 1)) {
-        const next = prev[j - 1] + 1;
-        prev[j] = next;
-        if (next > bestLen) {
-          bestLen = next;
-          bestEnd = i;
-        }
-      } else {
-        prev[j] = 0;
-      }
-    }
-  }
-  if (bestLen < 2) return '';
-  const source = left.length === sentence.length ? sentence : left;
-  return clean(source.slice(bestEnd - bestLen, bestEnd));
-}
-
-function excerptAroundKeyword(text, anchor, maxChars) {
-  const trimmed = clean(text);
-  if (trimmed.length <= maxChars) return trimmed;
-  const needle = clean(anchor);
-  if (!needle) return truncateEvidenceText(trimmed, maxChars);
-  const pos = trimmed.toLowerCase().indexOf(needle.toLowerCase());
-  if (pos < 0) return truncateEvidenceText(trimmed, maxChars);
-  const anchorStart = pos;
-  const anchorEnd = pos + needle.length;
-  if (needle.length > maxChars - 2) {
-    if (anchorStart === 0 && needle.length <= maxChars - 1) {
-      return `${trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-    }
-    if (anchorEnd === trimmed.length && needle.length <= maxChars - 1) {
-      return `…${trimmed.slice(trimmed.length - Math.max(1, maxChars - 1)).trimStart()}`;
-    }
-    return truncateEvidenceText(trimmed.slice(anchorStart), maxChars);
-  }
-  const innerBudget = maxChars - 2;
-  const center = anchorStart + Math.floor(needle.length / 2);
-  let start = Math.max(0, center - Math.floor(innerBudget / 2));
-  let end = Math.min(trimmed.length, start + innerBudget);
-  start = Math.max(0, end - innerBudget);
-  if (start > anchorStart) {
-    start = anchorStart;
-    end = Math.min(trimmed.length, start + innerBudget);
-  }
-  if (end < anchorEnd) {
-    end = anchorEnd;
-    start = Math.max(0, end - innerBudget);
-  }
-  const leftEllipsis = start > 0 ? '…' : '';
-  const rightEllipsis = end < trimmed.length ? '…' : '';
-  const allowance = maxChars - leftEllipsis.length - rightEllipsis.length;
-  if (end - start < allowance) {
-    if (start === 0) end = Math.min(trimmed.length, allowance);
-    else if (end === trimmed.length) start = Math.max(0, trimmed.length - allowance);
-  }
-  const core = trimmed.slice(start, end).trim();
-  return `${start > 0 ? '…' : ''}${core}${end < trimmed.length ? '…' : ''}`;
-}
-
-function selectEntrySnippets(sentences, entry) {
-  const { stateJudgment, objectGrounding, timeScope } = entry.observation.payload;
-  const targetLabel = clean(entry.request.target_label);
-  const subject = clean(entry.request.metadata?.subjectName);
-  const specificTerms = [...new Set([
-    clean(stateJudgment?.value),
-    ...(Array.isArray(stateJudgment?.values) ? stateJudgment.values.map(item => clean(item?.value)) : []),
-    clean(stateJudgment?.scope),
-    clean(objectGrounding?.matchedLabel),
-    clean(timeScope?.contextLabel),
-    targetLabel,
-  ].filter(term => term.length >= 2))];
-
-  if (specificTerms.length) {
-    if (sentences.length) {
-      const lowerTerms = specificTerms.map(term => ({ term, lower: term.toLowerCase() }));
-      const exactMatches = [];
-      for (let index = 0; index < sentences.length; index++) {
-        const sentence = sentences[index];
-        const lowerSentence = sentence.toLowerCase();
-        const hit = lowerTerms.find(({ lower }) => lowerSentence.includes(lower));
-        if (hit) exactMatches.push({ index, text: sentence, anchor: hit.term });
-      }
-      if (exactMatches.length) return exactMatches;
-
-      const subterms = extractSubterms(specificTerms);
-      const scored = [];
-      for (let index = 0; index < sentences.length; index++) {
-        const sentence = sentences[index];
-        const lowerSentence = sentence.toLowerCase();
-        let hits = 0;
-        let firstHit = '';
-        for (const subterm of subterms) {
-          if (lowerSentence.includes(subterm)) {
-            hits++;
-            if (!firstHit) firstHit = subterm;
-          }
-        }
-        let longestSpan = '';
-        for (const term of specificTerms) {
-          const span = longestCommonSubstring(sentence, term);
-          if (span.length > longestSpan.length) longestSpan = span;
-        }
-        const minSpanLength = /\p{Script=Han}/u.test(longestSpan) ? 3 : 4;
-        if (hits >= 2 || longestSpan.length >= minSpanLength) {
-          scored.push({
-            index,
-            text: sentence,
-            hits,
-            longestSpan,
-            anchor: longestSpan.length >= 2 ? longestSpan : firstHit,
-          });
-        }
-      }
-      if (scored.length) {
-        scored.sort((a, b) => b.hits - a.hits || b.longestSpan.length - a.longestSpan.length);
-        const best = scored[0];
-        return scored
-          .filter(item => item.hits === best.hits && item.longestSpan.length === best.longestSpan.length)
-          .map(({ index, text, anchor }) => ({ index, text, anchor }));
-      }
-    }
-    if (sentences.length === 1) {
-      const only = sentences[0];
-      const anchor = subject.length >= 2 && only.toLowerCase().includes(subject.toLowerCase()) ? subject : '';
-      return [{ index: 0, text: only, anchor }];
-    }
-    const value = clean(stateJudgment?.value)
-      || (Array.isArray(stateJudgment?.values)
-        ? stateJudgment.values.map(item => clean(item?.value)).filter(Boolean).join('、') : '');
-    const scope = clean(stateJudgment?.scope);
-    const summary = value
-      ? (scope ? `${value}（${scope}）` : value)
-      : (scope || clean(objectGrounding?.matchedLabel) || targetLabel);
-    return summary ? [{ index: null, text: summary, anchor: '' }] : [];
-  }
-
-  if (subject.length >= 2 && sentences.length) {
-    const lowerSubject = subject.toLowerCase();
-    const matched = [];
-    for (let index = 0; index < sentences.length; index++) {
-      if (sentences[index].toLowerCase().includes(lowerSubject)) {
-        matched.push({ index, text: sentences[index], anchor: subject });
-      }
-    }
-    if (matched.length) return matched;
-  }
-  if (sentences.length === 1) return [{ index: 0, text: sentences[0], anchor: '' }];
-  return [];
-}
-
-function formatStateEvidenceExcerpt(content, entries) {
-  const raw = clean(content);
-  if (raw.length <= MAX_STATE_EVIDENCE_VERBATIM_CHARS) return raw;
-  const sentences = raw.split(/(?<=[。！？!?\n])/u).map(clean).filter(Boolean);
-  const sentenceSnippets = new Map();
-  const anchoredIndices = new Set();
-  const summaries = [];
-  const seenSummaries = new Set();
-  for (const entry of entries) {
-    for (const snippet of selectEntrySnippets(sentences, entry)) {
-      if (snippet.index !== null) {
-        const anchorKey = clean(snippet.anchor).toLowerCase();
-        if (anchorKey) anchoredIndices.add(snippet.index);
-        const dedupKey = snippet.text.length > MAX_STATE_EVIDENCE_VERBATIM_CHARS
-          ? `${snippet.index}\x1f${anchorKey}`
-          : String(snippet.index);
-        if (!sentenceSnippets.has(dedupKey)) sentenceSnippets.set(dedupKey, snippet);
-      } else if (snippet.text && !seenSummaries.has(snippet.text)) {
-        seenSummaries.add(snippet.text);
-        summaries.push(snippet);
-      }
-    }
-  }
-  const orderedSentences = [...sentenceSnippets.values()]
-    .filter(item => clean(item.anchor) || !anchoredIndices.has(item.index))
-    .sort((a, b) => a.index - b.index);
-  const snippets = [
-    ...orderedSentences,
-    ...summaries,
-  ];
-  if (!snippets.length) return truncateEvidenceText(sentences[0] || raw, MAX_STATE_EVIDENCE_VERBATIM_CHARS);
-  const totalBudget = Math.max(MAX_STATE_EVIDENCE_VERBATIM_CHARS, snippets.length * 24 + (snippets.length - 1));
-  const full = snippets.map(item => item.text).join(' ');
-  if (full.length <= totalBudget) return full;
-
-  let combined = '';
-  for (let index = 0; index < snippets.length; index++) {
-    const snippet = snippets[index];
-    const separator = combined ? ' ' : '';
-    const remaining = totalBudget - combined.length - separator.length;
-    if (remaining < 12) break;
-    const left = snippets.length - index;
-    const share = Math.max(12, Math.floor((remaining - (left - 1)) / left));
-    const piece = excerptAroundKeyword(snippet.text, snippet.anchor, Math.min(share, remaining));
-    if (!piece) continue;
-    combined += separator + piece;
-  }
-  return combined || truncateEvidenceText(sentences[0] || raw, MAX_STATE_EVIDENCE_VERBATIM_CHARS);
-}
-
-function formatStateEvidenceContent(sources, { entries, english }) {
+function formatStateEvidenceContent(sources, { english }) {
   return sources.map(source => {
     const prefix = (clean(source.speaker) || (english ? 'Source' : '原话')) + (english ? ': ' : '：');
-    const body = source.content.length <= MAX_STATE_EVIDENCE_VERBATIM_CHARS
-      ? source.content
-      : formatStateEvidenceExcerpt(source.content, entries);
-    return prefix + body;
+    return prefix + source.content;
   }).join('\n');
 }
 
@@ -360,8 +124,7 @@ function formatStateEvidenceTitle(entries, { preference, sources, english }) {
   }
   const base = subject ? (english ? `${label} about ${subject}` : `关于${subject}的${label}`) : label;
   const joinedObjects = quotedObjects.join(english ? '; ' : '、');
-  const title = [base, joinedObjects].filter(Boolean).join(' · ');
-  return quotedObjects.length > 1 ? truncateEvidenceText(title, 80) : title;
+  return [base, joinedObjects].filter(Boolean).join(' · ');
 }
 
 function observationIdsOf(applied) {
@@ -397,7 +160,7 @@ function writeStateEvidenceNode(repository, { id, entries, preference }) {
   const subject = entries.map(entry => clean(entry.request.metadata?.subjectName)).find(Boolean) || '';
   const { stateJudgment, timeScope } = observation.payload;
   const title = formatStateEvidenceTitle(entries, { preference, sources, english });
-  const content = formatStateEvidenceContent(sources, { entries, english });
+  const content = formatStateEvidenceContent(sources, { english });
   const extracted = readStateObservationExtractionFields(repository, observation);
   const observationIds = entries.map(entry => entry.observation.id);
   const confidence = Math.max(...entries.map(entry => Number(entry.observation.confidence) || 0));

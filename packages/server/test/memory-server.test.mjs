@@ -508,3 +508,47 @@ test("HTTP state promotion revocation requires a reason before calling the servi
     { type: "state-promotion", id: "promotion-test", action: "revoke", reason: "Withdraw the conclusion." },
   ]);
 });
+
+test("HTTP high-level proposals and review console routes forward offset pagination and real totals", async (t) => {
+  const controller = closeAfterTests(createMemoryHttpServer({
+    serviceOptions: { dataRoot: temporaryDirectory(), agentId: "http-pagination-agent" },
+  }));
+  t.after(() => controller.close());
+  const { baseUrl } = await controller.listen({ port: 0 });
+  const { service } = controller;
+  service.initialize();
+  service.withRepository((repository) => {
+    for (let index = 0; index < 3; index += 1) {
+      repository.recordIngestionDecision({
+        agentId: service.agentId,
+        batchId: "http-pagination-batch",
+        candidateIndex: index,
+        decision: "review",
+        resultStatus: "review",
+        candidate: { kind: "fact", title: `沈柚笔记 ${index}`, content: `沈柚在青港记录第 ${index} 项待核验内容。` },
+      });
+    }
+  });
+
+  const page1 = await json(await fetch(`${baseUrl}/v1/high-level-proposals?limit=1&offset=0`));
+  const page2 = await json(await fetch(`${baseUrl}/v1/high-level-proposals?limit=1&offset=1`));
+  const page3 = await json(await fetch(`${baseUrl}/v1/high-level-proposals?limit=1&offset=2`));
+  assert.equal(page1.data.total, 3);
+  assert.equal(page1.data.hasMore, true);
+  assert.equal(page1.data.truncated, true);
+  assert.equal(page2.data.total, 3);
+  assert.equal(page2.data.offset, 1);
+  assert.equal(page2.data.hasMore, true);
+  assert.equal(page3.data.total, 3);
+  assert.equal(page3.data.hasMore, false);
+  assert.equal(page3.data.truncated, false);
+  assert.equal(new Set([page1.data.items[0].id, page2.data.items[0].id, page3.data.items[0].id]).size, 3);
+
+  const overview = await json(await fetch(`${baseUrl}/v1/review-console?limit=1&offset=1`));
+  assert.equal(overview.data.counts.reviews, 3);
+  assert.equal(overview.data.reviews.total, 3);
+  assert.equal(overview.data.reviews.offset, 1);
+  assert.equal(overview.data.reviews.hasMore, true);
+  assert.equal(overview.data.reviews.truncated, true);
+  assert.equal(overview.data.reviews.items[0].id, page2.data.items[0].id);
+});

@@ -60,7 +60,7 @@ test('person restrictions reject unknown or mixed references before searching an
   assert.deepEqual(requests, [['entity-1']]);
 });
 
-test('extra valid anchors are capped after deduplication and a single reference is accepted', async t => {
+test('anchors reject more than 3 unique references or malformed items, deduplicate within limit, and accept a single reference', async t => {
   const captured = [];
   const session = createMemorySearchSession({ memory: { search(query, { anchors }) {
     captured.push(anchors);
@@ -68,9 +68,59 @@ test('extra valid anchors are capped after deduplication and a single reference 
   } } });
   t.after(() => session.close());
   await session.execute({ query: 'first' });
-  await session.execute({ query: 'linked', anchors: ['m1', ' m1 ', 'm2', 'm3', 'm4'] });
+  for (const anchors of [
+    ['m1', ' m1 ', 'm2', 'm3', 'm4'],
+    ['m1', 'm2', 'm3', 'm4'],
+    ['m1', ''],
+    ['m1', 123],
+    null,
+    '',
+    123,
+  ]) {
+    await assert.rejects(session.execute({ query: 'linked', anchors }), { code: 'INVALID_MEMORY_QUERY' });
+  }
+  await session.execute({ query: 'linked', anchors: ['m1', ' m1 ', 'm2', 'm3'] });
   await session.execute({ query: 'one link', anchors: 'm4' });
   assert.deepEqual(captured, [[], ['first', 'second', 'third'], ['fourth']]);
+});
+
+test('topic and limit reject invalid types, oversized topic, and out-of-range or non-integer limits without silent fallback', async t => {
+  const requests = [];
+  const session = createMemorySearchSession({
+    maximumSearches: Infinity,
+    maximumContextMemories: 5,
+    searchOptions: { now: '2026-09-22T10:00:00Z' },
+    memory: { search(query, options) { requests.push({ query, ...options }); return reply([]); } },
+  });
+  t.after(() => session.close());
+
+  const oversizedTopic = '北'.repeat(2001);
+  for (const args of [
+    { query: '青港', topic: oversizedTopic },
+    { query: '青港', date: '2026-09', topic: oversizedTopic },
+    { query: '青港', order: 'latest', topic: oversizedTopic },
+    { query: '青港', time: { date: '2026-09', topic: oversizedTopic } },
+    { query: '青港', time: { topic: oversizedTopic } },
+    { query: '青港', topic: 123 },
+    { query: '青港', topic: null },
+    { query: '青港', date: '2026-09', topic: 456 },
+    { query: '青港', date: '2026-09', topic: null },
+    { query: '青港', date: '2026-09', topic: ['北极星'] },
+    { query: '青港', time: { date: '2026-09', topic: true } },
+  ]) {
+    await assert.rejects(session.execute(args), { code: 'INVALID_MEMORY_QUERY' });
+  }
+
+  for (const limit of [0, -1, '0', '-2', 11, '11', 100, 1.5, '1.5', NaN, Infinity, -Infinity, '', '  ', 'abc', null, true, false, {}, []]) {
+    await assert.rejects(session.execute({ query: '青港', limit }), { code: 'INVALID_MEMORY_QUERY' });
+  }
+  assert.equal(requests.length, 0);
+
+  const boundaryTopic = '北'.repeat(2000);
+  await session.execute({ query: '青港', date: '2026-09', topic: boundaryTopic, limit: 1 });
+  await session.execute({ query: '青港', date: '2026-09', topic: '', limit: '10' });
+  assert.deepEqual(requests.map(req => req.time.topic), [boundaryTopic, '']);
+  assert.deepEqual(requests.map(req => req.options.maximumContextMemories), [1, 5]);
 });
 
 test('calendar arguments distinguish concurrent searches for the same topic', async t => {

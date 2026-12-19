@@ -156,7 +156,7 @@ export function structureSummaryMembersMatch(material, containerId, memberIds, c
 }
 
 export function selectBoundedSummaryMemberIds(repository, agentId, container, {
-  limit = MAX_SUMMARY_SCOPE_MEMBERS,
+  limit = Infinity,
   sourceView = null,
 } = {}) {
   const relation = container.kind === 'topic' ? 'supports_topic' : 'part_of_episode';
@@ -187,7 +187,11 @@ export function selectBoundedSummaryMemberIds(repository, agentId, container, {
     if (diff !== 0) return diff;
     return timeText(right).localeCompare(timeText(left)) || left.id.localeCompare(right.id);
   });
-  return filtered.slice(0, Math.max(0, limit)).map(row => row.id);
+  const normalizedLimit = limit === undefined || limit === null || limit === Infinity
+    ? Infinity
+    : Number.isFinite(Number(limit)) ? Math.max(0, Math.trunc(Number(limit))) : Infinity;
+  const selected = filtered.map(row => row.id);
+  return Number.isFinite(normalizedLimit) ? selected.slice(0, normalizedLimit) : selected;
 }
 
 function summaryRefreshTargets(repository, agentId, memoryId = null) {

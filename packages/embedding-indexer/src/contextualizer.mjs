@@ -168,9 +168,12 @@ export function normalizeProposal(output) {
     throw new Error("检索上下文提案不符合固定 Schema。");
   }
   const context = clean(output.context).replace(/\s+/gu, " ");
-  const queryTerms = uniqueStrings(output.queryTerms).slice(0, 12);
+  const queryTerms = uniqueStrings(output.queryTerms);
   if (context.length < 8 || context.length > 600) {
     throw new Error("检索上下文必须为 8 到 600 个字符。");
+  }
+  if (queryTerms.length > PROPOSAL_SCHEMA.properties.queryTerms.maxItems) {
+    throw new Error(`检索查询表达不能超过 ${PROPOSAL_SCHEMA.properties.queryTerms.maxItems} 条。`);
   }
   if (queryTerms.some((term) => term.length > 40)) {
     throw new Error("检索查询表达不能超过 40 个字符。");
@@ -185,7 +188,10 @@ export function normalizeCritique(output) {
   if (typeof output.approved !== "boolean") {
     throw new Error("检索上下文审查结果缺少 approved 布尔值。");
   }
-  const issues = uniqueStrings(output.issues).slice(0, 12);
+  const issues = uniqueStrings(output.issues);
+  if (issues.length > CRITIC_SCHEMA.properties.issues.maxItems) {
+    throw new Error(`检索上下文审查问题不能超过 ${CRITIC_SCHEMA.properties.issues.maxItems} 条。`);
+  }
   if (issues.some((issue) => issue.length > 240)) {
     throw new Error("检索上下文审查问题不能超过 240 个字符。");
   }

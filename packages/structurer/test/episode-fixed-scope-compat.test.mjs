@@ -23,7 +23,7 @@ import {
 } from '../src/index.mjs';
 import { creation } from './fixtures/planned-organization-helpers.mjs';
 
-test('topic refresh bounds sent members to MAX_SUMMARY_SCOPE_MEMBERS (12), prioritizes defining members, and updates batchId on re-edit', async t => {
+test('topic refresh includes all eligible members under sufficient budget, prioritizes defining members, and updates batchId on re-edit', async t => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
   const repository = new MemoryRepository(database);
   const agentId = 'owner';
@@ -51,7 +51,13 @@ test('topic refresh bounds sent members to MAX_SUMMARY_SCOPE_MEMBERS (12), prior
   });
   resolveMemoryStructureProposal(repository, { agentId, proposalId: created.id, action: 'accept' });
 
-  // Edit a defining member -> enqueues bounded structure-summary refresh.
+  // selectBoundedSummaryMemberIds defaults to all members while preserving explicit limit compatibility.
+  const allOrdered = selectBoundedSummaryMemberIds(repository, agentId, repository.getMemory(topicId));
+  assert.equal(allOrdered.length, 25);
+  assert.deepEqual(allOrdered.slice(0, 3), ['topic-m-02', 'topic-m-01', 'topic-m-00']);
+  assert.equal(selectBoundedSummaryMemberIds(repository, agentId, repository.getMemory(topicId), { limit: MAX_SUMMARY_SCOPE_MEMBERS }).length, 12);
+
+  // Edit a defining member -> enqueues structure-summary refresh covering all members.
   repository.editMemoryManually({ agentId, memoryId: defining[0], patch: { content: 'Updated defining observation 0.' } });
   const pending1 = repository.listMaintenanceTasks(agentId, { taskTypes: ['structure-summary'], statuses: ['pending'] });
   assert.equal(pending1.length, 1);
@@ -72,14 +78,14 @@ test('topic refresh bounds sent members to MAX_SUMMARY_SCOPE_MEMBERS (12), prior
   assert.equal(refreshed.status, 'completed');
   assert.equal(capturedInput.previousSummary, undefined);
   assert.equal(capturedInput.newMembers, undefined);
-  assert.equal(capturedInput.members.length, MAX_SUMMARY_SCOPE_MEMBERS);
+  assert.equal(capturedInput.members.length, 25);
   const sentTitles = capturedInput.members.map(m => m.title);
-  for (const id of defining) assert.ok(sentTitles.includes(id), `Defining member ${id} must be prioritized.`);
+  assert.deepEqual(sentTitles.slice(0, 3), ['topic-m-02', 'topic-m-01', 'topic-m-00']);
 
   const material = readStructureSummaryMaterial(repository, repository.getMemory(topicId));
   assert.equal(material.fixedScope, true);
   assert.equal(material.topicScope, true);
-  assert.deepEqual(material.memoryIds, sentTitles.slice().sort());
+  assert.deepEqual(material.memoryIds, memberIds.slice().sort());
 
   // Editing a defining member again produces a distinct batchId and queues a new refresh.
   repository.editMemoryManually({ agentId, memoryId: defining[1], patch: { content: 'Second defining edit.' } });
@@ -317,7 +323,7 @@ test('proposeStructuresForBatch commits merged and refresh-pending attachments t
   assert.equal(mergedResult.status, 'proposed');
   assert.equal(mergedResult.rejected.length, 0);
   assert.equal(mergedResult.proposed.length, 1);
-  assert.equal(mergedSummaryMembers, MAX_SUMMARY_SCOPE_MEMBERS);
+  assert.equal(mergedSummaryMembers, 17);
   assert.equal(repository.getMemory(topic.id).content, 'Ongoing woodworking, chisel sharpening, and hand-tool care.');
   const membersAfterMerge = new Set(repository.listTopicMembers({ agentId, topicId: topic.id }).map(m => m.id));
   assert.ok(membersAfterMerge.has(newA.id) && membersAfterMerge.has(newB.id));
@@ -381,9 +387,141 @@ test('proposeStructuresForBatch commits merged and refresh-pending attachments t
   assert.equal(refreshResult.status, 'proposed');
   assert.equal(refreshResult.rejected.length, 0);
   assert.equal(refreshResult.proposed.length, 1);
-  assert.equal(refreshSummaryMembers, MAX_SUMMARY_SCOPE_MEMBERS);
+  assert.equal(refreshSummaryMembers, 18);
   assert.equal(repository.getMemory(topic.id).content, 'Ongoing woodworking, hand-tool care, and saw tuning.');
   const membersAfterRefresh = new Set(repository.listTopicMembers({ agentId, topicId: topic.id }).map(m => m.id));
   assert.ok(membersAfterRefresh.has(newC.id));
   assert.equal(membersAfterRefresh.size, 18);
+});
+
+test('topic refresh with >12 members uses hierarchical summarization under narrow token budget and discloses omissions when unsplittable', async t => {
+  const database = closeAfterTests(openMemoryDatabase(':memory:'));
+  const repository = new MemoryRepository(database);
+  const agentId = 'owner';
+
+  const user = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'chengyan', displayName: '程砚' }).entity;
+  const topic = repository.upsertTopic({
+    id: 'northstar-topic',
+    agentId,
+    title: '北极星项目记录',
+    content: '程砚推进北极星项目的阶段记录。',
+    subjectRole: 'user',
+    subjectKey: 'chengyan',
+  });
+  const memberIds = [];
+  for (let i = 0; i < 22; i++) {
+    const id = `ns-m-${String(i).padStart(2, '0')}`;
+    const day = String(i + 1).padStart(2, '0');
+    repository.upsertMemory({
+      id,
+      agentId,
+      kind: 'event',
+      layer: 'episodic',
+      title: id,
+      content: {
+        text: `人物在青港完成北极星里程碑 ${id}，并记录了核桃陪伴下的详细核对步骤。`,
+        personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: user.id }],
+      },
+      subjectRole: 'user',
+      subjectKey: 'chengyan',
+      knownAt: `2026-07-${day}T09:00:00.000Z`,
+    });
+    repository.linkMemoryToTopic({ agentId, topicId: topic.id, memoryId: id });
+    memberIds.push(id);
+  }
+
+  // 1. Hierarchical summarization: narrow budget fits ~8 members per call, merges partials to cover all 22 members.
+  const hierarchicalCalls = [];
+  const billed = [];
+  const hierarchicalGenerator = Object.assign(async request => {
+    const parsed = JSON.parse(request.input);
+    hierarchicalCalls.push(parsed);
+    const hasPartials = parsed.members.some(member => member.partialSummary);
+    const userRef = Object.keys(parsed.people)[0];
+    return {
+      model: 'summary-fixture',
+      requestId: `hier-${hierarchicalCalls.length}`,
+      usage: { prompt_tokens: 100, completion_tokens: 40 },
+      output: hasPartials
+        ? { title: '北极星项目记录', content: `⟦${userRef}⟧在青港持续推进北极星项目的全部 22 项里程碑记录。` }
+        : { title: `分段记录 ${hierarchicalCalls.length}`, content: `⟦${userRef}⟧完成了 ${parsed.members.map(m => m.title).join('、')}。` },
+    };
+  }, {
+    measureInputTokens: request => {
+      const parsed = JSON.parse(request.input);
+      const base = 300;
+      const memberCost = parsed.members.reduce((sum, member) => sum + (member.partialSummary ? 120 : 180), 0);
+      return base + memberCost;
+    },
+    contextTokenLimit: 2_400,
+  });
+
+  const hierarchicalResult = await refreshStructureSummary({
+    repository,
+    agentId,
+    memoryId: topic.id,
+    generator: hierarchicalGenerator,
+    recordUsage: receipt => { billed.push(receipt.requestId); },
+  });
+  assert.equal(hierarchicalResult.status, 'completed');
+  assert.ok(hierarchicalCalls.length >= 3, 'Expected multiple chunk calls plus a merge call.');
+  const leafSentTitles = hierarchicalCalls
+    .filter(call => call.members.every(member => !member.partialSummary))
+    .flatMap(call => call.members.map(member => member.title));
+  const mergeCall = hierarchicalCalls.at(-1);
+  assert.ok(mergeCall.members.some(member => member.partialSummary), 'Final call must merge partial summaries.');
+  const carriedLeafTitles = mergeCall.members.filter(member => !member.partialSummary).map(member => member.title);
+  assert.deepEqual([...leafSentTitles, ...carriedLeafTitles].sort(), memberIds.slice().sort());
+  assert.equal(billed.length, hierarchicalCalls.length);
+  const materialAfterHierarchical = readStructureSummaryMaterial(repository, repository.getMemory(topic.id));
+  assert.deepEqual(materialAfterHierarchical.memoryIds, memberIds.slice().sort());
+  assert.deepEqual(repository.listMemoryPersonSpans(topic.id).content.map(span => span.entity_id), [user.id]);
+
+  // Editing member #18 (beyond old 12-member cap) generates a distinct refresh batchId.
+  repository.editMemoryManually({ agentId, memoryId: 'ns-m-18', patch: { content: '程砚更新了青港北极星第 18 条里程碑。' } });
+  const taskAfter18 = repository.listMaintenanceTasks(agentId, { taskTypes: ['structure-summary'], statuses: ['pending'] })
+    .filter(task => task.payload.memoryIds.includes(topic.id));
+  assert.equal(taskAfter18.length, 1);
+  const batchAfter18 = taskAfter18[0].payload.batchId;
+  repository.editMemoryManually({ agentId, memoryId: 'ns-m-19', patch: { content: '程砚更新了青港北极星第 19 条里程碑。' } });
+  const taskAfter19 = repository.listMaintenanceTasks(agentId, { taskTypes: ['structure-summary'], statuses: ['pending'] })
+    .filter(task => task.payload.memoryIds.includes(topic.id));
+  assert.ok(taskAfter19.some(task => task.payload.batchId !== batchAfter18), 'Editing member #19 must change the summary refresh batchId.');
+
+  // 2. Unsplittable tight budget (an individually oversized member prevents complete hierarchical coverage):
+  // discloses totalMemberCount and omittedMemberCount explicitly instead of silent truncation.
+  const disclosedCalls = [];
+  const tightGenerator = Object.assign(async request => {
+    const parsed = JSON.parse(request.input);
+    disclosedCalls.push(parsed);
+    return {
+      model: 'summary-fixture',
+      output: { title: '北极星项目记录', content: '程砚在青港推进北极星项目的核心记录。' },
+    };
+  }, {
+    measureInputTokens: request => {
+      const parsed = JSON.parse(request.input);
+      const memberCost = parsed.members.reduce((sum, member) => sum + (member.title === 'ns-m-05' ? 3_000 : 120), 0);
+      return 300 + memberCost + (parsed.omittedMemberCount ? 40 : 0);
+    },
+    contextTokenLimit: 2_200,
+  });
+
+  const disclosedResult = await refreshStructureSummary({
+    repository,
+    agentId,
+    memoryId: topic.id,
+    generator: tightGenerator,
+  });
+  assert.equal(disclosedResult.status, 'completed');
+  assert.equal(disclosedCalls.length, 1);
+  assert.equal(disclosedCalls[0].totalMemberCount, 22);
+  assert.equal(disclosedCalls[0].omittedMemberCount, 22 - disclosedCalls[0].members.length);
+  assert.ok(disclosedCalls[0].omittedMemberCount >= 1);
+  assert.ok(disclosedCalls[0].members.every(member => member.title !== 'ns-m-05'));
+  const materialAfterDisclosed = readStructureSummaryMaterial(repository, repository.getMemory(topic.id));
+  assert.deepEqual(
+    materialAfterDisclosed.memoryIds,
+    disclosedCalls[0].members.map(member => member.title).sort(),
+  );
 });

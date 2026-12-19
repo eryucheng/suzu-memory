@@ -5,6 +5,7 @@ import {
   createOpenAiCompatibleEmbeddingProvider,
   createOpenAiCompatibleStructuredGenerator,
   DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
+  MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS,
 } from "@suzu-memory/providers";
 import { MODEL_TOKEN_BUDGETS, WORLD_FRAMES, currentEventSourceExecution } from "@suzu-memory/core";
 import { createMemoryService } from "@suzu-memory/service";
@@ -95,7 +96,7 @@ function normalizeProvider(value, kind) {
           input.maxOutputTokens,
           DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
           256,
-          64_000,
+          MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS,
           `providers.${kind}.maxOutputTokens`,
         ),
       }),

@@ -119,7 +119,8 @@ const result = await memory.search(query, {
   options: { includeCandidateContext: true, maximumReturnedCandidates: 5 },
 });
 // result.candidates[*].memoryId：候选记忆 ID。
-// result.candidates[*].recallContext：有界的可读预览。
+// result.candidates[*].recallContext：按 maximumContextChars 预算渲染的可读预览。
+// result.candidates[*].recallContextTruncated：该候选预览是否因预算被截断。
 // 使用 sourceScope 时，候选预览同时保留 eventSources。
 ```
 

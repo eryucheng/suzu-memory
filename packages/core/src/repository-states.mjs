@@ -72,7 +72,7 @@ function normalizeStateAnalysisRequest(row, memoryIds = [], sourceIds = []) {
   };
 }
 
-function normalizePreferenceStateProposal(row, evidence = []) {
+export function normalizePreferenceStateProposal(row, evidence = []) {
   if (!row) return null;
   return {
     ...row,
@@ -99,7 +99,7 @@ function normalizePreferenceStateProposal(row, evidence = []) {
   };
 }
 
-function normalizeStatePromotionProposal(row) {
+export function normalizeStatePromotionProposal(row) {
   if (!row) return null;
   return {
     ...row,
@@ -176,7 +176,7 @@ function normalizeStateEvidenceObservation(row) {
   };
 }
 
-function normalizeReportedStateProposal(row, observations = []) {
+export function normalizeReportedStateProposal(row, observations = []) {
   if (!row) return null;
   return {
     ...row,

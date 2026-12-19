@@ -32,20 +32,8 @@ export function decodeExtractionEntities(entities) {
   });
 }
 
-export function deriveStateLabel(title, content, maxLength = 80) {
-  const trimmedTitle = clean(title);
-  if (trimmedTitle) return trimmedTitle;
-  const trimmedContent = clean(content);
-  if (!trimmedContent) return '';
-  const chars = [...trimmedContent];
-  if (chars.length <= maxLength) return trimmedContent;
-  let truncated = chars.slice(0, maxLength).join('');
-  const lastOpen = truncated.lastIndexOf('⟦');
-  if (lastOpen >= 0 && truncated[lastOpen - 1] !== '\\' && truncated.indexOf('⟧', lastOpen) < 0) {
-    const before = truncated.slice(0, lastOpen).trim();
-    if (before) truncated = before;
-  }
-  return truncated.trim();
+export function deriveStateLabel(title) {
+  return clean(title);
 }
 
 export function stripKnownPersonEntityRefs(draft, personModel, byRef) {

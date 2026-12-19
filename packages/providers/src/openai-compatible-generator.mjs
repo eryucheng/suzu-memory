@@ -1,8 +1,13 @@
-import { boundedInteger, responseHeader, providerHttpMessage, requestCompatibleJson } from './openai-compatible-transport.mjs';
+import { requireBoundedInteger, responseHeader, providerHttpMessage, requestCompatibleJson } from './openai-compatible-transport.mjs';
 import { normalizeOpenAiCompatibleBaseUrl, openAiCompatibleEndpoint } from './openai-compatible-url.mjs';
 import { renderModelContract } from './model-contract.mjs';
 
 export const DEFAULT_GENERATION_MAX_OUTPUT_TOKENS = 32_768;
+export const MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS = 262_144;
+const MINIMUM_GENERATION_MAX_OUTPUT_TOKENS = 256;
+const DEFAULT_GENERATION_TIMEOUT_MS = 180_000;
+const MINIMUM_GENERATION_TIMEOUT_MS = 1_000;
+const MAXIMUM_GENERATION_TIMEOUT_MS = 600_000;
 
 function schemaDeclaresType(schema) {
   if (!schema || typeof schema !== 'object') return false;
@@ -154,7 +159,7 @@ export function createOpenAiCompatibleStructuredGenerator({
   connection = {},
   fetchImpl = globalThis.fetch,
   timeoutMs,
-  maxOutputTokens = DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
+  maxOutputTokens,
   getSignal,
 } = {}) {
   const apiKey = clean(connection.apiKey || connection.key);
@@ -165,8 +170,21 @@ export function createOpenAiCompatibleStructuredGenerator({
   if (!apiKey) throw new Error('记忆处理 API 缺少可用密钥。');
   if (!model) throw new Error('记忆处理 API 缺少文字模型名称。');
   if (typeof fetchImpl !== 'function') throw new Error('记忆处理 API 缺少 HTTP 客户端。');
-  const requestTimeoutMs = boundedInteger(timeoutMs ?? connection.timeoutMs, 180_000, 1_000, 600_000);
-  const outputLimit = boundedInteger(maxOutputTokens, DEFAULT_GENERATION_MAX_OUTPUT_TOKENS, 256, 64_000);
+  const rawTimeoutMs = timeoutMs !== undefined ? timeoutMs : connection.timeoutMs;
+  const requestTimeoutMs = requireBoundedInteger(
+    rawTimeoutMs,
+    DEFAULT_GENERATION_TIMEOUT_MS,
+    MINIMUM_GENERATION_TIMEOUT_MS,
+    MAXIMUM_GENERATION_TIMEOUT_MS,
+    'timeoutMs',
+  );
+  const outputLimit = requireBoundedInteger(
+    maxOutputTokens,
+    DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
+    MINIMUM_GENERATION_MAX_OUTPUT_TOKENS,
+    MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS,
+    'maxOutputTokens',
+  );
   const tokenCaches = new WeakMap();
   const extraBody = connection.extraBody && typeof connection.extraBody === 'object' && !Array.isArray(connection.extraBody)
     ? { ...connection.extraBody } : {};
@@ -180,7 +198,7 @@ export function createOpenAiCompatibleStructuredGenerator({
       : '按 Output 返回一个单行紧凑 JSON 对象（不要换行和缩进空格）。? 表示可选字段，| 分隔的形式选一种。对象按列出的字段填写，... 表示允许其他字段。';
     const system = `${clean(systemPrompt)}\n\n${schemaInstruction}\n${renderModelContract(modelSchema ?? schema ?? {})}`;
     const content = String(modelInput ?? input ?? '');
-    const maxTokens = boundedInteger(requestOutputLimit, outputLimit, 1, outputLimit);
+    const maxTokens = requireBoundedInteger(requestOutputLimit, outputLimit, 1, outputLimit, 'maxOutputTokens');
     const payload = { ...extraBody, model, temperature: 0, max_tokens: maxTokens };
     return anthropicCompatible ? { ...payload, system, messages: [{ role: 'user', content }] }
       : { ...payload, messages: [{ role: 'system', content: system }, { role: 'user', content }],

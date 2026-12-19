@@ -358,3 +358,128 @@ test("first turn exceeding batch limits falls back cleanly without deadlock or f
     assert.equal(claimed.quarantined[0].code, "INVALID_EVENT");
   }
 });
+
+test("failureHistory and humanRetries retain complete histories without silent truncation", (t) => {
+  const { repository } = createRepository(t);
+  const event = appendTurnEvent(repository, {
+    externalId: "chengyan-retry-history-1",
+    actorRole: "user",
+    text: "程砚和铃音在青港复盘北极星项目排期。",
+    turnId: "turn-history-1",
+  });
+
+  const claimed = repository.claimPendingInputEvents(AGENT_ID, {
+    workerId: "worker-history",
+    candidateEventIds: [event.id],
+  });
+  for (let attempt = 1; attempt <= 7; attempt += 1) {
+    repository.recordInputBatchProcessingFailure(AGENT_ID, claimed.batch.id, {
+      leaseOwner: "worker-history",
+      maximumAttempts: 10,
+      failure: { stage: "extraction", code: `ERR_${attempt}`, message: `第 ${attempt} 次提取超时` },
+      failedAt: `2026-08-10T12:0${attempt}:00.000Z`,
+    });
+  }
+  const afterFailures = repository.getInputEvent(AGENT_ID, event.id);
+  const failureHistory = afterFailures.metadata.suzuMemoryProcessing.failureHistory;
+  assert.equal(failureHistory.length, 7);
+  assert.deepEqual(
+    failureHistory.map((item) => item.errorCode),
+    ["ERR_1", "ERR_2", "ERR_3", "ERR_4", "ERR_5", "ERR_6", "ERR_7"],
+  );
+
+  let currentBatchId = claimed.batch.id;
+  for (let retry = 1; retry <= 12; retry += 1) {
+    const minute = String(retry).padStart(2, "0");
+    repository.completeInputBatch(AGENT_ID, currentBatchId, {
+      success: true,
+      leaseOwner: "worker-history",
+      output: { degraded: true },
+      completedAt: `2026-08-10T13:${minute}:00.000Z`,
+    });
+    const reviewTask = repository.recordExhaustedMaintenanceFailure({
+      agentId: AGENT_ID,
+      lane: "semantic",
+      taskType: "long-term-extraction",
+      payload: { batchId: currentBatchId, eventIds: [event.id], retry },
+      result: { status: "manual-review-required" },
+      errorMessage: `需要第 ${retry} 次人工重试`,
+      failedAt: `2026-08-10T13:${minute}:01.000Z`,
+    });
+    repository.requeueArchivedInputEventsForHumanRetry({
+      agentId: AGENT_ID,
+      eventIds: [event.id],
+      retryTaskId: reviewTask.id,
+      originalBatchId: currentBatchId,
+      reviewedBy: "程砚",
+      reason: `第 ${retry} 次重试北极星记录`,
+      retriedAt: `2026-08-10T13:${minute}:05.000Z`,
+    });
+    if (retry < 12) {
+      const nextClaim = repository.claimPendingInputEvents(AGENT_ID, {
+        workerId: "worker-history",
+        candidateEventIds: [event.id],
+      });
+      currentBatchId = nextClaim.batch.id;
+    }
+  }
+  const afterRetries = repository.getInputEvent(AGENT_ID, event.id);
+  const humanRetries = afterRetries.metadata.suzuMemoryProcessing.humanRetries;
+  assert.equal(humanRetries.length, 12);
+  assert.equal(humanRetries[0].reason, "第 1 次重试北极星记录");
+  assert.equal(humanRetries[11].reason, "第 12 次重试北极星记录");
+});
+
+test("listPendingProvisionalMemories supports offset pagination and uncapped limit: Infinity reads", (t) => {
+  const { database, repository } = createRepository(t);
+  const total = 5_005;
+  const insertMemory = database.prepare(`
+    INSERT INTO memory_nodes (
+      id, agent_id, kind, layer, content, status, confidence, importance,
+      metadata_json, recorded_at, created_at, updated_at
+    ) VALUES (?, ?, 'fact', 'provisional', ?, 'active', 0.6, 0.5, '{}', ?, ?, ?)
+  `);
+  const insertDecision = database.prepare(`
+    INSERT INTO memory_ingestion_decisions (
+      id, agent_id, batch_id, candidate_index, decision, result_status, review_state,
+      reason_codes_json, candidate_json, source_refs_json, source_ids_json,
+      provisional_memory_id, created_at, updated_at
+    ) VALUES (?, ?, 'batch-provisional', ?, 'review', 'review', 'pending',
+      '["uncertain-entity"]', '{}', '[]', '[]', ?, ?, ?)
+  `);
+  database.exec("BEGIN");
+  try {
+    for (let index = 0; index < total; index += 1) {
+      const padded = String(index).padStart(5, "0");
+      const timestamp = `2026-08-10T${String(Math.floor(index / 3600)).padStart(2, "0")}:${String(Math.floor((index % 3600) / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.000Z`;
+      const memoryId = `prov-mem-${padded}`;
+      const decisionId = `ingest-prov-${padded}`;
+      insertMemory.run(memoryId, AGENT_ID, `程砚在青港记录的待核验事项 ${padded}`, timestamp, timestamp, timestamp);
+      insertDecision.run(decisionId, AGENT_ID, index, memoryId, timestamp, timestamp);
+    }
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+
+  const allIds = repository.listPendingProvisionalMemories(AGENT_ID, { limit: Infinity, idsOnly: true });
+  assert.equal(allIds.length, total);
+  assert.equal(allIds[0], "prov-mem-05004");
+  assert.equal(allIds.at(-1), "prov-mem-00000");
+
+  const explicitHighLimit = repository.listPendingProvisionalMemories(AGENT_ID, { limit: 5_003, idsOnly: true });
+  assert.equal(explicitHighLimit.length, 5_003);
+
+  const page1 = repository.listPendingProvisionalMemories(AGENT_ID, { limit: 2, offset: 0 });
+  const page2 = repository.listPendingProvisionalMemories(AGENT_ID, { limit: 2, offset: 2 });
+  assert.deepEqual(page1.map((item) => item.id), ["prov-mem-05004", "prov-mem-05003"]);
+  assert.deepEqual(page2.map((item) => item.id), ["prov-mem-05002", "prov-mem-05001"]);
+
+  const tailFromOffset = repository.listPendingProvisionalMemories(AGENT_ID, {
+    limit: Infinity,
+    offset: 5_002,
+    idsOnly: true,
+  });
+  assert.deepEqual(tailFromOffset, ["prov-mem-00002", "prov-mem-00001", "prov-mem-00000"]);
+});

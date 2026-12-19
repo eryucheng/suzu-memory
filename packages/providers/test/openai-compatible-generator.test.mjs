@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createOpenAiCompatibleStructuredGenerator } from "../src/index.mjs";
+import {
+  createOpenAiCompatibleStructuredGenerator,
+  DEFAULT_GENERATION_MAX_OUTPUT_TOKENS,
+  MAX_PROVIDER_HTTP_MESSAGE_CHARS,
+  MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS,
+  providerHttpMessage,
+} from "../src/index.mjs";
 
 test('cached token measurement is exact across schema and system changes', () => {
   for (const type of ['openai-compatible', 'anthropic-compatible']) {
@@ -492,4 +498,90 @@ test("both Chinese and English structured requests instruct compact single-line 
       `English ${type} payload should require compact single-line JSON`,
     );
   }
+});
+
+test("generator passes high maxOutputTokens budgets and rejects invalid or out-of-range parameters with RangeError", async () => {
+  const connection = { baseUrl: "https://api.example.test/v1", model: "fixture", apiKey: "secret" };
+  for (const explicitLimit of [undefined, 65_536, 131_072, MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS]) {
+    const expected = explicitLimit ?? DEFAULT_GENERATION_MAX_OUTPUT_TOKENS;
+    let sentMaxTokens = null;
+    const generate = createOpenAiCompatibleStructuredGenerator({
+      connection,
+      ...(explicitLimit === undefined ? {} : { maxOutputTokens: explicitLimit }),
+      fetchImpl: async (_url, init) => {
+        sentMaxTokens = JSON.parse(init.body).max_tokens;
+        return response({ choices: [{ message: { content: '{"ok":true}' } }] });
+      },
+    });
+    assert.equal(generate.outputTokenLimit, expected);
+    await generate({ input: "Owen met Tessa at Northstar." });
+    assert.equal(sentMaxTokens, expected);
+  }
+
+  for (const invalidOutputLimit of [
+    0, -1, 255, MAXIMUM_GENERATION_MAX_OUTPUT_TOKENS + 1, 1024.5, NaN, Infinity, null, "", "65536", true,
+  ]) {
+    assert.throws(
+      () => createOpenAiCompatibleStructuredGenerator({ connection, maxOutputTokens: invalidOutputLimit }),
+      RangeError,
+      `Expected RangeError for constructor maxOutputTokens=${String(invalidOutputLimit)}`,
+    );
+  }
+
+  for (const invalidTimeout of [0, -1, 999, 600_001, 1500.5, NaN, Infinity, null, "", "5000", false]) {
+    assert.throws(
+      () => createOpenAiCompatibleStructuredGenerator({ connection, timeoutMs: invalidTimeout }),
+      RangeError,
+      `Expected RangeError for timeoutMs=${String(invalidTimeout)}`,
+    );
+    assert.throws(
+      () => createOpenAiCompatibleStructuredGenerator({ connection: { ...connection, timeoutMs: invalidTimeout } }),
+      RangeError,
+      `Expected RangeError for connection.timeoutMs=${String(invalidTimeout)}`,
+    );
+  }
+
+  const generate = createOpenAiCompatibleStructuredGenerator({
+    connection,
+    maxOutputTokens: 65_536,
+    fetchImpl: async () => response({ choices: [{ message: { content: '{"ok":true}' } }] }),
+  });
+  for (const invalidRequestLimit of [0, -10, 65_537, 12.5, NaN, Infinity, null, "", "2048", true]) {
+    await assert.rejects(
+      () => generate({ input: "Owen reviewed Northstar notes.", maxOutputTokens: invalidRequestLimit }),
+      RangeError,
+      `Expected RangeError for request maxOutputTokens=${String(invalidRequestLimit)}`,
+    );
+  }
+});
+
+test("providerHttpMessage preserves up to 2000-char upstream errors and marks longer messages with original length", async () => {
+  assert.ok(MAX_PROVIDER_HTTP_MESSAGE_CHARS >= 2_000);
+  const mediumError = `程砚在青港北极星项目排障详情：${"A".repeat(1_200)}（尾段关键信息）`;
+  assert.ok(mediumError.length > 500 && mediumError.length <= MAX_PROVIDER_HTTP_MESSAGE_CHARS);
+  const mediumRendered = providerHttpMessage({ error: { message: mediumError } }, 400, "记忆处理");
+  assert.ok(mediumRendered.includes(mediumError));
+  assert.doesNotMatch(mediumRendered, /已截断/u);
+
+  const exactLimitError = "B".repeat(MAX_PROVIDER_HTTP_MESSAGE_CHARS);
+  const exactRendered = providerHttpMessage({ error: { message: exactLimitError } }, 422, "记忆处理");
+  assert.ok(exactRendered.includes(exactLimitError));
+  assert.doesNotMatch(exactRendered, /已截断/u);
+
+  const longError = `${"C".repeat(MAX_PROVIDER_HTTP_MESSAGE_CHARS)}${"D".repeat(345)}`;
+  const longRendered = providerHttpMessage({ error: { message: longError } }, 500, "记忆处理");
+  assert.ok(longRendered.includes("C".repeat(MAX_PROVIDER_HTTP_MESSAGE_CHARS)));
+  assert.ok(!longRendered.includes("D"));
+  assert.ok(longRendered.includes(`…（原长 ${longError.length} 字，已截断）`));
+
+  const generate = createOpenAiCompatibleStructuredGenerator({
+    connection: { baseUrl: "https://api.example.test/v1", model: "fixture", apiKey: "secret", maximumTransportAttempts: 1 },
+    fetchImpl: async () => response({ error: { message: longError } }, { status: 400 }),
+  });
+  await assert.rejects(
+    () => generate({ input: "程砚记录北极星进度。" }),
+    (error) => error.status === 400
+      && error.message.includes("C".repeat(MAX_PROVIDER_HTTP_MESSAGE_CHARS))
+      && error.message.includes(`…（原长 ${longError.length} 字，已截断）`),
+  );
 });

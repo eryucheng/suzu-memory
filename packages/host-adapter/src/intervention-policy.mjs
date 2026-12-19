@@ -9,6 +9,8 @@ const REASON_DESCRIPTIONS = {
   uncertain: ['现有材料无法明确判断回答需要哪段历史。', 'The available material leaves the need for history unclear.'],
 };
 
+const MAXIMUM_QUERY_LENGTH = 2_000;
+
 const POLICY_SCHEMA = Object.freeze({
   type: "object",
   additionalProperties: false,
@@ -19,7 +21,7 @@ const POLICY_SCHEMA = Object.freeze({
       type: "string",
       enum: Object.keys(REASON_DESCRIPTIONS),
     },
-    query: { type: "string", maxLength: 500 },
+    query: { type: "string", maxLength: MAXIMUM_QUERY_LENGTH },
     confidence: { type: "number", minimum: 0, maximum: 1 },
   },
 });
@@ -64,25 +66,44 @@ function boundedNumber(value, fallback, minimum, maximum) {
 }
 
 function normalizedMessages(values, maximumMessages, maximumCharacters) {
-  const input = Array.isArray(values) ? values : [];
+  const all = (Array.isArray(values) ? values : [])
+    .map((item) => ({
+      role: ["user", "assistant", "system", "tool"].includes(clean(item?.role))
+        ? clean(item.role)
+        : "unknown",
+      content: clean(item?.content ?? item?.text),
+    }))
+    .filter((item) => item.content);
+  const window = all.slice(-maximumMessages);
+  const droppedByMessageLimit = all.length - window.length;
   const selected = [];
   let used = 0;
-  for (const item of input.slice(-maximumMessages).reverse()) {
-    const role = ["user", "assistant", "system", "tool"].includes(clean(item?.role))
-      ? clean(item.role)
-      : "unknown";
-    const content = clean(item?.content ?? item?.text);
-    if (!content) continue;
+  let omittedByBudget = 0;
+  let oversizedOmittedCount = 0;
+  let stopAddingEarlier = false;
+  for (let index = window.length - 1; index >= 0; index -= 1) {
+    const message = window[index];
     const remaining = maximumCharacters - used;
-    if (remaining <= 0) break;
-    const clipped = content.slice(-remaining);
-    selected.unshift({ role, content: clipped });
-    used += clipped.length;
+    if (stopAddingEarlier || message.content.length > remaining) {
+      omittedByBudget += 1;
+      if (message.content.length > maximumCharacters) oversizedOmittedCount += 1;
+      stopAddingEarlier = true;
+      continue;
+    }
+    selected.unshift(message);
+    used += message.content.length;
   }
-  return selected;
+  return {
+    messages: selected,
+    totalMessages: all.length,
+    omittedEarlierMessages: droppedByMessageLimit + omittedByBudget,
+    omittedByBudget,
+    oversizedOmittedCount,
+    hasLiveConversation: all.length > 0,
+  };
 }
 
-function deterministicDecision(userText, recentMessages) {
+function deterministicDecision(userText, hasLiveConversation) {
   const text = clean(userText);
   const cues = text.replace(/’/gu, "'");
   if (CURRENT_TIME_ONLY.test(cues)) {
@@ -103,7 +124,7 @@ function deterministicDecision(userText, recentMessages) {
       source: "deterministic-history-cue",
     };
   }
-  if (recentMessages.length && SHORT_CONTEXT_REPLIES.test(cues)) {
+  if (hasLiveConversation && SHORT_CONTEXT_REPLIES.test(cues)) {
     return {
       action: "skip",
       reasonCode: "current-context-sufficient",
@@ -126,7 +147,10 @@ function validateModelDecision(value, fallbackQuery) {
   if (!allowedReasons.has(reasonCode)) {
     throw new Error("记忆介入模型返回了不支持的 reasonCode。");
   }
-  const query = action === "recall" ? clean(input.query).slice(0, 500) : "";
+  const query = action === "recall" ? clean(input.query) : "";
+  if (action === "recall" && query.length > MAXIMUM_QUERY_LENGTH) {
+    throw new Error(`记忆介入模型返回的 query 超过 ${MAXIMUM_QUERY_LENGTH} 字符上限。`);
+  }
   if (action === "recall" && !query) {
     return {
       action,
@@ -163,7 +187,7 @@ export function createMemoryInterventionPolicy({
     const text = clean(userText);
     if (!text) throw new Error("userText is required.");
     const context = normalizedMessages(recentMessages, messageLimit, characterLimit);
-    const deterministic = deterministicDecision(text, context);
+    const deterministic = deterministicDecision(text, context.hasLiveConversation);
     if (deterministic) {
       return Object.freeze({
         schemaVersion: 1,
@@ -193,8 +217,16 @@ export function createMemoryInterventionPolicy({
     }
 
     try {
-      const people = preparePeople?.(text, context);
-      const input = JSON.stringify(people?.material || { currentUserMessage: text, recentConversation: context });
+      const people = preparePeople?.(text, context.messages);
+      const omission = context.omittedEarlierMessages > 0 ? {
+        recentConversationTruncated: true,
+        omittedEarlierMessageCount: context.omittedEarlierMessages,
+        ...(context.oversizedOmittedCount > 0 ? { oversizedMessageOmitted: true } : {}),
+      } : {};
+      const input = JSON.stringify({
+        ...(people?.material || { currentUserMessage: text, recentConversation: context.messages }),
+        ...omission,
+      });
       const promptLanguage = detectTextLanguage(text);
       const response = await generator({
         input,

@@ -2,9 +2,19 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 const clean = value => String(value ?? '').trim();
 
+export const MAX_PROVIDER_HTTP_MESSAGE_CHARS = 2_000;
+
 export function boundedInteger(value, fallback, minimum, maximum) {
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed >= minimum && parsed <= maximum ? parsed : fallback;
+}
+
+export function requireBoundedInteger(value, fallback, minimum, maximum, name) {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new RangeError(`${name} must be an integer between ${minimum} and ${maximum}, got ${String(value)}.`);
+  }
+  return value;
 }
 
 function retryableHttpStatus(status) {
@@ -16,7 +26,10 @@ export function responseHeader(response, name) {
 }
 
 export function providerHttpMessage(payload, status, label) {
-  const message = clean(payload?.error?.message || payload?.message).slice(0, 500);
+  const rawMessage = clean(payload?.error?.message || payload?.message);
+  const message = rawMessage.length > MAX_PROVIDER_HTTP_MESSAGE_CHARS
+    ? `${rawMessage.slice(0, MAX_PROVIDER_HTTP_MESSAGE_CHARS)}…（原长 ${rawMessage.length} 字，已截断）`
+    : rawMessage;
   return `${label} API 请求失败（${status}）${message ? `：${message}` : '。'}`;
 }
 

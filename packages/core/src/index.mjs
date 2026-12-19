@@ -80,6 +80,14 @@ export {
   MemoryRepository,
   inputEventContentHash,
 } from "./repository.mjs";
+export { normalizeIngestionDecision } from "./repository-input-events.mjs";
+export { normalizeMaintenanceTask, normalizeConsolidationRun } from "./repository-maintenance-tasks.mjs";
+export { normalizeStructureProposal, normalizeRelationProposal } from "./repository-shared.mjs";
+export {
+  normalizeReportedStateProposal,
+  normalizePreferenceStateProposal,
+  normalizeStatePromotionProposal,
+} from "./repository-states.mjs";
 
 export {
   PRIMARY_USER_AGENT_RELATIONSHIP_SCOPE,

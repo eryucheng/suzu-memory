@@ -18,8 +18,31 @@ import { ensureCompanionRelationshipStructure, locateCausalExcerpt, prepareModel
 import { runImmediateMemoryMaintenance } from "@suzu-memory/maintenance";
 import { appendUsageEvent } from "@suzu-memory/usage-ledger";
 
+const MAX_EXTRACTION_FAILURE_REASON_CHARS = 4000;
+
 function clean(value) {
   return String(value ?? "").trim();
+}
+
+function formatExtractionFailureReason(value, { maxCodePoints = MAX_EXTRACTION_FAILURE_REASON_CHARS, english = false } = {}) {
+  const text = clean(value);
+  const chars = Array.from(text);
+  if (chars.length <= maxCodePoints) return text;
+  const total = chars.length;
+  const markerFor = omitted => english
+    ? ` ... (original length ${total} chars, truncated: omitted ${omitted} middle chars) ... `
+    : `…（原长 ${total} 字，已截断，省略中间 ${omitted} 字）…`;
+  const maxMarkerLen = Array.from(markerFor(total)).length;
+  if (maxCodePoints <= maxMarkerLen) {
+    return english
+      ? `[truncated: original length ${total} chars]`
+      : `…（原长 ${total} 字，已截断）`;
+  }
+  const budgetChars = maxCodePoints - maxMarkerLen;
+  const headLen = Math.ceil(budgetChars * 0.6);
+  const tailLen = budgetChars - headLen;
+  const omitted = total - headLen - tailLen;
+  return `${chars.slice(0, headLen).join('')}${markerFor(omitted)}${tailLen > 0 ? chars.slice(total - tailLen).join('') : ''}`;
 }
 
 function extractionReceipt(generation) {
@@ -352,22 +375,28 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
   let parsedOutput = inspected.output ? { ...inspected.output, memories: valid } : inspected.output;
   if (validationError) {
     const initialRequestId = generation.requestId;
+    const english = built.promptLanguage === 'en';
     const established = new Map(valid.flatMap(memory => memory.entityMentions || [])
       .filter(mention => !mention.temporary)
       .map(({ ref, kind, name, aliases, evidence }) =>
         [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote } }) }]));
     let repair = { memories: [], recoveredCount: 0, rejected: [], failures: [], returnedCount: 0, generations: [], state: null };
+    const rawCandidateReasons = [];
     const candidates = failures.map(({ candidate, index, error }) => {
       const entities = extractionEntityDeclarationsFor([candidate], reviewEntities, established);
+      const rawReason = clean(error.message);
+      rawCandidateReasons.push(rawReason);
       return { index, evidenceSourceRefs: candidate?.sourceRefs,
         draft: mapExtractionDraft({ memories: [candidate], ...(Array.isArray(entities) && !entities.length ? {} : { entities }) }, built.personModel),
-        reason: clean(error.message).slice(0, 500), repairField: error.repairField };
+        reason: formatExtractionFailureReason(rawReason, { english }), repairField: error.repairField };
     });
     if (!parsedOutput || inspected.rawRemainder || truncatedError) {
+      const rawReason = clean((truncatedError || decodeError || validationError).message);
+      rawCandidateReasons.push(rawReason);
       candidates.push({ index: inspected.originalCount ?? 0,
         evidenceSourceRefs: activeMessages.map(message => message.memoryRef),
         draft: { rebuildFromEvidence: true },
-        reason: clean((truncatedError || decodeError || validationError).message) });
+        reason: formatExtractionFailureReason(rawReason, { english }) });
     }
     if (candidates.length) {
       repair = await repairExtractionCandidates({
@@ -383,8 +412,8 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
       });
     }
     parsedOutput = { memories: [...valid, ...repair.memories] };
-    const initialFailureReasons = [...Map.groupBy(candidates, ({ reason }) =>
-      reason.replace(/^memories\[\d+\]/u, 'memories[i]').slice(0, 240))]
+    const initialFailureReasons = [...Map.groupBy(rawCandidateReasons, reason =>
+      formatExtractionFailureReason(reason.replace(/^memories\[\d+\]/u, 'memories[i]'), { english }))]
       .map(([reason, items]) => ({ reason, count: items.length }));
     const last = repair.generations.at(-1);
     const usage = combinedNumericUsage(generation.usage, ...repair.generations.map(item => item.usage));
@@ -409,7 +438,7 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
         candidateValidationIncomplete: Boolean(repair.state),
         extractionRepair: repair.state,
         rejectedCandidates: [...failures.map(({ index, error }) => ({
-          index, reason: clean(error.message).slice(0, 500), stage: 'initial',
+          index, reason: formatExtractionFailureReason(error.message, { english }), stage: 'initial',
         })), ...repair.failures],
         initialSchemaName: generationRequest.schemaName,
         initialRequestId,

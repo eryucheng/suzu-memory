@@ -1,13 +1,14 @@
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES, executionEventSourceView, eventSourceMaterial, eventSourceCalendarDate, modelCalendarFields,
   readOrganizationInput, OrganizationInputChangedError, OrganizationCandidateError,
   expectedStructureSummary, structureSummaryMatches, structureSummaryNeedsRefresh, readStructureSummaryMaterial,
-  MAX_SUMMARY_SCOPE_MEMBERS, selectBoundedSummaryMemberIds,
-  prepareModelRequest, modelRequestTokenBudget, runModelRequestBatches, withModelReferences, updateAssociationGraph,
-  createMemoryPersonModel, personModelTable, storedPersonText, resolveModelOutput, truncatedModelReceipt, memoryTextLanguage } from '@suzu-memory/core';
+  selectBoundedSummaryMemberIds,
+  prepareModelRequest, modelRequestTokenBudget, fittingPrefix, runModelRequestBatches, withModelReferences, updateAssociationGraph,
+  createMemoryPersonModel, personModelTable, normalizePersonText, storedPersonText, resolveModelOutput, truncatedModelReceipt, memoryTextLanguage } from '@suzu-memory/core';
 import { structureSummaryInstructions, MEMORY_STRUCTURE_SUMMARY_SCHEMA, structureSummaryModelSchema, parseStructureSummary } from './prompt.mjs';
 import { memoryBudgetError } from './budgeted-parts.mjs';
 
 const SUMMARY_OUTPUT_RESERVE = 384;
+const MAX_HIERARCHICAL_SUMMARY_LEVELS = 8;
 
 export { structureSummaryNeedsRefresh };
 
@@ -17,14 +18,13 @@ function summarySnapshot(repository, agentId, memoryId, extraMemberIds = [], kin
     || !['topic', 'episode'].includes(container.kind)) throw new Error('Summary requires an active structure container.');
   const view = executionEventSourceView(repository, agentId);
   const existingIds = memoryId
-    ? selectBoundedSummaryMemberIds(repository, agentId, container, { limit: MAX_SUMMARY_SCOPE_MEMBERS, sourceView: view })
+    ? selectBoundedSummaryMemberIds(repository, agentId, container, { sourceView: view })
     : [];
   const extras = [...new Set((Array.isArray(extraMemberIds) ? extraMemberIds : []).filter(Boolean))];
   const selectedIds = [];
   for (const id of [...extras, ...existingIds]) {
     if (selectedIds.includes(id)) continue;
     selectedIds.push(id);
-    if (memoryId && selectedIds.length >= MAX_SUMMARY_SCOPE_MEMBERS) break;
   }
   const all = selectedIds.map(id => {
     const memory = repository.getMemory(id);
@@ -48,7 +48,7 @@ function prepareSummary(repository, agentId, memoryId, extraMemberIds, kind) {
   const language = memoryTextLanguage(members);
   const existing = new Set(existingMemberIds);
   const expectedTarget = memoryId ? expectedStructureSummary(container) : undefined;
-  return { kind: container.kind, language, expectedTarget, members,
+  return { container, kind: container.kind, language, expectedTarget, members,
     recordIds: members.map(memory => memory.id),
     dependencyIds: members.map(memory => memory.id),
     assertCurrent() {
@@ -229,38 +229,239 @@ export async function generatePlannedStructureSummaries({ repository, agentId, g
       return { committed, remaining, error, retryIndividually: true };
     },
     async onFailure(items, error) {
-      for (const item of items) await onFailure(item.group, typeof error === 'string' ? memoryBudgetError(error) : error);
+      for (const item of items) {
+        if (typeof error === 'string' && item.members.length > 1) {
+          try {
+            const summary = await summarizeStructureGroup({ repository, agentId, summary: item, generator, budget, onGeneration });
+            await onSummary(item.group, { title: summary.title, content: summary.content }, item.expectedTarget);
+            continue;
+          } catch (fallbackError) {
+            await onFailure(item.group, fallbackError);
+            continue;
+          }
+        }
+        await onFailure(item.group, typeof error === 'string' ? memoryBudgetError(error) : error);
+      }
     },
   });
 }
 
+function wrapSummaryEntry(memory) {
+  return {
+    id: memory.id,
+    row: memory,
+    isPartial: false,
+    memberCount: 1,
+    coveredIds: [memory.id],
+  };
+}
+
+function partialSummaryEntry({ level, index, kind, output, worldSource, chunk }) {
+  const id = `__structure_summary_partial_${level}_${index}`;
+  return {
+    id,
+    row: {
+      id,
+      kind,
+      title: normalizePersonText(output.title),
+      content: normalizePersonText(output.content),
+      reality: worldSource?.reality ?? 'real',
+      world_id: worldSource?.world_id ?? '',
+      world_frame: worldSource?.world_frame ?? '',
+    },
+    isPartial: true,
+    memberCount: chunk.reduce((sum, item) => sum + item.memberCount, 0),
+    coveredIds: chunk.flatMap(item => item.coveredIds),
+  };
+}
+
+async function summarizeStructureGroup({ repository, agentId, summary, generator, budget, onGeneration }) {
+  const projectedCache = new Map();
+  const projectEntry = (entry, model) => {
+    if (entry.isPartial) {
+      return {
+        kind: entry.row.kind,
+        partialSummary: true,
+        memberCount: entry.memberCount,
+        ...summaryText(model.row(entry.id)),
+      };
+    }
+    if (!projectedCache.has(entry.id)) projectedCache.set(entry.id, summaryMember(repository, entry.row));
+    return { ...projectedCache.get(entry.id), ...summaryText(model.row(entry.id)) };
+  };
+
+  const buildPacket = (entries, { extraFields = {}, includeSourceMaterial = false } = {}) => {
+    const rows = entries.map(entry => entry.row);
+    const ids = entries.map(entry => entry.id);
+    const model = createMemoryPersonModel(repository, agentId, rows, { language: summary.language });
+    const scope = model.scope(ids, summary.language);
+    const dependencyIds = includeSourceMaterial
+      ? [...new Set(entries.flatMap(entry => entry.coveredIds))]
+      : [];
+    const sourceMaterial = includeSourceMaterial ? eventSourceMaterial(repository, agentId, dependencyIds) : null;
+    const input = {
+      kind: summary.kind,
+      members: entries.map(entry => projectEntry(entry, model)),
+      ...extraFields,
+      ...personModelTable(scope),
+    };
+    const request = singleSummaryRequest(input, sourceMaterial, summary.language);
+    const prepared = prepareModelRequest(request, budget, SUMMARY_OUTPUT_RESERVE);
+    return { scope, prepared };
+  };
+
+  const sendEntries = async (entries, extraFields = {}) => {
+    const { scope, prepared } = buildPacket(entries, { extraFields, includeSourceMaterial: true });
+    if (prepared.budgetFailure) throw memoryBudgetError(prepared.budgetFailure);
+    generator.assertRequestBudget?.(prepared.request);
+    let generation;
+    try { generation = await generator(prepared.request); }
+    catch (error) { await onGeneration(error); throw error; }
+    await onGeneration(generation);
+    const output = decodeSummary(scope, resolveModelOutput(prepared.request, generation));
+    summary.assertCurrent();
+    return output;
+  };
+
+  const initialEntries = summary.members.map(wrapSummaryEntry);
+  const totalMemberCount = initialEntries.length;
+  const direct = buildPacket(initialEntries, { includeSourceMaterial: true });
+  if (!direct.prepared.budgetFailure && (!direct.prepared.budgetOverflow || initialEntries.length <= 1)) {
+    generator.assertRequestBudget?.(direct.prepared.request);
+    let generation;
+    try { generation = await generator(direct.prepared.request); }
+    catch (error) { await onGeneration(error); throw error; }
+    await onGeneration(generation);
+    const output = decodeSummary(direct.scope, resolveModelOutput(direct.prepared.request, generation));
+    summary.assertCurrent();
+    return { ...output, assertCurrent: summary.assertCurrent,
+      expectedTarget: summary.expectedTarget, sourceMemoryIds: summary.dependencyIds };
+  }
+  if (initialEntries.length <= 1) {
+    throw memoryBudgetError(direct.prepared.budgetFailure);
+  }
+
+  const fitsTarget = entries => {
+    const { prepared } = buildPacket(entries);
+    return !prepared.budgetFailure && !prepared.budgetOverflow;
+  };
+
+  let layer = initialEntries;
+  let hierarchicalFailed = false;
+  for (let level = 0; level < MAX_HIERARCHICAL_SUMMARY_LEVELS; level += 1) {
+    if (level > 0 && fitsTarget(layer)) {
+      const output = await sendEntries(layer);
+      return { ...output, assertCurrent: summary.assertCurrent,
+        expectedTarget: summary.expectedTarget, sourceMemoryIds: summary.dependencyIds };
+    }
+    const chunks = [];
+    let hasShrinkableOverflow = false;
+    for (let offset = 0; offset < layer.length;) {
+      const slice = fittingPrefix(layer.slice(offset), fitsTarget);
+      if (slice.length > 0) {
+        chunks.push({ entries: slice, forceSummarize: false });
+        offset += slice.length;
+        continue;
+      }
+      const single = layer[offset];
+      const singleCheck = buildPacket([single]).prepared;
+      if (singleCheck.budgetFailure || single.isPartial) {
+        hierarchicalFailed = true;
+        break;
+      }
+      hasShrinkableOverflow = true;
+      chunks.push({ entries: [single], forceSummarize: true });
+      offset += 1;
+    }
+    if (hierarchicalFailed || (chunks.length >= layer.length && !hasShrinkableOverflow)) {
+      hierarchicalFailed = true;
+      break;
+    }
+    const nextLayer = [];
+    for (const [chunkIndex, chunk] of chunks.entries()) {
+      if (chunk.entries.length === 1 && !chunk.forceSummarize) {
+        nextLayer.push(chunk.entries[0]);
+        continue;
+      }
+      const output = await sendEntries(chunk.entries);
+      if (chunks.length === 1) {
+        return { ...output, assertCurrent: summary.assertCurrent,
+          expectedTarget: summary.expectedTarget, sourceMemoryIds: summary.dependencyIds };
+      }
+      nextLayer.push(partialSummaryEntry({
+        level,
+        index: chunkIndex,
+        kind: summary.kind,
+        output,
+        worldSource: summary.container?.reality !== undefined ? summary.container : chunk.entries[0].row,
+        chunk: chunk.entries,
+      }));
+    }
+    layer = nextLayer;
+    if (layer.length === 1 && layer[0].isPartial) {
+      return {
+        title: storedPersonText(layer[0].row.title.text, layer[0].row.title.personSpans),
+        content: storedPersonText(layer[0].row.content.text, layer[0].row.content.personSpans),
+        assertCurrent: summary.assertCurrent,
+        expectedTarget: summary.expectedTarget,
+        sourceMemoryIds: summary.dependencyIds,
+      };
+    }
+  }
+  if (!hierarchicalFailed && layer.length > 0 && fitsTarget(layer)) {
+    const output = await sendEntries(layer);
+    return { ...output, assertCurrent: summary.assertCurrent,
+      expectedTarget: summary.expectedTarget, sourceMemoryIds: summary.dependencyIds };
+  }
+
+  const fitsDisclosedSubset = (entries, omittedCount) => {
+    const extraFields = omittedCount > 0 ? { totalMemberCount, omittedMemberCount: omittedCount } : {};
+    const { prepared } = buildPacket(entries, { extraFields });
+    return !prepared.budgetFailure && !prepared.budgetOverflow;
+  };
+
+  let selectedEntries = [];
+  for (let start = 0; start < initialEntries.length;) {
+    const remaining = initialEntries.slice(start);
+    const added = fittingPrefix(remaining, candidate => {
+      const combined = [...selectedEntries, ...candidate];
+      return fitsDisclosedSubset(combined, totalMemberCount - combined.length);
+    });
+    if (added.length > 0) {
+      selectedEntries = [...selectedEntries, ...added];
+      start += added.length;
+      continue;
+    }
+    if (!fitsDisclosedSubset([remaining[0]], totalMemberCount - 1)) {
+      start += 1;
+      continue;
+    }
+    break;
+  }
+  if (!selectedEntries.length) {
+    throw memoryBudgetError(direct.prepared.budgetFailure || direct.prepared.budgetOverflow);
+  }
+  const omittedMemberCount = totalMemberCount - selectedEntries.length;
+  const extraFields = omittedMemberCount > 0 ? { totalMemberCount, omittedMemberCount } : {};
+  const output = await sendEntries(selectedEntries, extraFields);
+  return {
+    ...output,
+    assertCurrent: summary.assertCurrent,
+    expectedTarget: summary.expectedTarget,
+    sourceMemoryIds: selectedEntries.map(entry => entry.id),
+  };
+}
 
 /** The same summarizer handles combined attachments and changed membership sets. */
 export async function generateStructureSummary({ repository, agentId, memoryId, extraMemberIds = [], generator,
-  onGeneration = async () => {} }) {
+  tokenBudget, onGeneration = async () => {} }) {
   const summary = prepareSummary(repository, agentId, memoryId, extraMemberIds);
-  const model = createMemoryPersonModel(repository, agentId, summary.members,
-    { language: summary.language });
-  const scope = model.scope(summary.recordIds);
-  const sourceMaterial = eventSourceMaterial(repository, agentId, summary.dependencyIds);
-  const request = singleSummaryRequest({ ...summaryInput(summary, memory => ({
-    ...summaryMember(repository, memory), ...summaryText(model.row(memory.id)),
-  })), ...personModelTable(scope) }, sourceMaterial, summary.language);
-  const { budgetFailure, request: packet } = prepareModelRequest(request, modelRequestTokenBudget(generator), SUMMARY_OUTPUT_RESERVE);
-  if (budgetFailure) throw memoryBudgetError(budgetFailure);
-  generator.assertRequestBudget?.(packet);
-  let generation;
-  try { generation = await generator(packet); }
-  catch (error) { await onGeneration(error); throw error; }
-  await onGeneration(generation);
-  const output = decodeSummary(scope, resolveModelOutput(packet, generation));
-  summary.assertCurrent();
-  return { ...output, assertCurrent: summary.assertCurrent,
-    expectedTarget: summary.expectedTarget, sourceMemoryIds: summary.dependencyIds };
+  const budget = modelRequestTokenBudget(generator, tokenBudget);
+  return summarizeStructureGroup({ repository, agentId, summary, generator, budget, onGeneration });
 }
 
 export async function refreshStructureSummary({ repository, agentId, memoryId, expectedSummary, generator,
-  recordUsage = async () => {} }) {
+  tokenBudget, recordUsage = async () => {} }) {
   const current = repository.getMemory(memoryId);
   if (!current || current.status !== 'active') return { status: 'skipped', reason: 'container-not-active' };
   if (current.kind === 'episode') return { status: 'skipped', reason: 'episode-fixed-scope' };
@@ -268,7 +469,7 @@ export async function refreshStructureSummary({ repository, agentId, memoryId, e
     return { status: 'skipped', reason: 'summary-already-replaced' };
   }
   const original = expectedStructureSummary(current);
-  const summary = await generateStructureSummary({ repository, agentId, memoryId, generator, onGeneration: recordUsage });
+  const summary = await generateStructureSummary({ repository, agentId, memoryId, generator, tokenBudget, onGeneration: recordUsage });
   return repository.transaction(() => {
     if (!structureSummaryMatches(repository.getMemory(memoryId), original)) {
       return { status: 'skipped', reason: 'summary-already-replaced' };

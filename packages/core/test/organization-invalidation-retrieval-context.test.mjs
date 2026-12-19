@@ -341,4 +341,27 @@ test('repository retrieval context accepts decoded short names and expanded long
     queryTerms: ['q'.repeat(121)],
     promptVersion: 'retrieval-context-v1',
   }), /exceed maximum allowed length/u);
+
+  const twelveTerms = Array.from({ length: 12 }, (_, index) => `青港关键词${index + 1}`);
+  const storedTwelve = repository.upsertMemoryRetrievalContext({
+    agentId,
+    memoryId: shortMemory.id,
+    policyVersion: 'retrieval-context-v3',
+    sourceHash: memoryRetrievalContextSourceHash(shortMemory),
+    contextText: '程砚关于咖啡偏好的补充检索上下文。',
+    queryTerms: twelveTerms,
+    promptVersion: 'retrieval-context-v1',
+  });
+  assert.equal(storedTwelve.queryTerms.length, 12);
+
+  assert.throws(() => repository.upsertMemoryRetrievalContext({
+    agentId,
+    memoryId: shortMemory.id,
+    policyVersion: 'retrieval-context-v4',
+    sourceHash: memoryRetrievalContextSourceHash(shortMemory),
+    contextText: '程砚关于咖啡偏好的补充检索上下文。',
+    queryTerms: [...twelveTerms, '青港关键词13'],
+    promptVersion: 'retrieval-context-v1',
+  }), /cannot exceed 12 query terms/u);
+  assert.equal(repository.getCurrentMemoryRetrievalContext(shortMemory.id, { policyVersion: 'retrieval-context-v4' }), null);
 });

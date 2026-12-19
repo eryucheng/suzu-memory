@@ -5,7 +5,7 @@ import { expectedStructureSummary, selectBoundedSummaryMemberIds } from './struc
 
 export function enqueueStructureSummaryRefresh(repository, agentId, memory) {
   if (!memory || memory.kind === 'episode') return;
-  const memberIds = selectBoundedSummaryMemberIds(repository, agentId, memory);
+  const memberIds = selectBoundedSummaryMemberIds(repository, agentId, memory, { limit: Infinity });
   const input = readOrganizationInput(repository, agentId, memberIds);
   retireStructureAssociations(repository, agentId, memory.id);
   repository.enqueueMaintenanceTask({ agentId, lane: 'semantic', taskType: MAINTENANCE_TASK_TYPES.structureSummary,

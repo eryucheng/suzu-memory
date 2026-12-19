@@ -252,7 +252,7 @@ export class MemoryService {
         inferredPreferenceReconciliation = { failed };
       }
       if (!this.readOnly && !this.initialized) {
-        const pending = repository.listPendingProvisionalMemories(this.agentId, { limit: 5_000 })
+        const pending = repository.listPendingProvisionalMemories(this.agentId, { limit: Infinity })
           .filter((memory) => memory.metadata?.reportedStateProposalId || memory.metadata?.preferenceProposalId);
         for (const memory of pending) enqueueMemoryMaintenanceTasks({
           repository,

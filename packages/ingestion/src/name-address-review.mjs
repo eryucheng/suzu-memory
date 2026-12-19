@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  assertEventSourceExecutionCurrent, entityLabelKey, entityLabelOccurs, memoryWorldScope, personWorldKey,
+  assertEventSourceExecutionCurrent, entityLabelKey, memoryWorldScope, personWorldKey,
 } from '@suzu-memory/core';
 import {
   createSourceMessageTable, detectExtractionPersonReviewClues, extractionEntityReferences,
@@ -12,8 +12,6 @@ import { replaceDraftName } from './name-replacement.mjs';
 const clean = value => String(value ?? '').trim();
 const PERSONAL_ENTITY_KINDS = new Set(['person', 'agent']);
 const WIRE_PERSON_TOKEN = /⟦[PE][0-9]+⟧/u;
-const MAX_FULL_WINDOW_MESSAGES = 20;
-const NEIGHBOR_CONTEXT_RADIUS = 3;
 
 const hasWirePersonToken = value => typeof value === 'string' && WIRE_PERSON_TOKEN.test(value);
 
@@ -62,25 +60,12 @@ function timelineForCandidate(candidate, windowIndex, messagesByRef) {
   const core = (latestDirectIndex >= 0 ? coreAll.slice(0, latestDirectIndex + 1) : coreAll)
     .map(message => ({ kind: 'core', key: `core:${message.memoryRef}`, ref: message.memoryRef, windowId, message }));
 
-  let timeline = [...previous, ...core];
+  const timeline = [...previous, ...core];
   const presentRefs = new Set(core.map(entry => entry.ref));
   for (const ref of candidate.directSourceRefs) {
     if (presentRefs.has(ref)) continue;
     const extra = messagesByRef.get(ref);
     if (extra) timeline.push({ kind: 'core', key: `core:${extra.memoryRef}`, ref: extra.memoryRef, windowId: clean(extra.archiveWindowId), message: extra });
-  }
-  if (timeline.length > MAX_FULL_WINDOW_MESSAGES) {
-    const labels = [candidate.rawName, ...candidate.rawAliases].filter(Boolean).map(entityLabelKey);
-    const keep = new Set();
-    for (let i = 0; i < timeline.length; i++) {
-      const entry = timeline[i];
-      if (entry.kind === 'core' && candidate.directSourceRefs.has(entry.ref)) {
-        for (let p = Math.max(0, i - NEIGHBOR_CONTEXT_RADIUS); p <= Math.min(timeline.length - 1, i + NEIGHBOR_CONTEXT_RADIUS); p++) keep.add(p);
-      }
-      const textKey = entityLabelKey(entry.message?.text);
-      if (labels.some(labelKey => labelKey && entityLabelOccurs(textKey, labelKey))) keep.add(i);
-    }
-    timeline = timeline.filter((_, index) => keep.has(index));
   }
   return timeline;
 }
@@ -137,9 +122,7 @@ function entityUnchangedInBindings(ref, rawDecl, mention, skipBindings) {
 }
 
 function buildContextSummary(entryMemories, language) {
-  const joined = [...new Set(entryMemories.map(m => clean(m?.content || m?.title)).filter(Boolean))].join(language === 'en' ? '; ' : '；');
-  const chars = Array.from(joined);
-  return chars.length > 240 ? chars.slice(0, 237).join('') + '...' : joined;
+  return [...new Set(entryMemories.map(m => clean(m?.content || m?.title)).filter(Boolean))].join(language === 'en' ? '; ' : '；');
 }
 
 function validateAliases(aliases, receipt, itemId) {
@@ -222,15 +205,25 @@ function buildReviewPayload(triggered, { messages, archiveWindows, contextWindow
       sourceTable.add(entry.key, { ...(entry.ref && { ref: entry.ref }), speaker: speakerLabel(entry.message, entry.windowId, personModel, participants), content: entry.message.text });
     }
   }
+  const anchorSourceRefsByItemId = new Map();
   const items = triggered.map((candidate, index) => {
+    const itemId = `r${index + 1}`;
     const relatedSourceRefs = [...new Set(candidateTimelines[index].map(entry => sourceTable.refFor(entry.key)).filter(Boolean))];
+    const anchorRefs = new Set();
+    const evidenceBase = clean(candidate.originalEvidence?.sourceRef).split('.')[0];
+    if (evidenceBase) anchorRefs.add(evidenceBase);
+    for (const ref of candidate.directSourceRefs) {
+      const base = clean(ref).split('.')[0];
+      if (base) anchorRefs.add(base);
+    }
+    if (anchorRefs.size) anchorSourceRefsByItemId.set(itemId, anchorRefs);
     return {
-      itemId: `r${index + 1}`, ref: candidate.ref, name: candidate.rawName, aliases: candidate.rawAliases,
+      itemId, ref: candidate.ref, name: candidate.rawName, aliases: candidate.rawAliases,
       evidence: { sourceRef: candidate.originalEvidence?.sourceRef || '', quote: candidate.originalEvidence?.quote || '' },
       relatedSourceRefs, contextSummary: buildContextSummary(candidate.memories, language), clues: candidate.clues,
     };
   });
-  return { items, sourceMessages: sourceTable.entries() };
+  return { items, sourceMessages: sourceTable.entries(), anchorSourceRefsByItemId };
 }
 
 function applyDecisionsAndGroups(triggered, reviewResult, groups, { messages, messagesByRef, findMessage, personModel, english }) {
@@ -401,11 +394,11 @@ export async function reviewExtractionBatchPeople({
   }
   const triggeredGroupIndices = new Set(triggered.flatMap(candidate => [...candidate.groupIndices]));
   const triggeredRefs = new Set(triggered.map(candidate => candidate.ref));
-  const { items, sourceMessages } = buildReviewPayload(triggered, { messages, archiveWindows, contextWindows, messagesByRef, personModel, participants, language });
+  const { items, sourceMessages, anchorSourceRefsByItemId } = buildReviewPayload(triggered, { messages, archiveWindows, contextWindows, messagesByRef, personModel, participants, language });
   let reviewResult;
   try {
     reviewResult = await runNameAddressBatchReview({
-      stage: 'extraction_person', language, items, sourceMessages, people: personModel?.people, sourceMaterial, generator, onReceipt,
+      stage: 'extraction_person', language, items, sourceMessages, people: personModel?.people, sourceMaterial, anchorSourceRefsByItemId, generator, onReceipt,
     });
   } catch (error) {
     error.triggeredGroupIndices = triggeredGroupIndices;

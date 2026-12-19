@@ -52,8 +52,22 @@ function calendarPoint({ date, offset, weekday, month, day, boundary } = {}) {
   return point;
 }
 
+function validateTopic(value, say) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw invalid(say('topic 应为字符串。', 'topic must be a string.'));
+  }
+  if (value.length > 2000) {
+    throw invalid(say('topic 不能超过 2000 字符。', 'topic must have at most 2,000 characters.'));
+  }
+  return value.trim();
+}
+
 function searchToolTime({ time, date, offset, order, topic }, anchor, say) {
   const legacy = typeof time === 'string' ? { date: time } : time;
+  const legacyTopic = legacy && typeof legacy === 'object' ? validateTopic(legacy.topic, say) : undefined;
+  const topTopic = validateTopic(topic, say);
+  const searchTopic = topic !== undefined ? topTopic : legacyTopic;
   const input = { ...legacy, ...(date != null && { date }), ...(offset != null && { offset }) };
   const point = calendarPoint(input);
   if (point?.date && calendarPoint({ offset: input.offset })) {
@@ -65,8 +79,6 @@ function searchToolTime({ time, date, offset, order, topic }, anchor, say) {
     throw invalid(say('请输入有效的日期、日期区间或偏移量，例如 2023-05..2023-07 或 -1month。',
       'Provide a valid date, range, or offset, such as 2023-05..2023-07 or -1month.'));
   }
-  const signaledTopic = topic ?? legacy?.topic;
-  const searchTopic = typeof signaledTopic === 'string' && signaledTopic.length <= 2000 ? signaledTopic.trim() : undefined;
   if (range) return { topic: searchTopic, date: range.startDate,
     ...(range.endDate !== range.startDate && { through: { date: range.endDate } }) };
   const ordering = order ?? legacy?.order;
@@ -79,9 +91,6 @@ function searchToolTime({ time, date, offset, order, topic }, anchor, say) {
   }
   return undefined;
 }
-
-const referencesFrom = value => (Array.isArray(value) ? value : [value])
-  .filter(ref => typeof ref === 'string' && ref.trim()).map(ref => ref.trim());
 
 const positive = (value, fallback, label) => {
   const number = Number(value ?? fallback);
@@ -209,7 +218,17 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
     }
     const query = typeof args?.query === 'string' ? args.query.trim() : '';
     if (!query || query.length > 2000) throw invalid(say('query 应为 1—2000 字符。', 'query must have 1 to 2,000 characters.'));
-    const anchors = [...new Set(referencesFrom(args.anchors))];
+    const rawAnchors = args.anchors === undefined ? [] : Array.isArray(args.anchors) ? args.anchors : [args.anchors];
+    const anchors = [...new Set(rawAnchors.map(ref => {
+      const normalized = typeof ref === 'string' ? ref.trim() : '';
+      if (!normalized) {
+        throw invalid(say('anchors 只能使用本次回答已返回的记忆编号，例如 m1。', 'Use references already returned in this answer, such as m1, in anchors.'));
+      }
+      return normalized;
+    }))];
+    if (anchors.length > 3) {
+      throw invalid(say('anchors 最多填写 3 个记忆编号。', 'anchors may contain at most 3 memory references.'));
+    }
     if (anchors.some(reference => !memoryIdsByReference.has(reference))) {
       throw invalid(say('anchors 只能使用本次回答已返回的记忆编号，例如 m1。', 'Use references already returned in this answer, such as m1, in anchors.'));
     }
@@ -222,6 +241,7 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
         'Use person references already returned in this answer, such as P1, in personRefs.'));
       return id;
     }))].sort();
+    validateTopic(args.topic, say);
     const now = searchOptions.now === undefined ? new Date() : searchOptions.now;
     const modelTime = args.date != null || args.offset != null || args.order != null || args.time != null;
     const requestDay = (modelTime || searchOptions.time != null) && now !== null
@@ -229,10 +249,17 @@ export function createMemorySearchSession({ memory, searchOptions = {}, maximumS
       : null;
     const toolTime = modelTime ? searchToolTime(args, requestDay, say) : undefined;
     const time = toolTime ?? searchOptions.time ?? undefined;
-    const requestedLimit = ['number', 'string'].includes(typeof args.limit) ? Number(args.limit) : NaN;
-    const limit = Math.min(Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 10) : maximumRecords,
-      maximumRecords);
-    const normalizedAnchors = anchors.slice(0, 3).map(reference => memoryIdsByReference.get(reference)).sort();
+    let limit = maximumRecords;
+    if (args.limit !== undefined) {
+      const requestedLimit = typeof args.limit === 'number'
+        ? args.limit
+        : (typeof args.limit === 'string' && /^[+-]?\d+$/u.test(args.limit.trim()) ? Number(args.limit.trim()) : NaN);
+      if (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 10) {
+        throw invalid(say('limit 应为 1—10 的整数。', 'limit must be an integer between 1 and 10.'));
+      }
+      limit = Math.min(requestedLimit, maximumRecords);
+    }
+    const normalizedAnchors = anchors.map(reference => memoryIdsByReference.get(reference)).sort();
     return { query, normalizedAnchors, personEntityIds, now, requestDay, time, toolTime, limit };
   }
 

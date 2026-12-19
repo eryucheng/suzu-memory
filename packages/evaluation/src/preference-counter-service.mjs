@@ -20,9 +20,18 @@ function clean(value) {
   return String(value ?? "").trim();
 }
 
-function clip(value, maximum) {
-  const text = clean(value);
-  return text.length <= maximum ? text : `${text.slice(0, Math.max(0, maximum - 1))}…`;
+function boundedInteger(value, fallback, minimum, maximum) {
+  const parsed = Number(value);
+  const candidate = Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+  return Math.min(maximum, Math.max(minimum, candidate));
+}
+
+function requireCompleteText(value, maximum, label) {
+  const text = String(value ?? "");
+  if (text.length > maximum) {
+    throw new Error(`${label} exceeds the complete ${maximum}-character budget.`);
+  }
+  return text;
 }
 
 function uniqueStrings(values) {
@@ -45,11 +54,11 @@ function sourceView(source, maximumChars) {
     occurredAt: source.occurred_at,
     knownAt: source.known_at,
     speaker: source.speaker,
-    content: clip(source.content, maximumChars),
+    content: requireCompleteText(source.content, maximumChars, `Source ${source.id}`),
   };
 }
 
-function currentStateView(current, objectLabel) {
+function currentStateView(current, objectLabel, maximumChars) {
   const scope = current.metadata?.preferenceScope;
   const scopeLabel = clean(current.metadata?.preferenceScopeLabel);
   const scopeKnown = Boolean(
@@ -58,7 +67,7 @@ function currentStateView(current, objectLabel) {
   return {
     id: current.id,
     kind: current.kind,
-    content: clip(current.content, 1000),
+    content: requireCompleteText(current.content, maximumChars, `Current state ${current.id}`),
     objectLabel: clean(objectLabel),
     stateLevel: clean(current.metadata?.preferenceStateLevel) || "unknown",
     scope: scopeKnown ? scope : {},
@@ -81,8 +90,9 @@ export function buildPreferenceCounterMatchSnapshot({
   currentStateId = "",
   world = null,
   maxCandidates = 30,
-  maxMemoryContentChars = 900,
-  maxSourceContentChars = 1200,
+  maxMemoryContentChars,
+  maxSourceContentChars,
+  maxCurrentStateContentChars,
   maxSnapshotChars = 64_000,
 } = {}) {
   if (!repository) throw new Error("Preference counter snapshot requires a repository.");
@@ -130,8 +140,10 @@ export function buildPreferenceCounterMatchSnapshot({
   if (requestedIds.length > candidateLimit) {
     throw new Error(`Preference counter snapshot exceeds the ${candidateLimit}-candidate limit.`);
   }
-  const memoryCharLimit = Math.min(4000, Math.max(100, Math.trunc(Number(maxMemoryContentChars) || 900)));
-  const sourceCharLimit = Math.min(6000, Math.max(100, Math.trunc(Number(maxSourceContentChars) || 1200)));
+  const snapshotLimit = boundedInteger(maxSnapshotChars, 64_000, 4_000, 250_000);
+  const currentStateCharLimit = boundedInteger(maxCurrentStateContentChars, snapshotLimit, 1, snapshotLimit);
+  const memoryCharLimit = boundedInteger(maxMemoryContentChars, snapshotLimit, 1, snapshotLimit);
+  const sourceCharLimit = boundedInteger(maxSourceContentChars, snapshotLimit, 1, snapshotLimit);
   const candidates = requestedIds.map((observationId) => {
     const observation = observations[requestedIds.indexOf(observationId)];
     if (!observation || observation.lifecycle !== "current") {
@@ -171,7 +183,7 @@ export function buildPreferenceCounterMatchSnapshot({
       observedAt: observation.observed_at,
       memory: {
         kind: memory.kind,
-        content: clip(memory.content, memoryCharLimit),
+        content: requireCompleteText(memory.content, memoryCharLimit, `Memory ${memory.id}`),
         eventDate: memory.event_date,
         eventStart: memory.event_start,
         eventEnd: memory.event_end,
@@ -195,18 +207,18 @@ export function buildPreferenceCounterMatchSnapshot({
       canonicalKey: normalizedCanonicalKey,
       objectLabel: normalizedObjectLabel,
     },
-    currentState: currentStateView(current, normalizedObjectLabel),
+    currentState: currentStateView(current, normalizedObjectLabel, currentStateCharLimit),
     candidates,
     inputPolicy: {
       targetAndCurrentStateAreCodeFixed: true,
       candidatesAreExplicitAndBounded: true,
       sourcesMustAlreadySupportCandidateMemory: true,
       modelCannotWriteOrChangePreferenceState: true,
+      silentlyTruncated: false,
     },
   };
-  const snapshotLimit = Math.min(250_000, Math.max(4_000, Math.trunc(Number(maxSnapshotChars) || 64_000)));
   if (JSON.stringify(snapshot).length > snapshotLimit) {
-    throw new Error(`Preference counter snapshot exceeds the ${snapshotLimit}-character limit.`);
+    throw new Error(`Preference counter snapshot exceeds the complete ${snapshotLimit}-character budget.`);
   }
   return { status: "ready", reason: "", snapshot };
 }

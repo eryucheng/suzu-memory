@@ -20,7 +20,7 @@ function temporaryDirectory() {
 
 test('generation output defaults agree across config and direct providers while explicit budgets remain effective', async () => {
   const connection = { baseUrl: 'https://provider.test/v1', model: 'fixture', apiKey: 'fixture-key' };
-  for (const maximum of [undefined, 2048]) {
+  for (const maximum of [undefined, 2048, 65_536, 131_072]) {
     const expected = maximum ?? 32768;
     const config = normalizeMemoryConfig({ version: 1, agentId: 'agent-test', providers: {
       generation: { ...connection, ...(maximum === undefined ? {} : { maxOutputTokens: maximum }) },

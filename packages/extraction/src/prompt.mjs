@@ -975,9 +975,9 @@ function restoreMemoryFields(memory) {
   if (stateful) {
     if (candidate.revisionAction == null) candidate.revisionAction = null;
     if (candidate.label == null || (typeof candidate.label === 'string' && !clean(candidate.label))) {
-      if (typeof candidate.title === 'string' || typeof candidate.content === 'string') {
-        candidate.label = deriveStateLabel(candidate.title, candidate.content);
-      }
+      const derivedLabel = typeof candidate.title === 'string' ? deriveStateLabel(candidate.title) : '';
+      if (derivedLabel) candidate.label = derivedLabel;
+      else if (candidate.label == null) candidate.label = '';
     }
     if (candidate.key == null || candidate.key === '') {
       // This key identifies this draft. State matching owns the final identity.
@@ -1100,6 +1100,12 @@ function parseExtractionCandidates(parsed, context, { failures, normalize = fals
       `${path}.revisionAction`);
     for (const field of ['key', 'label'].filter(key => memoryRequiredFields.includes(key))) {
       if (typeof candidate[field] !== 'string' || (kind !== 'reflection' && !clean(candidate[field]))) {
+        if (field === 'label') {
+          throw new Error(say(
+            `${path}.label 不能为空（状态记忆须提供非空 title 或 label）。`,
+            `${path}.label must be a nonempty string (stateful memories require a non-empty title or label).`,
+          ));
+        }
         throw new Error(say(`${path}.${field} 不能为空。`, `${path}.${field} must be a nonempty string.`));
       }
     }

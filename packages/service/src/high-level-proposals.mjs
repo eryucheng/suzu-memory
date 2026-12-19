@@ -27,6 +27,7 @@ import {
   reviewProposalSummary,
   resolveIngestionReviewInput,
 } from "./review-console.mjs";
+import { queryHighLevelProposals } from "./high-level-proposal-query.mjs";
 import { clean, validDate } from "./service-helpers.mjs";
 
 export const HIGH_LEVEL_PROPOSAL_TYPES = Object.freeze([
@@ -99,77 +100,40 @@ function readHighLevelProposal(repository, agentId, normalizedType, id) {
     || consolidationFailureReviewEnvelope(repository.getConsolidationRun(agentId, id));
 }
 
+function selectHighLevelProposals(repository, database, agentId, {
+  types = HIGH_LEVEL_PROPOSAL_TYPES,
+  reviewStates = ["pending"],
+  limit = 100,
+  offset = 0,
+} = {}) {
+  const selectedTypes = [...new Set(
+    (Array.isArray(types) ? types : [types]).map(highLevelProposalType),
+  )];
+  const states = proposalReviewStates(reviewStates);
+  return queryHighLevelProposals(repository, database, agentId, {
+    selectedTypes,
+    states,
+    limit,
+    offset,
+    envelopeFor: highLevelProposalEnvelope,
+  });
+}
+
 export const highLevelProposalMethods = {
   listHighLevelProposals({
     types = HIGH_LEVEL_PROPOSAL_TYPES,
     reviewStates = ["pending"],
     limit = 100,
+    offset = 0,
   } = {}) {
-    const selectedTypes = [...new Set(
-      (Array.isArray(types) ? types : [types]).map(highLevelProposalType),
-    )];
-    const states = proposalReviewStates(reviewStates);
-    const maximum = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 100)));
-    return this.withRepository((repository) => {
-      const items = [];
-      for (const type of selectedTypes) {
-        const supportedStates = ["relation", "state-promotion"].includes(type)
-          ? states
-          : states.filter((state) => state !== "revoked");
-        if (!supportedStates.length) continue;
-        const proposals = type === "event-continuity"
-          ? repository.listMaintenanceTasks(this.agentId, { taskTypes: ["event-continuity-review"], reviewStates: supportedStates, limit: maximum, order: "desc" })
-          : type === "ingestion"
-          ? supportedStates.flatMap((reviewState) => repository.listIngestionDecisions(
-            this.agentId,
-            { reviewState, limit: maximum },
-          ))
-          : type === "reported-state"
-          ? repository.listReportedStateProposals(this.agentId, {
-            reviewStates: supportedStates,
-            limit: maximum,
-          })
-          : type === "structure"
-            ? repository.listStructureProposals(this.agentId, {
-              reviewStates: supportedStates,
-              limit: maximum,
-              actionableOnly: true,
-            })
-            : type === "preference-state"
-            ? repository.listPreferenceStateProposals(this.agentId, {
-              reviewStates: supportedStates,
-              limit: maximum,
-            })
-            : type === "state-promotion"
-            ? repository.listStatePromotionProposals(this.agentId, { reviewStates: supportedStates, limit: maximum })
-            : type === "relation"
-              ? repository.listRelationProposals(this.agentId, {
-                reviewStates: supportedStates,
-                limit: maximum,
-              })
-              : [
-                ...repository.listMaintenanceTasks(this.agentId, {
-                  reviewStates: supportedStates,
-                  limit: maximum,
-                  order: "desc",
-                }).filter((task) => task.task_type !== "event-continuity-review"),
-                ...repository.listConsolidationRuns(this.agentId, {
-                  statuses: ["failed", "completed", "cancelled"],
-                  limit: maximum,
-                }).filter((run) => supportedStates.includes(run.review_state))
-                  .map(consolidationFailureReviewEnvelope),
-              ];
-        items.push(...proposals.map((proposal) => highLevelProposalEnvelope(type, proposal)));
-      }
-      items.sort((left, right) => (
-        String(right.createdAt).localeCompare(String(left.createdAt))
-        || right.id.localeCompare(left.id)
-      ));
-      return {
-        total: items.length,
-        items: items.slice(0, maximum),
-      };
-    }, { readOnly: true });
+    return this.withRepository((repository, database) => (
+      selectHighLevelProposals(repository, database, this.agentId, {
+        types,
+        reviewStates,
+        limit,
+        offset,
+      })
+    ), { readOnly: true });
   },
 
   getHighLevelProposal(type, proposalId) {
@@ -185,12 +149,19 @@ export const highLevelProposalMethods = {
     types = HIGH_LEVEL_PROPOSAL_TYPES,
     reviewStates = ["pending"],
     limit = 100,
+    offset = 0,
     now = new Date(),
   } = {}) {
     const inspectedAt = validDate(now, "review console now");
     const maximum = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 100)));
-    const reviews = this.listHighLevelProposals({ types, reviewStates, limit: maximum });
+    const skip = Math.max(0, Math.trunc(Number(offset) || 0));
     return this.withRepository((repository, database) => {
+      const reviews = selectHighLevelProposals(repository, database, this.agentId, {
+        types,
+        reviewStates,
+        limit: maximum,
+        offset: skip,
+      });
       const pipeline = repository.inspectInputPipeline(this.agentId, {
         now: inspectedAt.toISOString(),
         limit: Math.min(200, maximum),
@@ -201,14 +172,21 @@ export const highLevelProposalMethods = {
         limit: Math.min(500, maximum),
       });
       const storage = inspectReviewConsoleStorage({
-        database,
+        database: database || repository.database,
         databasePath: this.paths.databasePath,
         backupDirectory: this.paths.backupDirectory,
         agentId: this.agentId,
       });
-      const pendingMaintenance = maintenance.tasks.filter((task) => task.status === "pending").length;
-      const failedMaintenance = maintenance.tasks.filter((task) => task.status === "failed").length
-        + maintenance.consolidationRuns.failed + maintenance.consolidationRuns.incomplete;
+      let pendingMaintenance = 0;
+      let failedMaintenanceTasks = 0;
+      for (const [key, count] of Object.entries(maintenance.taskCounts || {})) {
+        const status = key.split(":").at(-1);
+        if (status === "pending") pendingMaintenance += Number(count || 0);
+        else if (status === "failed") failedMaintenanceTasks += Number(count || 0);
+      }
+      const failedMaintenance = failedMaintenanceTasks
+        + Number(maintenance.consolidationRuns?.failed || 0)
+        + Number(maintenance.consolidationRuns?.incomplete || 0);
       return {
         status: "ready",
         agentId: this.agentId,
@@ -216,7 +194,7 @@ export const highLevelProposalMethods = {
         counts: {
           reviews: reviews.total,
           blockedEvents: pipeline.blockedEvents.total,
-          activeBatches: pipeline.activeBatches.length,
+          activeBatches: pipeline.batchCounts.processing,
           expiredBatches: pipeline.expiredBatchCount,
           failedBatches: pipeline.batchCounts.failed,
           pendingMaintenance,
@@ -224,6 +202,10 @@ export const highLevelProposalMethods = {
         },
         reviews: {
           total: reviews.total,
+          limit: reviews.limit,
+          offset: reviews.offset,
+          hasMore: reviews.hasMore,
+          truncated: reviews.truncated,
           items: reviews.items.map(reviewProposalSummary),
         },
         pipeline,

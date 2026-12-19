@@ -297,6 +297,7 @@ export async function runMemoryCli({
         ? clean(parsed.options.state).split(",")
         : ["pending"],
       limit: numberOption(parsed.options.limit, "--limit") || 100,
+      offset: numberOption(parsed.options.offset, "--offset") || 0,
     });
   } else if (command === "review") {
     data = service.getHighLevelProposal(

@@ -14,6 +14,8 @@ import {
   stableId,
 } from './repository-shared.mjs';
 
+const MAXIMUM_RETRIEVAL_CONTEXT_QUERY_TERMS = 12;
+
 function normalizeRetrievalContext(row) {
   if (!row) return null;
   return {
@@ -88,12 +90,15 @@ export const retrievalContextAndEmbeddingMethods = {
     const normalizedPolicyVersion = clean(policyVersion);
     const normalizedSourceHash = clean(sourceHash);
     const normalizedContextText = String(contextText ?? "").trim().replace(/\s+/gu, " ");
+    if (!Array.isArray(queryTerms)) {
+      throw new Error("Retrieval context queryTerms must be an array.");
+    }
     const terms = new Map();
     for (const [index, term] of queryTerms.entries()) {
       const text = clean(term);
       if (text && !terms.has(text)) terms.set(text, normalizePersonText({ text, personSpans: personSpans?.queryTerms?.[index] }));
     }
-    const normalizedQueryTerms = [...terms.keys()].slice(0, 12);
+    const normalizedQueryTerms = [...terms.keys()];
     const coordinates = { context: normalizePersonText({ text: normalizedContextText, personSpans: personSpans?.context }).personSpans,
       queryTerms: normalizedQueryTerms.map(term => terms.get(term).personSpans) };
     const hasCoordinates = coordinates.context.length || coordinates.queryTerms.some(spans => spans.length);
@@ -120,6 +125,9 @@ export const retrievalContextAndEmbeddingMethods = {
     const maxContextChars = Math.min(2000, Math.max(1200, 600 + personExpansion(coordinates.context)));
     if (!normalizedContextText || normalizedContextText.length > maxContextChars) {
       throw new Error(`Retrieval context must contain between 1 and ${maxContextChars} characters.`);
+    }
+    if (normalizedQueryTerms.length > MAXIMUM_RETRIEVAL_CONTEXT_QUERY_TERMS) {
+      throw new Error(`Retrieval context cannot exceed ${MAXIMUM_RETRIEVAL_CONTEXT_QUERY_TERMS} query terms.`);
     }
     if (normalizedQueryTerms.some((term, index) => {
       const maxTermChars = Math.max(120, 40 + personExpansion(coordinates.queryTerms[index] || []));

@@ -12,6 +12,7 @@ import {
   createChatHostMemoryAdapter,
   createMemoryInterventionPolicy,
   executeChatTurn,
+  MEMORY_INTERVENTION_SCHEMA,
 } from "../src/index.mjs";
 
 const IDENTITY = Object.freeze({
@@ -924,4 +925,105 @@ test("B06: a failed onIdle pass rejects its caller without poisoning queued onSe
   const completed = await second;
   assert.equal(completed.status, "completed");
   assert.equal(calls, 2);
+});
+
+test("intervention policy preserves complete message boundaries with explicit omission markers and enforces the 2000-char query contract", async () => {
+  assert.equal(MEMORY_INTERVENTION_SCHEMA.properties.query.maxLength, 2_000);
+
+  const payloads = [];
+  let nextQuery = "查询程砚与顾言在青港讨论北极星方案的记录";
+  const decide = createMemoryInterventionPolicy({
+    maximumContextMessages: 8,
+    maximumContextCharacters: 500,
+    generator: async (request) => {
+      payloads.push(JSON.parse(request.input));
+      return {
+        output: {
+          action: "recall",
+          reasonCode: "unresolved-reference",
+          query: nextQuery,
+          confidence: 0.9,
+        },
+        model: "policy-model",
+      };
+    },
+  });
+
+  // 1. All messages fit -> no omission fields in model payload.
+  await decide({
+    userText: "那个方案怎么样？",
+    recentMessages: [
+      { role: "user", content: "程砚今天整理了北极星文档。" },
+      { role: "assistant", content: "铃音收到了，看起来很清楚。" },
+    ],
+  });
+  assert.equal(payloads.at(-1).recentConversation.length, 2);
+  assert.equal(Object.hasOwn(payloads.at(-1), "recentConversationTruncated"), false);
+  assert.equal(Object.hasOwn(payloads.at(-1), "omittedEarlierMessageCount"), false);
+
+  // 2. Older message exceeds remaining budget -> omitted completely rather than head-sliced.
+  const older = `前提说明：${"青港北极星背景".repeat(50)}`;
+  const middle = `中间结论：${"顾言确认接口保持不变".repeat(16)}`;
+  const latest = "铃音，这个结论够用吗？";
+  assert.ok(older.length <= 500);
+  assert.ok(middle.length + latest.length <= 500);
+  assert.ok(older.length + middle.length + latest.length > 500);
+  await decide({
+    userText: "那我们按这个推进？",
+    recentMessages: [
+      { role: "user", content: older },
+      { role: "assistant", content: middle },
+      { role: "user", content: latest },
+    ],
+    preparePeople: (text, messages) => ({
+      material: { currentUserMessage: text, recentConversation: messages, people: { P1: ["用户", "程砚"] } },
+      instruction: "",
+      decode: (query) => query,
+    }),
+  });
+  assert.deepEqual(payloads.at(-1).recentConversation, [
+    { role: "assistant", content: middle },
+    { role: "user", content: latest },
+  ]);
+  assert.deepEqual(payloads.at(-1).people, { P1: ["用户", "程砚"] });
+  assert.equal(payloads.at(-1).recentConversationTruncated, true);
+  assert.equal(payloads.at(-1).omittedEarlierMessageCount, 1);
+  assert.equal(Object.hasOwn(payloads.at(-1), "oversizedMessageOmitted"), false);
+
+  // 3. Single latest message exceeds total budget -> omitted completely with oversized marker, never jumps to older turn.
+  const oversized = `超长前文：${"程砚在青港整理的完整会议纪要".repeat(45)}`;
+  assert.ok(oversized.length > 500);
+  await decide({
+    userText: "这部分还要补吗？",
+    recentMessages: [
+      { role: "user", content: "沈柚发来了一条简短提醒。" },
+      { role: "assistant", content: oversized },
+    ],
+  });
+  assert.deepEqual(payloads.at(-1).recentConversation, []);
+  assert.equal(payloads.at(-1).recentConversationTruncated, true);
+  assert.equal(payloads.at(-1).omittedEarlierMessageCount, 2);
+  assert.equal(payloads.at(-1).oversizedMessageOmitted, true);
+
+  // 4. Query between 501 and 2000 chars is preserved intact; >2000 chars falls back conservatively.
+  nextQuery = "北极星青港记录".repeat(180);
+  assert.ok(nextQuery.length > 500 && nextQuery.length <= 2_000);
+  const longValid = await decide({
+    userText: "那件事后来怎么样？",
+    recentMessages: [{ role: "assistant", content: "你想查哪一段进展？" }],
+  });
+  assert.equal(longValid.source, "structured-llm");
+  assert.equal(longValid.action, "recall");
+  assert.equal(longValid.query, nextQuery);
+
+  nextQuery = "超".repeat(2_001);
+  const oversizedQuery = await decide({
+    userText: "那件事后来怎么样？",
+    recentMessages: [{ role: "assistant", content: "你想查哪一段进展？" }],
+  });
+  assert.equal(oversizedQuery.source, "conservative-model-error-fallback");
+  assert.equal(oversizedQuery.action, "recall");
+  assert.equal(oversizedQuery.reasonCode, "uncertain");
+  assert.equal(oversizedQuery.query, "那件事后来怎么样？");
+  assert.match(oversizedQuery.warning, /2000/u);
 });

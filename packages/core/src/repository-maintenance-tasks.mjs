@@ -3,7 +3,7 @@ import { executionEventSourceView, assertEventSourceExecutionCurrent } from './e
 import { clean, nowIso, json, canonicalJson, canonicalHash, parseJson,
   cleanStringList, stableId } from './repository-shared.mjs';
 
-function normalizeMaintenanceTask(row) {
+export function normalizeMaintenanceTask(row) {
   if (!row) return null;
   return {
     ...row,
@@ -16,7 +16,7 @@ function normalizeMaintenanceTask(row) {
   };
 }
 
-function normalizeConsolidationRun(row) {
+export function normalizeConsolidationRun(row) {
   if (!row) return null;
   return {
     ...row,

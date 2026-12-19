@@ -4,6 +4,7 @@ import test from 'node:test';
 import { MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
 import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
 import { appendCompanionEvents, processPendingCompanionEvents } from '../src/index.mjs';
+import { generateCompanionEventBatch } from '../src/processing-stages.mjs';
 
 const AGENT_ID = 'agent-truncation-safety';
 const IDENTITY = {
@@ -569,4 +570,258 @@ test('indivisible single long message hitting MAX_TOKENS salvages completed memo
     'Lin visited the library.',
   ]);
   assert.equal(repo2.listMaintenanceTasks(AGENT_ID, { taskTypes: ['long-term-extraction'] }).length, 0);
+});
+
+test('missing state title/label routes colliding-prefix stateful candidates to repair and archives distinct state requests', async t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const identity = {
+    spaceId: 'agent-state-label-repair',
+    companionId: 'agent-state-label-repair',
+    companionName: '铃音',
+    primaryUserId: 'chengyan',
+    primaryUserName: '程砚',
+  };
+  const sharedPrefix = '程砚在青港的周末书房时间里，总会先整理完北极星项目的待办清单，再按照自己多年不变的习惯安排安静的放松活动，具体偏好是：';
+  const fullPrefix = `${sharedPrefix}${'细水长流的静谧时光安排——'.repeat(2)}`;
+  assert.ok(Array.from(fullPrefix).length > 80);
+
+  appendCompanionEvents({
+    repository,
+    agentId: identity.companionId,
+    identity,
+    events: [{
+      eventId: 'state-prefix-1',
+      eventType: 'conversation.turn',
+      occurredAt: '2026-09-12T08:00:00.000Z',
+      actor: { role: 'user', id: identity.primaryUserId, name: identity.primaryUserName },
+      content: { text: '我在青港的周末整理完北极星清单后，喜欢先泡热乌龙茶看书，也喜欢听黑胶唱片陪核桃打盹。' },
+    }],
+  });
+
+  let repairInput = null;
+  const result = await processPendingCompanionEvents({
+    repository,
+    agentId: identity.companionId,
+    identity,
+    generator: async request => {
+      if (request.schemaName === 'long-term-memory-extraction-v4') {
+        return {
+          model: 'extract-model',
+          requestId: 'ext-missing-label',
+          output: {
+            memories: [
+              {
+                category: 'preference',
+                title: '',
+                content: `${fullPrefix}⟦P2⟧喜欢泡热乌龙茶看书。`,
+                subject: { ref: 'P2' },
+                temporalState: 'current',
+                confidence: 0.9,
+                importance: 0.6,
+                evidence: ['M0001'],
+              },
+              {
+                category: 'preference',
+                title: '',
+                content: `${fullPrefix}⟦P2⟧喜欢听黑胶唱片陪核桃打盹。`,
+                subject: { ref: 'P2' },
+                temporalState: 'current',
+                confidence: 0.9,
+                importance: 0.6,
+                evidence: ['M0001'],
+              },
+            ],
+          },
+        };
+      }
+      assert.equal(request.schemaName, 'long-term-memory-extraction-repair-v5');
+      repairInput = JSON.parse(request.input);
+      return {
+        model: 'repair-model',
+        requestId: 'rep-missing-label',
+        output: {
+          results: [
+            {
+              candidateIndex: 0,
+              status: 'repaired',
+              memories: [{
+                category: 'preference',
+                title: '周末偏好泡热乌龙茶看书',
+                content: `${fullPrefix}⟦P2⟧喜欢泡热乌龙茶看书。`,
+                subject: { ref: 'P2' },
+                temporalState: 'current',
+                confidence: 0.9,
+                importance: 0.6,
+                sourceRefs: ['M0001'],
+              }],
+            },
+            {
+              candidateIndex: 1,
+              status: 'repaired',
+              memories: [{
+                category: 'preference',
+                title: '周末偏好听黑胶唱片陪核桃打盹',
+                content: `${fullPrefix}⟦P2⟧喜欢听黑胶唱片陪核桃打盹。`,
+                subject: { ref: 'P2' },
+                temporalState: 'current',
+                confidence: 0.9,
+                importance: 0.6,
+                sourceRefs: ['M0001'],
+              }],
+            },
+          ],
+        },
+      };
+    },
+  });
+
+  assert.equal(result.status, 'processed');
+  assert.ok(repairInput);
+  assert.equal(repairInput.candidates.length, 2);
+  assert.notEqual(repairInput.candidates[0].draft.memories[0].key, repairInput.candidates[1].draft.memories[0].key);
+  assert.equal(repairInput.candidates[0].draft.memories[0].label, '');
+  assert.equal(repairInput.candidates[1].draft.memories[0].label, '');
+  assert.match(repairInput.candidates[0].validationError, /label.*title|title.*label/u);
+  const queued = repository.listStateAnalysisRequests(identity.companionId, { statuses: ['pending'] });
+  assert.equal(queued.length, 2);
+  assert.deepEqual(
+    queued.map(item => item.target_label).sort(),
+    ['周末偏好听黑胶唱片陪核桃打盹', '周末偏好泡热乌龙茶看书'],
+  );
+  assert.notEqual(queued[0].canonical_key, queued[1].canonical_key);
+});
+
+test('extraction validation errors >500 chars pass through verbatim to repair LLM, rejectedCandidates, and initialFailureReasons, while >4000-char errors preserve tail root cause with explicit truncation annotation', async () => {
+  const identity = {
+    spaceId: 'agent-long-error-passthrough',
+    companionId: 'agent-long-error-passthrough',
+    companionName: '铃音',
+    primaryUserId: 'chengyan',
+    primaryUserName: '程砚',
+  };
+  const turnEvent = {
+    id: 'ev-err-1',
+    eventId: 'ev-err-1',
+    eventType: 'conversation.turn',
+    occurredAt: '2026-09-12T08:10:00.000Z',
+    knownAt: '2026-09-12T08:10:00.000Z',
+    actor: { role: 'user', id: identity.primaryUserId, name: identity.primaryUserName },
+    content: { text: '顾言和沈柚今天在青港核对了北极星上线清单。' },
+    source: { kind: 'chat', locator: 'chat://ev-err-1' },
+  };
+
+  // Part 1: Two ~800-char validation errors sharing the first 300 chars and differing in trailing root cause
+  const sharedMissingRefs = Array.from({ length: 65 }, (_, i) => `M${String(2000 + i).padStart(4, '0')}`);
+  const tailRefsA = Array.from({ length: 45 }, (_, i) => `M${String(3100 + i).padStart(4, '0')}`);
+  const tailRefsB = Array.from({ length: 45 }, (_, i) => `M${String(4100 + i).padStart(4, '0')}`);
+  const baseEvent = (title, content, sourceRefs) => ({
+    category: 'event',
+    title,
+    content,
+    subject: { name: '程砚' },
+    actors: [],
+    evidenceMode: 'explicit',
+    temporalState: 'completed',
+    confidence: 0.9,
+    importance: 0.6,
+    sourceRefs,
+  });
+
+  let repairInputLong = null;
+  const generatedLong = await generateCompanionEventBatch({
+    events: [turnEvent],
+    identity,
+    generator: async request => {
+      if (request.schemaName === 'long-term-memory-extraction-v4') {
+        return {
+          model: 'extract-model',
+          requestId: 'ext-long-err',
+          output: {
+            memories: [
+              baseEvent('清单核对A', '顾言今天在青港核对了北极星接口清单。', [...sharedMissingRefs, ...tailRefsA]),
+              baseEvent('清单核对B', '沈柚今天在青港核对了北极星部署清单。', [...sharedMissingRefs, ...tailRefsB]),
+            ],
+          },
+        };
+      }
+      assert.equal(request.schemaName, 'long-term-memory-extraction-repair-v5');
+      repairInputLong = JSON.parse(request.input);
+      return {
+        model: 'repair-model',
+        requestId: 'rep-long-err',
+        output: {
+          results: [
+            { candidateIndex: 0, status: 'repaired', sourceRefs: ['M0001'] },
+            { candidateIndex: 1, status: 'repaired', sourceRefs: ['M0001'] },
+          ],
+        },
+      };
+    },
+  });
+
+  assert.ok(repairInputLong);
+  assert.equal(repairInputLong.candidates.length, 2);
+  const errA = repairInputLong.candidates[0].validationError;
+  const errB = repairInputLong.candidates[1].validationError;
+  assert.ok(errA.length > 600, `Expected full validation error >600 chars, got ${errA.length}: ${errA}`);
+  assert.ok(errB.length > 600, `Expected full validation error >600 chars, got ${errB.length}: ${errB}`);
+  assert.ok(errA.includes('M3144'), 'Must preserve full tail of >500-char validation error for repair LLM');
+  assert.ok(errB.includes('M4144'), 'Must preserve full tail of >500-char validation error for repair LLM');
+  assert.equal(generatedLong.generation.metadata.rejectedCandidates[0].reason, errA);
+  assert.equal(generatedLong.generation.metadata.rejectedCandidates[1].reason, errB);
+  assert.equal(
+    generatedLong.generation.metadata.initialFailureReasons.length,
+    2,
+    'initialFailureReasons must not collapse distinct >240-char errors by bare slicing',
+  );
+  assert.ok(generatedLong.generation.metadata.initialFailureReasons.some(item => item.reason.includes('M3144') && item.count === 1));
+  assert.ok(generatedLong.generation.metadata.initialFailureReasons.some(item => item.reason.includes('M4144') && item.count === 1));
+
+  // Part 2: Huge >4000-char error gets bounded with explicit original length + truncation notice while preserving trailing root cause and grouping identical memories[i] errors
+  const hugeMissingRefs = Array.from({ length: 720 }, (_, i) => `M${String(5000 + i).padStart(4, '0')}`);
+  let repairInputHuge = null;
+  const generatedHuge = await generateCompanionEventBatch({
+    events: [turnEvent],
+    identity,
+    generator: async request => {
+      if (request.schemaName === 'long-term-memory-extraction-v4') {
+        return {
+          model: 'extract-model',
+          requestId: 'ext-huge-err',
+          output: {
+            memories: [
+              baseEvent('超长错误A', '顾言在青港完成了北极星压测复核。', hugeMissingRefs),
+              baseEvent('超长错误B', '沈柚在青港完成了北极星回滚演练。', hugeMissingRefs),
+            ],
+          },
+        };
+      }
+      assert.equal(request.schemaName, 'long-term-memory-extraction-repair-v5');
+      repairInputHuge = JSON.parse(request.input);
+      return {
+        model: 'repair-model',
+        requestId: 'rep-huge-err',
+        output: {
+          results: [
+            { candidateIndex: 0, status: 'repaired', sourceRefs: ['M0001'] },
+            { candidateIndex: 1, status: 'repaired', sourceRefs: ['M0001'] },
+          ],
+        },
+      };
+    },
+  });
+
+  assert.ok(repairInputHuge);
+  const hugeReason = repairInputHuge.candidates[0].validationError;
+  assert.ok(Array.from(hugeReason).length <= 4000);
+  assert.ok(hugeReason.includes('M5000'), 'Must keep head of truncated error');
+  assert.ok(hugeReason.includes('M5719'), 'Must keep trailing root cause of truncated error');
+  assert.match(hugeReason, /原长 \d+ 字，已截断/u);
+  assert.equal(generatedHuge.generation.metadata.rejectedCandidates[0].reason, hugeReason);
+  assert.equal(generatedHuge.generation.metadata.initialFailureReasons.length, 1);
+  assert.equal(generatedHuge.generation.metadata.initialFailureReasons[0].count, 2);
+  assert.match(generatedHuge.generation.metadata.initialFailureReasons[0].reason, /原长 \d+ 字，已截断/u);
+  assert.ok(generatedHuge.generation.metadata.initialFailureReasons[0].reason.includes('M5719'));
 });

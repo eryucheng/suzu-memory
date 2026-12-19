@@ -8,6 +8,7 @@ import {
 } from "@suzu-memory/core";
 
 import {
+  buildPreferenceCounterMatchSnapshot,
   evaluatePreferenceCounterEvidence,
 } from "../src/index.mjs";
 
@@ -372,4 +373,66 @@ test("refuses an exact conflict claim when the stored current scope is unknown",
   assert.equal(unchanged.lifecycle, "current");
   assert.equal(unchanged.qualification, "unresolved");
   fixture.database.close();
+});
+
+test("preference counter snapshot preserves complete >1200-char texts within aggregate budget and throws explicitly on overflow", async (t) => {
+  const longCurrent = `程砚当前喜欢解谜游戏。${"在青港和沈柚一起解谜的长期记录。".repeat(75)}末尾条件：仅限非熬夜时段。`;
+  const longMemory = `程砚提到最近不想玩解谜游戏。${"因为北极星项目上线前连续加班。".repeat(75)}末尾结论：只是临时太累。`;
+  const longSource = `铃音，这周先不玩解谜游戏了。${"北极星项目排期太满，下周空下来再玩。".repeat(80)}原话结尾：并不是讨厌解谜。`;
+  assert.ok(longCurrent.length > 1_000);
+  assert.ok(longMemory.length > 900);
+  assert.ok(longSource.length > 1_200);
+
+  const fixture = setup({
+    evidenceContent: longMemory,
+    sourceContent: longSource,
+  });
+  t.after(() => fixture.database.close());
+  fixture.repository.editMemoryManually({
+    agentId: "agent-test",
+    memoryId: fixture.current.id,
+    patch: { content: longCurrent },
+  });
+  const merged = await mergeCounter(fixture);
+
+  const built = buildPreferenceCounterMatchSnapshot({
+    repository: fixture.repository,
+    agentId: "agent-test",
+    subjectRole: "user",
+    subjectKey: "user",
+    canonicalKey: fixture.canonicalKey,
+    objectLabel: fixture.objectLabel,
+    observationIds: [merged.observations[0].id],
+  });
+  assert.equal(built.status, "ready");
+  assert.equal(built.snapshot.inputPolicy.silentlyTruncated, false);
+  assert.equal(built.snapshot.currentState.content, longCurrent);
+  assert.equal(built.snapshot.candidates[0].memory.content, longMemory);
+  assert.equal(built.snapshot.candidates[0].sources[0].content, longSource);
+
+  const baseArgs = {
+    repository: fixture.repository,
+    agentId: "agent-test",
+    subjectRole: "user",
+    subjectKey: "user",
+    canonicalKey: fixture.canonicalKey,
+    objectLabel: fixture.objectLabel,
+    observationIds: [merged.observations[0].id],
+  };
+  assert.throws(
+    () => buildPreferenceCounterMatchSnapshot({ ...baseArgs, maxCurrentStateContentChars: 1_000 }),
+    /Current state .* complete 1000-character budget/u,
+  );
+  assert.throws(
+    () => buildPreferenceCounterMatchSnapshot({ ...baseArgs, maxMemoryContentChars: 900 }),
+    /Memory .* complete 900-character budget/u,
+  );
+  assert.throws(
+    () => buildPreferenceCounterMatchSnapshot({ ...baseArgs, maxSourceContentChars: 1_200 }),
+    /Source .* complete 1200-character budget/u,
+  );
+  assert.throws(
+    () => buildPreferenceCounterMatchSnapshot({ ...baseArgs, maxSnapshotChars: 4_000 }),
+    /Preference counter snapshot exceeds the complete 4000-character budget/u,
+  );
 });
